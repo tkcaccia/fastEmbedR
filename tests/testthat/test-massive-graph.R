@@ -2191,8 +2191,10 @@ test_that("streamed CUDA t-SNE uses its FFT optimizer", {
     cpu_path <- tempfile(fileext = ".f32")
     cuda_path <- tempfile(fileext = ".f32")
     public_path <- tempfile(fileext = ".f32")
+    csr_path <- tempfile(fileext = ".f32")
+    reference_path <- tempfile(fileext = ".f32")
     on.exit(unlink(c(inputs, edges, init_path, cpu_path,
-        cuda_path, public_path,
+        cuda_path, public_path, csr_path, reference_path,
         paste0(affinity, ".affinity.rds"))))
     n <- 32L
     ids <- outer(seq_len(n), 1:4,
@@ -2234,6 +2236,17 @@ test_that("streamed CUDA t-SNE uses its FFT optimizer", {
     expect_identical(public$backend, "native_cuda_fft_graph_stream")
     expect_equal(massive_read_rows(public, 1L, n), observed,
         tolerance = 1e-4)
+    single <- list(graph, start, early_exaggeration_iter = 0L,
+        n_iter = 1L, learning_rate = 1, memory_limit = "1GB")
+    reference <- do.call(massive_tsne_optimize,
+        c(single, list(output = reference_path)))
+    csr <- do.call(massive_tsne_optimize, c(single, list(
+        output = csr_path, backend = "cuda", devices = 0L)))
+    expect_identical(csr$backend, "native_cuda_fft_graph_stream")
+    expect_identical(csr$resources$graph_feeder, "csr_rows")
+    expect_equal(csr$resources$per_device_attraction_edges, graph$n_edges)
+    expect_equal(massive_read_rows(csr, 1L, n),
+        massive_read_rows(reference, 1L, n), tolerance = 1e-4)
 })
 
 test_that("streamed CUDA t-SNE resumes saved optimizer state", {

@@ -2617,6 +2617,46 @@ __global__ void massive_tsne_attractive_3d_kernel(
   }
 }
 
+template <int dimensions>
+__global__ void massive_tsne_attractive_rows_kernel(
+    const int* row_ends, const int* indices, const float* weights,
+    const float* current, float* gradient, int first, int rows,
+    float exaggeration) {
+  constexpr int lanes = 32;
+  const int lane = threadIdx.x % lanes;
+  const int row = blockIdx.x * (blockDim.x / lanes) + threadIdx.x / lanes;
+  if (row >= rows) return;
+  const auto from = static_cast<std::size_t>(first + row) * dimensions;
+  const auto begin = static_cast<std::size_t>(row == 0 ? 0 : row_ends[row - 1]);
+  const auto end = static_cast<std::size_t>(row_ends[row]);
+  float total[dimensions] = {};
+  for (auto edge = begin + lane; edge < end; edge += lanes) {
+    const auto to = static_cast<std::size_t>(indices[edge] - 1) * dimensions;
+    const float dx = current[from] - current[to];
+    const float dy = current[from + 1] - current[to + 1];
+    float dz = 0.0f;
+    float denominator = 1.0f + dx * dx + dy * dy;
+    if constexpr (dimensions == 3) {
+      dz = current[from + 2] - current[to + 2];
+      denominator = 1.0f + (dx * dx + dy * dy + dz * dz);
+    }
+    const float factor = exaggeration * weights[edge] / denominator;
+    total[0] += factor * dx;
+    total[1] += factor * dy;
+    if constexpr (dimensions == 3) total[2] += factor * dz;
+  }
+  for (int step = lanes / 2; step > 0; step /= 2) {
+    for (int axis = 0; axis < dimensions; ++axis) {
+      total[axis] += __shfl_down_sync(0xffffffffu, total[axis], step);
+    }
+  }
+  if (lane == 0 && begin != end) {
+    for (int axis = 0; axis < dimensions; ++axis) {
+      gradient[from + axis] += total[axis];
+    }
+  }
+}
+
 __global__ void opentsne_update_reduce_kernel(float* current,
                                               const float* grad,
                                               float* gains,
@@ -7752,6 +7792,44 @@ extern "C" int fastembedr_massive_tsne_cuda_attract(
     ctx->graph_batches.push_back(edges);
   }
   return 0;
+}
+
+extern "C" int fastembedr_massive_tsne_cuda_attract_rows(
+    void* raw, int first_row, int rows, const int* row_ends,
+    const void* indices, const void* weights, int edges, float exaggeration) {
+  auto* ctx = static_cast<MassiveTsneCudaContext*>(raw);
+  if (ctx == nullptr || ctx->graph_cache != nullptr ||
+      row_ends == nullptr || indices == nullptr || weights == nullptr ||
+      first_row < 0 || first_row >= ctx->n ||
+      rows < 1 || rows > ctx->n - first_row || rows > ctx->capacity ||
+      edges < 1 || edges > ctx->capacity ||
+      !std::isfinite(exaggeration) || exaggeration <= 0.0f) {
+    set_embedding_error("invalid massive CUDA t-SNE CSR batch");
+    return 1;
+  }
+  const auto edge_bytes = static_cast<std::size_t>(edges) * sizeof(float);
+  const auto row_bytes = static_cast<std::size_t>(rows) * sizeof(int);
+  if (check_cuda(cudaMemcpyAsync(ctx->heads, row_ends, row_bytes,
+        cudaMemcpyHostToDevice, ctx->stream), "CUDA t-SNE CSR offsets") ||
+      check_cuda(cudaMemcpyAsync(ctx->tails, indices, edge_bytes,
+        cudaMemcpyHostToDevice, ctx->stream), "CUDA t-SNE CSR indices") ||
+      check_cuda(cudaMemcpyAsync(ctx->weights, weights, edge_bytes,
+        cudaMemcpyHostToDevice, ctx->stream), "CUDA t-SNE CSR weights"))
+    return 1;
+  constexpr int threads = 256;
+  constexpr int rows_per_block = threads / 32;
+  const int blocks = (rows - 1) / rows_per_block + 1;
+  if (ctx->dimensions == 3) {
+    massive_tsne_attractive_rows_kernel<3><<<blocks, threads, 0, ctx->stream>>>(
+      ctx->heads, ctx->tails, ctx->weights, ctx->current, ctx->gradient,
+      first_row, rows, exaggeration);
+  } else {
+    massive_tsne_attractive_rows_kernel<2><<<blocks, threads, 0, ctx->stream>>>(
+      ctx->heads, ctx->tails, ctx->weights, ctx->current, ctx->gradient,
+      first_row, rows, exaggeration);
+  }
+  return check_cuda(cudaGetLastError(), "massive CUDA t-SNE CSR launch") ||
+    check_cuda(cudaStreamSynchronize(ctx->stream), "CUDA t-SNE CSR batch");
 }
 
 extern "C" int fastembedr_massive_tsne_cuda_finish(

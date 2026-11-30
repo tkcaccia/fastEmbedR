@@ -203,6 +203,7 @@ massive_tsne_result_resources <- function(plan, graph, fit, saved) {
         resources$graph_access <- plan$graph_access
         resources$graph_feeder <-
             if (length(plan$devices) > 1L) "concurrent_owner" else "serial"
+        if (isTRUE(fit$csr_row_stream)) resources$graph_feeder <- "csr_rows"
         resources$edge_batch_capacity <- plan$edge_capacity
         resources$pinned_batch_bytes <- if (length(plan$devices) > 1L)
             24 * plan$edge_capacity else 0
@@ -210,10 +211,9 @@ massive_tsne_result_resources <- function(plan, graph, fit, saved) {
             if (length(plan$devices) > 1L)
                 "host_pack_enqueue_and_slot_wait" else "kernel_wait"
     }
-    if (identical(plan$backend, "metal"))
+    if (identical(plan$backend, "metal")) {
         resources$graph_access <- if (plan$graph_access == "stream")
             "bounded_stream" else "read_only_mmap"
-    if (identical(plan$backend, "metal")) {
         resources$streaming_scope <- if (plan$graph_access ==
             "stream") "graph_upload_only" else "none"
         resources$optimizer_state_residency <-

@@ -13,6 +13,10 @@ extern "C" int fastembedr_massive_tsne_cuda_repulsion_ms(
 extern "C" int fastembedr_massive_tsne_cuda_attract(
     void* context, const int* heads, const int* tails,
     const float* weights, int edges, float exaggeration);
+extern "C" int fastembedr_massive_tsne_cuda_attract_rows(
+    void* context, int first_row, int rows, const int* row_ends,
+    const void* indices, const void* weights, int edges,
+    float exaggeration);
 extern "C" int fastembedr_massive_tsne_cuda_cache_begin(
     void* context, std::uint64_t edges);
 extern "C" int fastembedr_massive_tsne_cuda_cache_replay(

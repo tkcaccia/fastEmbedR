@@ -965,6 +965,12 @@ class GraphFile {
     if (stream_.is_open()) stream_.close();
   }
 
+#ifdef FASTEMBEDR_HAS_CUDA
+  void reserve_stream_bytes(std::size_t bytes) {
+    if (stream_.is_open()) buffer_.reserve(bytes);
+  }
+#endif
+
   const unsigned char* read(std::uint64_t offset,
                             std::uint64_t bytes) {
     if (offset > size_ || bytes > size_ - offset) {
@@ -1189,13 +1195,7 @@ class CsrGraphSource {
               std::memcpy(&value, values + local * 4, 4);
               weight = value;
             }
-            if (target <= previous || target > vertices_ ||
-                (!contracted_ && target == first + row) ||
-                !std::isfinite(weight) || weight < 0.0 ||
-                (contracted_ && weight == 0.0) ||
-                (!contracted_ && weight > 1.0)) {
-              Rcpp::stop("CSR graph has invalid targets or weights.");
-            }
+            validate_edge(first + row, target, previous, weight);
             previous = target;
             consume(first + row, target, weight, block + local - begin);
           }
@@ -1206,7 +1206,72 @@ class CsrGraphSource {
     return max_degree;
   }
 
+#ifdef FASTEMBEDR_HAS_CUDA
+  void prepare_cuda_rows(int rows, int capacity) {
+    offsets_.reserve_stream_bytes((static_cast<std::size_t>(rows) + 1) * 8);
+    const auto tile_bytes = static_cast<std::size_t>(capacity) * 4;
+    indices_.reserve_stream_bytes(tile_bytes);
+    weights_.reserve_stream_bytes(tile_bytes);
+  }
+
+  template <typename Function>
+  void visit_cuda_rows(std::uint64_t first, std::uint64_t count,
+                       int capacity, int* row_ends, Function consume) {
+    const auto* offsets = offsets_.read(checked_product(first - 1, 8),
+                                        checked_product(count + 1, 8));
+    const auto begin = read_u64(offsets);
+    const auto end = read_u64(offsets + count * 8);
+    if (contracted_ || end < begin || end > edges() ||
+        (count > 1 && end - begin > static_cast<std::uint64_t>(capacity))) {
+      Rcpp::stop("CSR graph has invalid CUDA attraction offsets.");
+    }
+    std::uint64_t previous_row = 0;
+    std::uint32_t previous_target = 0;
+    fastembedr_csr_edge_tiles(begin, end, capacity,
+      [&](std::uint64_t block, std::uint32_t items) {
+        const auto* ids = indices_.read(checked_product(block, 4),
+                                       checked_product(items, 4));
+        const auto* values = weights_.read(checked_product(block, 4),
+                                          checked_product(items, 4));
+        int start = 0;
+        for (std::uint64_t row = 0; row < count; ++row) {
+          const auto row_end = read_u64(offsets + (row + 1) * 8);
+          if (row_end < block + start || row_end > end) {
+            Rcpp::stop("CSR graph has invalid CUDA attraction offsets.");
+          }
+          const auto stop = static_cast<int>(
+            std::min<std::uint64_t>(row_end - block, items));
+          row_ends[row] = stop;
+          if (previous_row != row) previous_target = 0;
+          previous_row = row;
+          for (int edge = start; edge < stop; ++edge) {
+            const auto pos = static_cast<std::size_t>(edge) * 4;
+            const auto target = read_u32(ids + pos);
+            float value;
+            std::memcpy(&value, values + pos, 4);
+            validate_edge(first + row, target, previous_target, value);
+            previous_target = target;
+          }
+          start = stop;
+        }
+        consume(ids, values, static_cast<int>(items));
+        if (block + items < end) Rcpp::checkUserInterrupt();
+      });
+  }
+#endif
+
  private:
+  void validate_edge(std::uint64_t row, std::uint32_t target,
+                     std::uint32_t previous, double weight) const {
+    if (target <= previous || target > vertices_ ||
+        (!contracted_ && target == row) ||
+        !std::isfinite(weight) || weight < 0.0 ||
+        (contracted_ && weight == 0.0) ||
+        (!contracted_ && weight > 1.0)) {
+      Rcpp::stop("CSR graph has invalid targets or weights.");
+    }
+  }
+
   std::uint64_t vertices_;
   std::uint64_t edge_bytes_;
   bool contracted_;
@@ -7205,9 +7270,6 @@ List massive_tsne_optimize_cuda_cpp(
   std::unique_ptr<void, decltype(destroy)> context(raw, destroy);
   massive_tsne_cuda_load(context.get(), init, n, dims, start_iter,
                          state_path, multi);
-  std::vector<int> heads(multi ? 0 : edge_capacity);
-  std::vector<int> tails(multi ? 0 : edge_capacity);
-  std::vector<float> weights(multi ? 0 : edge_capacity);
   const int total = early_iter + normal_iter;
   int next_percent = 10;
   // The first attraction sync may include the queued FFT repulsion.
@@ -7234,6 +7296,12 @@ List massive_tsne_optimize_cuda_cpp(
   const int cache = !multi && total - start_iter > 1 ?
     fastembedr_massive_tsne_cuda_cache_begin(context.get(), graph_edges) : 0;
   if (cache < 0) massive_tsne_cuda_check(1);
+  std::vector<int> heads(cache == 1 ? edge_capacity : 0);
+  std::vector<int> tails(cache == 1 ? edge_capacity : 0);
+  std::vector<float> weights(cache == 1 ? edge_capacity : 0);
+  const auto row_capacity = std::min(edge_capacity, 32768);
+  std::vector<int> row_ends(!multi && cache == 0 ? row_capacity : 0);
+  if (!row_ends.empty()) graph.prepare_cuda_rows(row_capacity, edge_capacity);
   for (int iter = start_iter; iter < total; ++iter) {
     const bool early = iter < early_iter;
     const float phase_exag = static_cast<float>(early ?
@@ -7289,6 +7357,30 @@ List massive_tsne_optimize_cuda_cpp(
         std::chrono::steady_clock::now() - begin).count();
       attraction_edges[0] += graph_edges;
       Rcpp::checkUserInterrupt();
+    } else if (cache == 0) {
+      for (std::uint64_t first = 1; first <= graph.vertices();) {
+        const auto read_started = std::chrono::steady_clock::now();
+        const auto rows = graph.bounded_rows(first, row_capacity,
+          edge_capacity, true);
+        const auto before = attraction_sync_seconds;
+        graph.visit_cuda_rows(first, rows, edge_capacity, row_ends.data(),
+          [&](const void* ids, const void* values, int edges) {
+            const auto started = std::chrono::steady_clock::now();
+            massive_tsne_cuda_check(fastembedr_massive_tsne_cuda_attract_rows(
+              context.get(), static_cast<int>(first - 1),
+              static_cast<int>(rows), row_ends.data(), ids, values, edges,
+              phase_exag));
+            attraction_edges[0] += edges;
+            attraction_sync_seconds += std::chrono::duration<double>(
+              std::chrono::steady_clock::now() - started).count();
+          });
+        graph_visit_seconds += std::max(0.0,
+          std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - read_started).count() -
+          (attraction_sync_seconds - before));
+        first += rows;
+        Rcpp::checkUserInterrupt();
+      }
     } else {
       int active = 0;
       auto flush = [&]() {
@@ -7412,6 +7504,7 @@ List massive_tsne_optimize_cuda_cpp(
     Rcpp::Named("owner_wall_seconds") = owner_wall_seconds,
     Rcpp::Named("device_graph_cache_bytes") =
       cache == 1 ? static_cast<double>(graph_edges) * 12.0 : 0.0,
+    Rcpp::Named("csr_row_stream") = !multi && cache == 0,
     Rcpp::Named("repulsion_gpu_seconds") = repulsion_gpu_seconds,
     Rcpp::Named("stage_seconds") = List::create(
       Rcpp::Named("repulsion_enqueue") = repulsion_enqueue_seconds,
