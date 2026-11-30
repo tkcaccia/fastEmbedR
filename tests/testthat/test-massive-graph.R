@@ -3232,7 +3232,7 @@ test_that("CUDA streams fuzzy UMAP edges without CPU fallback", {
         graph$n_edges * 16 + n * 2L * 4L + 1)
     public <- umap(graph, init = init, output = public_path,
         massive = "out_of_core_graph", backend = "cuda",
-        memory_limit = "256MB")
+        n.cores = 2L, memory_limit = "256MB")
     expect_identical(public$backend, "cuda")
     expect_true(all(is.finite(massive_read_rows(public, 1L, n))))
     plan <- fastEmbedR:::massive_umap_optimize_plan(graph, init,

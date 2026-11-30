@@ -7289,10 +7289,7 @@ List massive_tsne_optimize_cuda_cpp(
         std::chrono::steady_clock::now() - begin).count();
       attraction_edges[0] += graph_edges;
       Rcpp::checkUserInterrupt();
-    } else for (std::uint64_t first = 1; first <= graph.vertices();) {
-      const auto read_started = std::chrono::steady_clock::now();
-      const auto rows = graph.bounded_rows(first, 8192,
-        edge_capacity, true);
+    } else {
       int active = 0;
       auto flush = [&]() {
         if (active == 0) return;
@@ -7305,22 +7302,27 @@ List massive_tsne_optimize_cuda_cpp(
           std::chrono::steady_clock::now() - started).count();
         active = 0;
       };
-      const auto before_attraction = attraction_sync_seconds;
-      graph.visit(first, rows,
-        [&](std::uint64_t source, std::uint32_t target,
-            float weight, std::uint64_t) {
-          heads[active] = static_cast<int>(source - 1);
-          tails[active] = static_cast<int>(target - 1);
-          weights[active] = weight;
-          if (++active == edge_capacity) flush();
-        });
-      graph_visit_seconds += std::max(0.0,
-        std::chrono::duration<double>(
-          std::chrono::steady_clock::now() - read_started).count() -
-        (attraction_sync_seconds - before_attraction));
+      for (std::uint64_t first = 1; first <= graph.vertices();) {
+        const auto read_started = std::chrono::steady_clock::now();
+        const auto rows = graph.bounded_rows(first, 8192,
+          edge_capacity, true);
+        const auto before_attraction = attraction_sync_seconds;
+        graph.visit(first, rows,
+          [&](std::uint64_t source, std::uint32_t target,
+              float weight, std::uint64_t) {
+            heads[active] = static_cast<int>(source - 1);
+            tails[active] = static_cast<int>(target - 1);
+            weights[active] = weight;
+            if (++active == edge_capacity) flush();
+          });
+        graph_visit_seconds += std::max(0.0,
+          std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - read_started).count() -
+          (attraction_sync_seconds - before_attraction));
+        first += rows;
+        Rcpp::checkUserInterrupt();
+      }
       flush();
-      first += rows;
-      Rcpp::checkUserInterrupt();
     }
     const auto update_started = std::chrono::steady_clock::now();
     int finish_status = 0;

@@ -1416,12 +1416,13 @@ __global__ void add_umap_outgoing_kernel(const int* direct_neighbors,
   if (gid >= total) return;
   const int row = gid / p.k;
   const int col = gid - row * p.k;
-  const std::size_t direct_pos = static_cast<std::size_t>(row) * p.width + col;
+  const std::size_t direct_pos = static_cast<std::size_t>(row) * p.k + col;
   const int nb = direct_neighbors[direct_pos];
   const float forward = direct_weights[direct_pos];
   if (nb < 0 || nb >= p.n || nb == row || forward <= 0.0f) return;
 
-  const float reverse = reverse_directed_weight(direct_neighbors, direct_weights, p.width, nb, row, p.k);
+  const float reverse = reverse_directed_weight(direct_neighbors,
+    direct_weights, p.k, nb, row, p.k);
   const float w = forward + reverse - forward * reverse;
   const int pos = atomicAdd(row_counts + row, 1);
   if (pos < p.width) {
@@ -1442,11 +1443,11 @@ __global__ void add_umap_incoming_kernel(const int* direct_neighbors,
   if (gid >= total) return;
   const int row = gid / p.k;
   const int col = gid - row * p.k;
-  const std::size_t direct_pos = static_cast<std::size_t>(row) * p.width + col;
+  const std::size_t direct_pos = static_cast<std::size_t>(row) * p.k + col;
   const int nb = direct_neighbors[direct_pos];
   const float w = direct_weights[direct_pos];
   if (nb < 0 || nb >= p.n || nb == row || w <= 0.0f) return;
-  if (direct_contains(direct_neighbors, p.width, nb, row, p.k)) return;
+  if (direct_contains(direct_neighbors, p.k, nb, row, p.k)) return;
 
   const int pos = atomicAdd(row_counts + nb, 1);
   if (pos < p.width) {
@@ -3233,16 +3234,23 @@ int prepare_device_knn_graph(const int* d_indices,
   int* d_direct_neighbors = nullptr;
   float* d_direct_weights = nullptr;
   const std::size_t graph_items = static_cast<std::size_t>(n) * width;
+  const std::size_t direct_items = static_cast<std::size_t>(n) * k;
   const bool use_workspace = workspace != nullptr;
   if (use_workspace) {
-    d_direct_neighbors = workspace->alloc<int>(graph_items, "directed graph temp neighbors");
-    d_direct_weights = workspace->alloc<float>(graph_items, "directed graph temp weights");
+    d_direct_neighbors = workspace->alloc<int>(
+      direct_items, "directed graph temp neighbors");
+    d_direct_weights = workspace->alloc<float>(
+      direct_items, "directed graph temp weights");
     if (d_direct_neighbors == nullptr || d_direct_weights == nullptr) return 1;
   } else {
-    if (check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_direct_neighbors), graph_items * sizeof(int)), "cudaMalloc(direct_neighbors)")) {
+    if (check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_direct_neighbors),
+                              direct_items * sizeof(int)),
+                   "cudaMalloc(direct_neighbors)")) {
       return 1;
     }
-    if (check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_direct_weights), graph_items * sizeof(float)), "cudaMalloc(direct_weights)")) {
+    if (check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_direct_weights),
+                              direct_items * sizeof(float)),
+                   "cudaMalloc(direct_weights)")) {
       cudaFree(d_direct_neighbors);
       return 1;
     }
@@ -3254,8 +3262,9 @@ int prepare_device_knn_graph(const int* d_indices,
     }
   };
 
+  const KnnPrepParams direct_params{n, k, k, offset};
   prepare_directed_knn_kernel<<<row_blocks, threads>>>(
-    d_indices, d_distances, d_direct_neighbors, d_direct_weights, params
+    d_indices, d_distances, d_direct_neighbors, d_direct_weights, direct_params
   );
   if (check_cuda(cudaGetLastError(), "prepare_directed_knn_kernel(umap) launch")) {
     cleanup_direct();
@@ -5191,7 +5200,7 @@ int fastembedr_cuda_spectral_init_from_knn_impl(const int* indices,
   const int stat_blocks = std::max(1, std::min(1024, blocks));
   const std::size_t required_bytes =
     input_items * (sizeof(int) + sizeof(DistanceT)) +
-    graph_items * (sizeof(int) + sizeof(float)) +
+    (graph_items + input_items) * (sizeof(int) + sizeof(float)) +
     static_cast<std::size_t>(n) * sizeof(int) +
     2u * embed_bytes +
     static_cast<std::size_t>(stat_blocks) * 5u * sizeof(double) +
@@ -5402,7 +5411,8 @@ int fastembedr_cuda_umap_graph_dump_from_knn_impl(const int* indices,
   const int threads = 256;
   const std::size_t required_bytes =
     input_items * (sizeof(int) + sizeof(DistanceT)) +
-    graph_items * (3u * sizeof(int) + 5u * sizeof(float)) +
+    input_items * (sizeof(int) + sizeof(float)) +
+    graph_items * (3u * sizeof(int) + 3u * sizeof(float)) +
     graph_items * (sizeof(unsigned char) + sizeof(int)) +
     sizeof(int) +
     cub_select_temp_bytes +
@@ -5581,7 +5591,8 @@ int fastembedr_cuda_umap_from_device_knn_spectral_impl(const int* d_indices_src,
     graph_items * (3u * sizeof(int) + 2u * sizeof(float) +
       sizeof(unsigned char)) + sizeof(int) + cub_select_temp_bytes;
   const std::size_t required_bytes =
-    graph_items * 2u * (sizeof(int) + sizeof(float)) + coo_bytes +
+    (graph_items + static_cast<std::size_t>(n) * k) *
+      (sizeof(int) + sizeof(float)) + coo_bytes +
     (optimizer_mode == 1 ? 3u : 2u) * embed_bytes +
     static_cast<std::size_t>(n) * sizeof(int) +
     static_cast<std::size_t>(stat_blocks) * 5u * sizeof(double) +
@@ -9331,7 +9342,9 @@ int fastembedr_cuda_embed_from_knn_impl(const int* indices,
   const std::size_t required_bytes =
     input_items * (sizeof(int) + sizeof(DistanceT)) +
     graph_items * (sizeof(int) + sizeof(float)) +
-    (objective == 0 ? static_cast<std::size_t>(n) * sizeof(int) : 0u) +
+    (objective == 0 ?
+      input_items * (sizeof(int) + sizeof(float)) +
+        static_cast<std::size_t>(n) * sizeof(int) : 0u) +
     2u * embed_bytes;
 
   int* d_indices = nullptr;

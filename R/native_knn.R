@@ -360,8 +360,9 @@ run_precompute_knn <- function(x, k, metric, policy, n_threads,
 #' @param metric Distance metric: `"euclidean"`, `"cosine"`, or
 #'   `"correlation"`.
 #' @param backend Search backend: `"cpu"`, `"cuda"`, or `"metal"`.
-#' @param n.cores Number of CPU cores. Native GPU backends ignore
-#'   this argument.
+#' @param n.cores CPU worker limit. `NULL` uses `options(n.cores = ...)`,
+#'   then one worker. GPU kernels use device concurrency. Host stages can
+#'   use fewer CPU workers when the selected route has a lower limit.
 #' @param storage `"auto"`, `"resident"`, or `"file_backed"`. When omitted,
 #'   `options(storage = ...)` is used. A file-backed input must be
 #'   a disk-backed [massive_matrix()] descriptor; a resident matrix is never

@@ -610,7 +610,7 @@ massive_umap_validate_inputs <- function(graph, init, backend,
         is.na(cores) || cores < 1L ||
         !cpu_update %in% c("sgd", "synchronized") ||
         (backend != "cpu" && cpu_update != "sgd") ||
-        (cpu_update == "sgd" && cores != 1L)) stop(
+        (backend == "cpu" && cpu_update == "sgd" && cores != 1L)) stop(
         "CPU UMAP needs one worker for SGD or explicit ",
         "cpu_update='synchronized'; no fallback was used.",
         call. = FALSE)

@@ -32,8 +32,9 @@ or \code{\link[=massive_matrix]{massive_matrix()}} file descriptor with observat
 
 \item{backend}{Search backend: \code{"cpu"}, \code{"cuda"}, or \code{"metal"}.}
 
-\item{n.cores}{Number of CPU cores. Native GPU backends ignore
-this argument.}
+\item{n.cores}{CPU worker limit. \code{NULL} uses \code{options(n.cores = ...)},
+then one worker. GPU kernels use device concurrency. Host stages can
+use fewer CPU workers when the selected route has a lower limit.}
 
 \item{storage}{\code{"auto"}, \code{"resident"}, or \code{"file_backed"}. When omitted,
 \code{options(storage = ...)} is used. A file-backed input must be
