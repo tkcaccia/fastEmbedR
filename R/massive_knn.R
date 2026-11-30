@@ -2114,6 +2114,8 @@ massive_sharded_result <- function(x, paths, setup, backend,
     graph$knn_provider <- "faissR"
     graph$residency <- massive_knn_residency(x, x)
     graph$resources <- setup$resources
+    if (backend == "cuda" && graph$exact)
+        graph$resources$effective_cpu_workers <- setup$workers
     if (backend == "metal" && length(timings))
         graph$resources$observed_metal_owned_buffer_peak_bytes <-
             timings[["metal_peak"]]
@@ -2660,9 +2662,12 @@ massive_full_knn_graph <- function(x, k, output, backend = "cpu",
     k <- controls$k
     backend <- controls$backend
     method <- controls$method
-    if (backend %in% c("cuda", "metal") && method == "exact" &&
-        normalize_nn_threads(n.cores) != 1L)
-        stop("GPU full KNN requires `n.cores = 1`.", call. = FALSE)
+    if (backend %in% c("cuda", "metal") && method == "exact") {
+        workers <- normalize_nn_threads(n.cores)
+        if (backend == "cuda" && is.null(devices)) n.cores <- 1L
+        else if (workers != 1L)
+            stop("GPU full KNN requires `n.cores = 1`.", call. = FALSE)
+    }
     target_recall <- massive_full_knn_target_recall(target_recall,
         backend, method)
     audit_rows <- controls$audit_rows

@@ -1,5 +1,8 @@
 # fastEmbedR 0.1
 
+* Exact file-backed CUDA KNN on the current device accepts `n.cores`
+  as an upper limit. The graph reports its one effective CPU worker.
+
 - Reference-sharded CUDA CAGRA self-search now prefers 4,096-query batches
   and overlaps CPU merging with GPU search in memory and for file-backed
   input when the available memory admits the additional buffers.
