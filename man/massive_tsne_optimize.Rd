@@ -48,7 +48,8 @@ massive_tsne_optimize(
 \item{max_step_norm}{Maximum update norm; \code{Inf} disables clipping.}
 
 \item{memory_limit}{Host RAM budget. Coordinated CUDA fits reserve one
-bounded attraction-edge buffer per requested device.}
+bounded attraction-edge buffer per requested device.
+For separate budgets, use \code{list(ram = "16GB", vram = "8GB")}.}
 
 \item{backend}{\code{"cpu"}, \code{"cuda"}, or \code{"metal"}. CUDA supports
 2D or 3D output with NCCL for multiple GPUs.}

@@ -909,12 +909,18 @@ massive_knn_devices_check <- function(x, n.cores) {
     }
 }
 
+massive_knn_device_worker_limit <- function(memory_limit, devices) {
+    ram <- massive_memory_bytes(memory_limit) / length(devices)
+    if (!is.list(memory_limit)) return(ram)
+    list(ram = ram, vram = fastembedr_memory_component(memory_limit, "vram"))
+}
+
 massive_knn_devices <- function(x, reference, k, output, n.cores,
                                 method, chunk_rows, memory_limit,
                                 checkpoint, resume, devices,
                                 target_recall = 0.99) {
     massive_knn_devices_check(x, n.cores)
-    worker_limit <- massive_memory_bytes(memory_limit) / length(devices)
+    worker_limit <- massive_knn_device_worker_limit(memory_limit, devices)
     setup <- massive_knn_setup(x, reference, k, output, "cuda", 1L,
         method, chunk_rows, worker_limit, resume,
         cuda_memory = FALSE, allow_final_resume = resume,
@@ -932,7 +938,7 @@ massive_knn_sharded_devices <- function(x, reference, k, output,
         checkpoint, resume, devices, method = "sharded_exact",
         checkpoint_every = 100L, target_recall = 0.99) {
     massive_knn_devices_check(x, n.cores)
-    worker_limit <- massive_memory_bytes(memory_limit) / length(devices)
+    worker_limit <- massive_knn_device_worker_limit(memory_limit, devices)
     request <- massive_landmark_sharded_setup(x, reference, k,
         output, "cuda", 1L, chunk_rows, reference_chunk_rows,
         worker_limit, FALSE, resume, devices[[1L]],
@@ -1139,6 +1145,9 @@ massive_full_knn_devices_checkpoint <- function(x, k, output,
         method, devices, chunk_rows, reference_chunk_rows,
         memory_limit, audit_rows, checkpoint_every, resume,
         target_recall = 0.99) {
+    budget <- massive_memory_bytes(memory_limit)
+    if (is.list(memory_limit)) budget <- c(ram = budget,
+        vram = fastembedr_device_memory_limit(memory_limit))
     signature <- massive_checkpoint_signature(list(version = 2L,
         implementation = massive_checkpoint_implementation_identity(),
         source = massive_checkpoint_source_identity(x),
@@ -1147,7 +1156,7 @@ massive_full_knn_devices_checkpoint <- function(x, k, output,
         gpu_identity = massive_cuda_device_uuids(devices),
         chunk_rows = chunk_rows,
         reference_chunk_rows = reference_chunk_rows,
-        memory_limit = massive_memory_bytes(memory_limit),
+        memory_limit = budget,
         audit_rows = audit_rows,
         checkpoint_every = checkpoint_every))
     sidecar <- massive_multigpu_checkpoint(output, signature,

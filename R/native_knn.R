@@ -371,6 +371,8 @@ run_precompute_knn <- function(x, k, metric, policy, n_threads,
 #' @param memory_limit Working-memory budget for file-backed KNN. CUDA also
 #'   uses it to cap estimated VRAM. When omitted,
 #'   `options(memory_limit = ...)` is used, or detected available RAM.
+#'   Use `list(ram = "16GB", vram = "8GB")` to set separate budgets.
+#'   The VRAM budget applies to each CUDA device.
 #' @param devices Optional distinct CUDA device indices. Device work
 #'   division depends on the selected KNN method. See Details.
 #' @param checkpoint Save completed file-backed KNN query blocks.
@@ -511,7 +513,7 @@ precompute_knn_backed <- function(data, k, metric, backend, n.cores,
     if (is.null(output)) stop(
         "File-backed KNN requires a new `output` file prefix.", call. = FALSE)
     limit <- memory_limit %||% fastembedr_memory_option()
-    memory_bytes <- massive_memory_bytes(limit)
+    memory_bytes <- file_cagra_working_memory(limit, backend)
     cuda_auto <- backend == "cuda" && identical(limit, "available")
     workers <- resolve_n_cores(n.cores)
     allow_ivf <- backend != "metal" || (!checkpoint && !resume && workers == 1L)
@@ -526,17 +528,10 @@ precompute_knn_backed <- function(data, k, metric, backend, n.cores,
             length(devices) != 1L && !checkpoint && !resume,
         cuda_devices = devices)
     selection <- select(allow_ivf)
-    if (selection$method == "cagra_sharded") return(
-        precompute_knn_file_cagra_sharded(data, k, output, selection,
-            audit_rows, devices, checkpoint || resume))
-    if (selection$method %in% c("cagra", "cagra_width4")) {
-        budget <- if (cuda_auto && length(devices) < 2L)
-            massive_cuda_memory_cpp()$free_bytes else memory_bytes
-        devices <- massive_validate_devices(devices, backend, data$nrow)
-        return(precompute_knn_file_cagra(data, k, output,
-            budget, selection, audit_rows, devices,
-            checkpoint || resume, workers))
-    }
+    if (selection$method %in% c("cagra", "cagra_width4", "cagra_sharded"))
+        return(precompute_knn_selected_cagra(data, k, output, selection,
+            audit_rows, devices, checkpoint || resume, workers, limit,
+            cuda_auto, memory_bytes, origin$format))
     if (backend == "metal" && selection$method == "ivf" &&
         !isTRUE(faissr_metal_file_ivf_plan_cpp(data, as.integer(k),
             memory_bytes)$fits)) selection <- select(FALSE)

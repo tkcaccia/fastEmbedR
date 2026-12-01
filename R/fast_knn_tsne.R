@@ -849,6 +849,7 @@ validate_tsne_affinity_scope <- function(affinity_k, massive) {
 #' @param memory_limit Conservative experimental RAM budget. When omitted for
 #'   file-backed input, uses `options(memory_limit = ...)`, or
 #'   detected available RAM.
+#'   Use `list(ram = "16GB", vram = "8GB")` for separate CUDA budgets.
 #' @param storage `"auto"`, `"resident"`, or `"file_backed"`. When omitted,
 #'   uses `options(storage = ...)`. Explicit `"resident"` on a
 #'   [massive_matrix()] file descriptor loads float32 input after a RAM and

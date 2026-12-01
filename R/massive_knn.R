@@ -40,12 +40,14 @@ massive_cuda_knn_budget <- function(info) {
 }
 
 massive_knn_cuda_resources <- function(resources, reference, k,
-                                        method, info) {
+                                        method, info, memory_limit = NULL) {
     reference_items <- as.double(reference$nrow) * reference$ncol
     fixed <- 128 * 1024^2 + reference_items *
         if (method == "ivf") 12 else 8
     per_row <- 4 * reference$ncol + 20 * k
     budget <- massive_cuda_knn_budget(info)
+    if (is.list(memory_limit))
+        budget <- min(budget, fastembedr_device_memory_limit(memory_limit))
     maximum <- floor((budget - fixed) / per_row)
     if (!is.finite(maximum) || maximum < 1) {
         stop("Estimated CUDA index and query buffers exceed the ",
@@ -601,7 +603,7 @@ massive_knn_setup <- function(x, reference, k, output, backend,
         chunk_rows, memory_limit)
     if (backend == "cuda" && cuda_memory)
         resources <- massive_knn_cuda_resources(resources, reference,
-            k, method, cuda_info)
+            k, method, cuda_info, memory_limit)
     if (backend == "metal") resources <- c(resources, list(
         metal_memory_model = "unified_shared",
         metal_buffer_bytes_estimate = 8 * reference$nrow * reference$ncol +

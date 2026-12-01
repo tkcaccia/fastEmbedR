@@ -128,15 +128,17 @@ CUDA full-graph route requires a device-resident 2D layout.}
 
 \item{output}{New \code{.f32} path for experimental file-backed coordinates.
 A one-call full fit writes KNN, fuzzy graph, and spectral initialization.
-Initialization has separate timing and backend records. On a single
-CUDA GPU, it caches the graph when the graph and the spectral workspace
-fit the budgets. Larger graphs use streamed CPU initialization.}
+Initialization has separate timing and backend records. CUDA spectral
+multiplication caches as much of the graph as the device budget permits
+and streams the remaining rows. With several CUDA devices, the first
+selected device performs this stage.}
 
 \item{chunk_rows}{Maximum experimental query rows per batch.}
 
 \item{memory_limit}{Conservative experimental RAM budget. When omitted for
 file-backed input, uses \code{options(memory_limit = ...)}, or
-detected available RAM.}
+detected available RAM.
+Use \code{list(ram = "16GB", vram = "8GB")} for separate CUDA budgets.}
 
 \item{refinement_epochs}{Fixed-reference UMAP projection epochs. In
 resident landmark mode, the default is 50 and an explicit zero disables

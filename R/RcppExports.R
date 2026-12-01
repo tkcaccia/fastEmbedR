@@ -697,16 +697,16 @@ massive_umap_optimize_cuda_cpp <- function(offsets_path, indices_path, weights_p
     .Call(`_fastEmbedR_massive_umap_optimize_cuda_cpp`, offsets_path, indices_path, weights_path, n_vertices, init_path, init_format, output, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, chunk_rows, edge_capacity, memory_limit_bytes, start_epoch, checkpoint_every, checkpoint_callback, visits_done, dimensions, layout_storage, devices, cache_graph, device_memory_limit)
 }
 
-massive_tsne_optimize_cuda_cpp <- function(offsets_path, indices_path, weights_path, access, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, edge_capacity, devices) {
-    .Call(`_fastEmbedR_massive_tsne_optimize_cuda_cpp`, offsets_path, indices_path, weights_path, access, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, edge_capacity, devices)
+massive_tsne_optimize_cuda_cpp <- function(offsets_path, indices_path, weights_path, access, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, edge_capacity, devices, graph_cache_budget = -1) {
+    .Call(`_fastEmbedR_massive_tsne_optimize_cuda_cpp`, offsets_path, indices_path, weights_path, access, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, edge_capacity, devices, graph_cache_budget)
 }
 
 massive_read_graph_edges_cpp <- function(indices_path, distances_path, n_vertices, k, access, first_row, count, max_bytes, kind) {
     .Call(`_fastEmbedR_massive_read_graph_edges_cpp`, indices_path, distances_path, n_vertices, k, access, first_row, count, max_bytes, kind)
 }
 
-massive_spectral_init_stream_cpp <- function(offsets_path, indices_path, weights_path, n_vertices, output, n_components, spectral_n_iter, seed, chunk_rows, memory_limit, use_metal = FALSE, use_cuda = FALSE, device_memory_limit = 0, cpu_workers = 1L) {
-    .Call(`_fastEmbedR_massive_spectral_init_stream_cpp`, offsets_path, indices_path, weights_path, n_vertices, output, n_components, spectral_n_iter, seed, chunk_rows, memory_limit, use_metal, use_cuda, device_memory_limit, cpu_workers)
+massive_spectral_init_stream_cpp <- function(offsets_path, indices_path, weights_path, n_vertices, output, n_components, spectral_n_iter, seed, chunk_rows, memory_limit, use_metal = FALSE, use_cuda = FALSE, device_memory_limit = 0, cpu_workers = 1L, stream_cuda = FALSE) {
+    .Call(`_fastEmbedR_massive_spectral_init_stream_cpp`, offsets_path, indices_path, weights_path, n_vertices, output, n_components, spectral_n_iter, seed, chunk_rows, memory_limit, use_metal, use_cuda, device_memory_limit, cpu_workers, stream_cuda)
 }
 
 massive_validate_csr_graph_cpp <- function(offsets_path, indices_path, weights_path, n_vertices) {

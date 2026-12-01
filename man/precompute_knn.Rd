@@ -45,7 +45,9 @@ silently copied to disk.}
 
 \item{memory_limit}{Working-memory budget for file-backed KNN. CUDA also
 uses it to cap estimated VRAM. When omitted,
-\code{options(memory_limit = ...)} is used, or detected available RAM.}
+\code{options(memory_limit = ...)} is used, or detected available RAM.
+Use \code{list(ram = "16GB", vram = "8GB")} to set separate budgets.
+The VRAM budget applies to each CUDA device.}
 
 \item{devices}{Optional distinct CUDA device indices. Device work
 division depends on the selected KNN method. See Details.}

@@ -346,13 +346,15 @@ assemble_umap_matrix_fit <- function(input, prepared, knn_state,
 #'   route requires a file-backed [massive_matrix()] and a new `.f32` output.
 #' @param output New `.f32` path for experimental file-backed coordinates.
 #'   A one-call full fit writes KNN, fuzzy graph, and spectral initialization.
-#'   Initialization has separate timing and backend records. On a single
-#'   CUDA GPU, it caches the graph when the graph and the spectral workspace
-#'   fit the budgets. Larger graphs use streamed CPU initialization.
+#'   Initialization has separate timing and backend records. CUDA spectral
+#'   multiplication caches as much of the graph as the device budget permits
+#'   and streams the remaining rows. With several CUDA devices, the first
+#'   selected device performs this stage.
 #' @param chunk_rows Maximum experimental query rows per batch.
 #' @param memory_limit Conservative experimental RAM budget. When omitted for
 #'   file-backed input, uses `options(memory_limit = ...)`, or
 #'   detected available RAM.
+#'   Use `list(ram = "16GB", vram = "8GB")` for separate CUDA budgets.
 #' @param storage `"auto"`, `"resident"`, or `"file_backed"`. When omitted,
 #'   uses `options(storage = ...)`. Explicit `"resident"` on a
 #'   [massive_matrix()] file descriptor loads float32 input after a RAM and

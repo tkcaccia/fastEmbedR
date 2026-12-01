@@ -50,7 +50,8 @@ the first epoch initializes the edge-sampling schedule.}
 
 \item{memory_limit}{Working-buffer budget. The default uses available RAM
 and, for CUDA, available device memory. Set \code{options(memory_limit = ...)}
-or pass an explicit cap to limit both. The full layout counts in
+or pass a cap to limit both. Use \code{list(ram = "16GB", vram = "8GB")}
+for separate budgets. The full layout counts in
 CPU RAM mode; OS page cache for a mapped layout is not capped by this
 value. CUDA preflights device allocations against free device memory;
 managed CUDA coordinates count against the host budget.}

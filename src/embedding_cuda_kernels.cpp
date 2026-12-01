@@ -44,6 +44,7 @@
 
 #include "pca_cuda_rsvd.cuh"
 #include "massive_umap_cuda.h"
+#include "umap_csr_cache.h"
 
 #ifdef FASTEMBEDR_HAS_RAFT
 #include <R_ext/Print.h>
@@ -2621,17 +2622,33 @@ template <int dimensions>
 __global__ void massive_tsne_attractive_rows_kernel(
     const int* row_ends, const int* indices, const float* weights,
     const float* current, float* gradient, int first, int rows,
-    float exaggeration) {
+    int edges, int vertices, unsigned int* invalid, float exaggeration) {
   constexpr int lanes = 32;
   const int lane = threadIdx.x % lanes;
   const int row = blockIdx.x * (blockDim.x / lanes) + threadIdx.x / lanes;
   if (row >= rows) return;
   const auto from = static_cast<std::size_t>(first + row) * dimensions;
-  const auto begin = static_cast<std::size_t>(row == 0 ? 0 : row_ends[row - 1]);
-  const auto end = static_cast<std::size_t>(row_ends[row]);
+  const int start = row == 0 ? 0 : row_ends[row - 1];
+  const int stop = row_ends[row];
+  if (start < 0 || stop < start || stop > edges ||
+      (row == rows - 1 && stop != edges)) {
+    if (lane == 0) atomicOr(invalid, 1u);
+    return;
+  }
+  const auto begin = static_cast<std::size_t>(start);
+  const auto end = static_cast<std::size_t>(stop);
   float total[dimensions] = {};
   for (auto edge = begin + lane; edge < end; edge += lanes) {
-    const auto to = static_cast<std::size_t>(indices[edge] - 1) * dimensions;
+    const int target = indices[edge];
+    const float weight = weights[edge];
+    const auto bits = __float_as_uint(weight);
+    const bool bad_weight = bits > 0x3f800000u && bits != 0x80000000u;
+    if (target < 1 || target > vertices || target == first + row + 1 ||
+        (edge > begin && target <= indices[edge - 1]) || bad_weight) {
+      atomicOr(invalid, 1u);
+      continue;
+    }
+    const auto to = static_cast<std::size_t>(target - 1) * dimensions;
     const float dx = current[from] - current[to];
     const float dy = current[from + 1] - current[to + 1];
     float dz = 0.0f;
@@ -2640,7 +2657,7 @@ __global__ void massive_tsne_attractive_rows_kernel(
       dz = current[from + 2] - current[to + 2];
       denominator = 1.0f + (dx * dx + dy * dy + dz * dz);
     }
-    const float factor = exaggeration * weights[edge] / denominator;
+    const float factor = exaggeration * weight / denominator;
     total[0] += factor * dx;
     total[1] += factor * dy;
     if constexpr (dimensions == 3) total[2] += factor * dz;
@@ -2926,6 +2943,7 @@ negative_samples_this_epoch_umap_schedule(float period,
   return samples > 0 ? samples : 0;
 }
 
+template <bool csr = false>
 __global__ void embed_epoch_coo_atomic_kernel(float* layout,
                                              const int* heads,
                                              const int* tails,
@@ -2933,17 +2951,27 @@ __global__ void embed_epoch_coo_atomic_kernel(float* layout,
                                              const float* epochs_per_sample,
                                              EmbedParams p,
                                              unsigned int epoch,
-                                             int n_edges_capacity) {
+                                             int n_edges_capacity,
+                                             float min_weight = 0.0f) {
   const int gid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (gid >= n_edges_capacity) return;
 
   const int head = heads[gid];
-  const int tail = tails[gid];
+  const int tail = tails[gid] - static_cast<int>(csr);
   if (head < 0 || head >= p.n || tail < 0 || tail >= p.n || head == tail) return;
 
-  const float period = epochs_per_sample[gid];
+  float weight = 0.0f;
+  float period;
+  if constexpr (csr) {
+    weight = weights[gid];
+    if (weight < min_weight) return;
+    period = __fdiv_rn(p.max_weight, fmaxf(weight, 1.0e-6f));
+  } else {
+    period = epochs_per_sample[gid];
+  }
   const int positive_samples = positive_samples_this_epoch_umap_schedule(period, epoch);
   if (positive_samples <= 0) return;
+  if constexpr (!csr) weight = weights[gid];
 
   const float alpha = p.learning_rate *
     (1.0f - static_cast<float>(epoch) / fmaxf(1.0f, static_cast<float>(p.n_epochs)));
@@ -2959,8 +2987,7 @@ __global__ void embed_epoch_coo_atomic_kernel(float* layout,
     const float dx = head_x - tail_x;
     const float dy = head_y - tail_y;
     const float d2 = fmaxf(eps, dx * dx + dy * dy);
-    const float w = weights[gid];
-    const float coeff = attractive_coeff(d2, w, p);
+    const float coeff = attractive_coeff(d2, weight, p);
     const float gx = clip4(coeff * dx) * alpha;
     const float gy = clip4(coeff * dy) * alpha;
     atomicAdd(layout + head_base, gx);
@@ -6286,14 +6313,17 @@ extern "C" int fastembedr_cuda_umap_optimize_coo(const int* heads,
   return 0;
 }
 
-// The file-backed spectral solver uploads CSR once and keeps its basis
-// projections in the caller. Both graph passes use the same weighted operator.
+// Keep whole cached rows and reuse a single slot for the streamed rows.
+// Both regions apply the same weighted operator to the same basis.
 struct MassiveSpectralCudaContext {
   // Release all initializer VRAM before admitting the optimizer cache.
   CudaWorkspace workspace{false};
   int vertices = 0;
   int block = 0;
-  std::uint64_t edges = 0;
+  int cached_rows = 0;
+  int next_row = 0;
+  std::uint64_t cached_edges = 0;
+  std::uint64_t tile_edges = 0;
   std::uint64_t* offsets = nullptr;
   std::uint32_t* neighbors = nullptr;
   float* weights = nullptr;
@@ -6304,24 +6334,28 @@ struct MassiveSpectralCudaContext {
 };
 
 __global__ void massive_spectral_cuda_multiply_kernel(
-    int vertices, int block, std::uint64_t edges,
+    int vertices, int block, int first, int rows, std::uint64_t edge_origin,
+    std::uint64_t edges,
     const std::uint64_t* offsets, const std::uint32_t* neighbors,
     const float* weights, const float* inv_degree, const float* input,
     float* output) {
-  const auto row = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x +
+  const auto local = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x +
     threadIdx.x;
-  if (row >= static_cast<std::uint64_t>(vertices)) return;
+  if (local >= static_cast<std::uint64_t>(rows)) return;
+  const auto row = static_cast<std::uint64_t>(first) + local;
   float sums[9] = {};
   const auto begin = offsets[row], end = offsets[row + 1];
-  bool valid = begin <= end && end <= edges;
+  bool valid = begin >= edge_origin && begin <= end &&
+    end - edge_origin <= edges;
   for (auto edge = begin; valid && edge < end; ++edge) {
-    const auto target = neighbors[edge];
+    const auto index = edge - edge_origin;
+    const auto target = neighbors[index];
     if (target == 0 || target > static_cast<std::uint32_t>(vertices)) {
       valid = false;
       break;
     }
     const auto neighbor = static_cast<std::size_t>(target - 1);
-    const float scaled = weights[edge] * inv_degree[neighbor];
+    const float scaled = weights[index] * inv_degree[neighbor];
     for (int col = 0; col < block; ++col) {
       sums[col] += scaled * input[neighbor * block + col];
     }
@@ -6336,18 +6370,37 @@ extern "C" void fastembedr_massive_spectral_cuda_destroy(void* raw) {
   delete static_cast<MassiveSpectralCudaContext*>(raw);
 }
 
+static int spectral_upload_values(MassiveSpectralCudaContext& ctx,
+    float* device, const double* source, std::size_t values) {
+  for (std::size_t first = 0; first < values;) {
+    const auto count = std::min(ctx.staging.size(), values - first);
+    std::copy_n(source + first, count, ctx.staging.begin());
+    if (check_cuda(cudaMemcpy(device + first, ctx.staging.data(),
+          count * sizeof(float), cudaMemcpyHostToDevice),
+        "cudaMemcpy(spectral upload)")) return 1;
+    first += count;
+  }
+  return 0;
+}
+
 extern "C" void* fastembedr_massive_spectral_cuda_create(
-    int vertices, int block, std::uint64_t edges, const double* inv_degree) {
+    int vertices, int block, int cached_rows, std::uint64_t cached_edges,
+    std::uint64_t tile_edges, const double* inv_degree) {
   embedding_last_error.clear();
+  const auto edges = cached_edges + tile_edges;
   if (vertices < 2 || block < 2 || block > 9 || edges == 0 ||
-      edges > SIZE_MAX / 16u || inv_degree == nullptr) {
+      edges < cached_edges || edges > SIZE_MAX / 16u ||
+      cached_rows < 0 || cached_rows > vertices ||
+      (cached_rows < vertices && tile_edges == 0) || inv_degree == nullptr) {
     set_embedding_error("invalid file-backed CUDA spectral dimensions");
     return nullptr;
   }
   auto ctx = std::make_unique<MassiveSpectralCudaContext>();
   ctx->vertices = vertices;
   ctx->block = block;
-  ctx->edges = edges;
+  ctx->cached_rows = cached_rows;
+  ctx->cached_edges = cached_edges;
+  ctx->tile_edges = tile_edges;
   const auto rows = static_cast<std::size_t>(vertices);
   const auto values = rows * block;
   const auto bytes = align_bytes((rows + 1) * sizeof(std::uint64_t)) +
@@ -6365,11 +6418,9 @@ extern "C" void* fastembedr_massive_spectral_cuda_create(
   ctx->output = ctx->workspace.alloc<float>(values, "spectral output");
   if (!ctx->offsets || !ctx->neighbors || !ctx->weights ||
       !ctx->inv_degree || !ctx->input || !ctx->output) return nullptr;
-  ctx->staging.resize(values);
-  std::copy_n(inv_degree, rows, ctx->staging.begin());
-  if (check_cuda(cudaMemcpy(ctx->inv_degree, ctx->staging.data(),
-        rows * sizeof(float), cudaMemcpyHostToDevice),
-        "cudaMemcpy(spectral degree upload)")) return nullptr;
+  ctx->staging.resize(std::min(values, kSpectralTransferValues));
+  if (spectral_upload_values(*ctx, ctx->inv_degree, inv_degree, rows))
+    return nullptr;
   return ctx.release();
 }
 
@@ -6384,7 +6435,8 @@ extern "C" int fastembedr_massive_spectral_cuda_upload(
   void* arrays[] = {ctx->offsets, ctx->neighbors, ctx->weights};
   const std::size_t sizes[] = {
     (static_cast<std::size_t>(ctx->vertices) + 1) * sizeof(std::uint64_t),
-    ctx->edges * sizeof(std::uint32_t), ctx->edges * sizeof(float)};
+    ctx->cached_edges * sizeof(std::uint32_t),
+    ctx->cached_edges * sizeof(float)};
   if (offset > sizes[field] || bytes > sizes[field] - offset) {
     set_embedding_error("CUDA spectral graph upload exceeds its extent");
     return 1;
@@ -6393,21 +6445,63 @@ extern "C" int fastembedr_massive_spectral_cuda_upload(
     values, bytes, cudaMemcpyHostToDevice), "cudaMemcpy(spectral CSR upload)");
 }
 
-extern "C" int fastembedr_massive_spectral_cuda_multiply(
-    void* raw, const double* input, double* output) {
+static int spectral_cuda_rows(const MassiveSpectralCudaContext& ctx,
+    int first, int rows, std::uint64_t origin, std::uint64_t edges,
+    std::uint64_t slot) {
+  massive_spectral_cuda_multiply_kernel<<<(rows - 1) / 256 + 1, 256>>>(
+    ctx.vertices, ctx.block, first, rows, origin, edges, ctx.offsets,
+    ctx.neighbors + slot, ctx.weights + slot, ctx.inv_degree,
+    ctx.input, ctx.output);
+  return check_cuda(cudaGetLastError(), "CUDA spectral multiply launch");
+}
+
+extern "C" int fastembedr_massive_spectral_cuda_begin(
+    void* raw, const double* input) {
   auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
-  const auto values = ctx.staging.size();
-  const auto bytes = values * sizeof(float);
-  std::copy_n(input, values, ctx.staging.begin());
-  if (check_cuda(cudaMemcpy(ctx.input, ctx.staging.data(), bytes,
-        cudaMemcpyHostToDevice), "cudaMemcpy(spectral basis upload)")) return 1;
-  massive_spectral_cuda_multiply_kernel<<<(ctx.vertices - 1) / 256 + 1, 256>>>(
-    ctx.vertices, ctx.block, ctx.edges, ctx.offsets, ctx.neighbors, ctx.weights,
-    ctx.inv_degree, ctx.input, ctx.output);
-  if (check_cuda(cudaGetLastError(), "CUDA spectral multiply launch") ||
-      check_cuda(cudaMemcpy(ctx.staging.data(), ctx.output, bytes,
-        cudaMemcpyDeviceToHost), "cudaMemcpy(spectral basis download)")) return 1;
-  std::copy_n(ctx.staging.begin(), values, output);
+  const auto values = static_cast<std::size_t>(ctx.vertices) * ctx.block;
+  if (spectral_upload_values(ctx, ctx.input, input, values)) return 1;
+  ctx.next_row = ctx.cached_rows;
+  return ctx.cached_rows ? spectral_cuda_rows(ctx, 0, ctx.cached_rows,
+    0, ctx.cached_edges, 0) : 0;
+}
+
+extern "C" int fastembedr_massive_spectral_cuda_tile(
+    void* raw, int first, int rows, std::uint64_t origin,
+    std::uint64_t edges, const void* neighbors, const void* weights) {
+  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+  if (first != ctx.next_row || rows < 1 || first > ctx.vertices - rows ||
+      edges > ctx.tile_edges || origin < ctx.cached_edges ||
+      !neighbors || !weights) {
+    set_embedding_error("invalid CUDA spectral tile");
+    return 1;
+  }
+  const auto start = ctx.cached_edges;
+  if (edges && (check_cuda(cudaMemcpy(ctx.neighbors + start, neighbors,
+        edges * sizeof(std::uint32_t), cudaMemcpyHostToDevice),
+      "cudaMemcpy(spectral tile neighbors)") ||
+      check_cuda(cudaMemcpy(ctx.weights + start, weights,
+        edges * sizeof(float), cudaMemcpyHostToDevice),
+      "cudaMemcpy(spectral tile weights)"))) return 1;
+  if (spectral_cuda_rows(ctx, first, rows, origin, edges, start)) return 1;
+  ctx.next_row = first + rows;
+  return 0;
+}
+
+extern "C" int fastembedr_massive_spectral_cuda_end(void* raw, double* output) {
+  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+  if (ctx.next_row != ctx.vertices) {
+    set_embedding_error("CUDA spectral multiply did not cover every row");
+    return 1;
+  }
+  const auto values = static_cast<std::size_t>(ctx.vertices) * ctx.block;
+  for (std::size_t first = 0; first < values;) {
+    const auto count = std::min(ctx.staging.size(), values - first);
+    if (check_cuda(cudaMemcpy(ctx.staging.data(), ctx.output + first,
+          count * sizeof(float), cudaMemcpyDeviceToHost),
+        "cudaMemcpy(spectral basis download)")) return 1;
+    std::copy_n(ctx.staging.begin(), count, output + first);
+    first += count;
+  }
   return 0;
 }
 
@@ -6423,6 +6517,7 @@ struct MassiveUmapCudaContext {
   float* periods = nullptr;
   int* graph_cache = nullptr;
   std::size_t cache_capacity = 0;
+  bool csr_cache = false;
   std::size_t edges_uploaded = 0;
   std::vector<int> cached_batches;
 };
@@ -6540,7 +6635,8 @@ extern "C" int fastembedr_massive_umap_cuda_upload(
 
 // Cache only when the graph fits the admitted one-device budget.
 extern "C" int fastembedr_massive_umap_cuda_cache_begin(
-    void* raw, std::uint64_t edges, double memory_limit) {
+    void* raw, std::uint64_t edges, double memory_limit,
+    std::uint64_t* csr_edges) {
   auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
   if (ctx == nullptr || ctx->graph_cache != nullptr) {
     set_embedding_error("invalid CUDA UMAP graph cache request");
@@ -6549,32 +6645,41 @@ extern "C" int fastembedr_massive_umap_cuda_cache_begin(
   constexpr auto edge_bytes = 2 * sizeof(int) + 2 * sizeof(float);
   constexpr auto reserve = 64u * 1024u * 1024u;
   if (edges == 0 || edges > SIZE_MAX / edge_bytes) return 0;
-  const auto bytes = static_cast<std::size_t>(edges) * edge_bytes;
   const double occupied = static_cast<double>(ctx->vertices) *
     ctx->dimensions * sizeof(float) + ctx->capacity * double(edge_bytes);
   std::size_t free = 0, total = 0;
   if (check_cuda(cudaMemGetInfo(&free, &total),
         "cudaMemGetInfo(file-backed UMAP graph cache)")) return -1;
+  if (csr_edges) {
+    *csr_edges = umap_csr_cache_edges(edges, ctx->capacity, occupied,
+                                     memory_limit, free);
+    if (!*csr_edges) return 0;
+    edges = *csr_edges;
+  }
+  const auto bytes = static_cast<std::size_t>(edges) *
+    (csr_edges ? sizeof(int) + sizeof(float) : edge_bytes);
   if (bytes > memory_limit - occupied || bytes > double(free) - reserve)
     return 0;
   if (check_cuda(cudaMalloc(reinterpret_cast<void**>(&ctx->graph_cache),
         bytes), "cudaMalloc(file-backed UMAP graph cache)")) return -1;
   ctx->cache_capacity = static_cast<std::size_t>(edges);
+  ctx->csr_cache = csr_edges != nullptr;
   return 1;
 }
 
+template <bool csr = false>
 int massive_umap_cuda_launch(MassiveUmapCudaContext* ctx,
     const int* heads, const int* tails, const float* weights,
-    const float* periods, int edges, int epoch) {
+    const float* periods, int edges, int epoch, float min_weight = 0.0f) {
   const int blocks = (edges - 1) / 256 + 1;
   if (ctx->dimensions == 3) {
-    embed_epoch_coo_atomic_3d_kernel<<<blocks, 256>>>(ctx->layout,
+    embed_epoch_coo_atomic_3d_kernel<csr><<<blocks, 256>>>(ctx->layout,
       heads, tails, weights, periods, ctx->params,
-      static_cast<unsigned int>(epoch), edges);
+      static_cast<unsigned int>(epoch), edges, min_weight);
   } else {
-    embed_epoch_coo_atomic_kernel<<<blocks, 256>>>(ctx->layout,
+    embed_epoch_coo_atomic_kernel<csr><<<blocks, 256>>>(ctx->layout,
       heads, tails, weights, periods, ctx->params,
-      static_cast<unsigned int>(epoch), edges);
+      static_cast<unsigned int>(epoch), edges, min_weight);
   }
   return check_cuda(cudaGetLastError(), "massive CUDA UMAP edge kernel");
 }
@@ -6582,7 +6687,8 @@ int massive_umap_cuda_launch(MassiveUmapCudaContext* ctx,
 extern "C" int fastembedr_massive_umap_cuda_cache_replay(
     void* raw, int epoch) {
   auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
-  if (!ctx || !ctx->graph_cache || ctx->cached_batches.empty() ||
+  if (!ctx || !ctx->graph_cache || ctx->csr_cache ||
+      ctx->cached_batches.empty() ||
       epoch < 1 || epoch >= ctx->params.n_epochs) {
     set_embedding_error("invalid CUDA UMAP graph cache replay");
     return 1;
@@ -6622,7 +6728,7 @@ extern "C" int fastembedr_massive_umap_cuda_step(
   auto* d_tails = ctx->tails;
   auto* d_weights = ctx->weights;
   auto* d_periods = ctx->periods;
-  if (ctx->graph_cache) {
+  if (ctx->graph_cache && !ctx->csr_cache) {
     const auto capacity = ctx->cache_capacity;
     if (items > capacity - ctx->edges_uploaded) {
       set_embedding_error("file-backed CUDA UMAP exceeded its graph cache");
@@ -6645,11 +6751,74 @@ extern "C" int fastembedr_massive_umap_cuda_step(
         edges, epoch) ||
       check_cuda(cudaDeviceSynchronize(),
         "massive CUDA UMAP edge synchronization")) return 1;
-  if (ctx->graph_cache) {
+  if (ctx->graph_cache && !ctx->csr_cache) {
     ctx->cached_batches.push_back(edges);
     ctx->edges_uploaded += items;
   }
   return 0;
+}
+
+__global__ void massive_umap_expand_csr_heads(int* heads,
+    const int* ends, int first, int rows) {
+  constexpr int lanes = 32;
+  const int lane = threadIdx.x % lanes;
+  const auto row = blockIdx.x * (blockDim.x / lanes) + threadIdx.x / lanes;
+  if (row >= static_cast<unsigned int>(rows)) return;
+  const auto begin = static_cast<std::size_t>(row == 0 ? 0 : ends[row - 1]);
+  const auto end = static_cast<std::size_t>(ends[row]);
+  for (auto edge = begin + lane; edge < end; edge += lanes)
+    heads[edge] = first + row;
+}
+
+extern "C" int fastembedr_massive_umap_cuda_step_csr(
+    void* raw, int first, int rows, const int* row_ends, const void* tails,
+    const void* weights, int edges, int epoch, float min_weight,
+    std::uint64_t first_edge) {
+  auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
+  const bool use_cache = ctx && ctx->csr_cache &&
+    umap_csr_cache_contains(ctx->cache_capacity, first_edge, edges);
+  const bool upload = tails && weights;
+  if (!ctx || (ctx->graph_cache && !ctx->csr_cache) || row_ends == nullptr ||
+      (bool(tails) != bool(weights)) || (!upload && !use_cache) ||
+      first < 0 || first >= ctx->vertices ||
+      rows < 1 || rows > ctx->vertices - first || rows > ctx->capacity ||
+      edges < 1 || edges > ctx->capacity || row_ends[rows - 1] != edges ||
+      epoch < 0 || epoch >= ctx->params.n_epochs ||
+      !std::isfinite(min_weight) || min_weight < 0.0f) {
+    set_embedding_error("invalid massive CUDA UMAP CSR batch");
+    return 1;
+  }
+  // The streamed route uses the period workspace for relative row ends.
+  auto* ends = reinterpret_cast<int*>(ctx->periods);
+  const auto edge_bytes = static_cast<std::size_t>(edges) * sizeof(float);
+  const auto row_bytes = static_cast<std::size_t>(rows) * sizeof(int);
+  auto* d_tails = ctx->tails;
+  auto* d_weights = ctx->weights;
+  if (use_cache) {
+    if (upload ? first_edge != ctx->edges_uploaded :
+        !umap_csr_cache_contains(ctx->edges_uploaded, first_edge, edges)) {
+      set_embedding_error("CUDA UMAP CSR cache transfer is out of order");
+      return 1;
+    }
+    d_tails = ctx->graph_cache + first_edge;
+    d_weights = reinterpret_cast<float*>(
+      ctx->graph_cache + ctx->cache_capacity) + first_edge;
+  }
+  if (check_cuda(cudaMemcpy(ends, row_ends, row_bytes, cudaMemcpyHostToDevice),
+        "CUDA UMAP CSR row ends") ||
+      (upload && (check_cuda(cudaMemcpy(d_tails, tails, edge_bytes,
+        cudaMemcpyHostToDevice), "CUDA UMAP CSR targets") ||
+      check_cuda(cudaMemcpy(d_weights, weights, edge_bytes,
+        cudaMemcpyHostToDevice), "CUDA UMAP CSR weights")))) return 1;
+  if (upload && use_cache) ctx->edges_uploaded += edges;
+  constexpr int threads = 256;
+  constexpr int rows_per_block = threads / 32;
+  massive_umap_expand_csr_heads<<<(rows - 1) / rows_per_block + 1, threads>>>(
+    ctx->heads, ends, first, rows);
+  return check_cuda(cudaGetLastError(), "CUDA UMAP CSR head expansion") ||
+    massive_umap_cuda_launch<true>(ctx, ctx->heads, d_tails, d_weights,
+      nullptr, edges, epoch, min_weight) ||
+    check_cuda(cudaDeviceSynchronize(), "CUDA UMAP CSR step");
 }
 
 extern "C" int fastembedr_massive_umap_cuda_finish_epoch(void* raw) {
@@ -7318,6 +7487,7 @@ struct MassiveTsneCudaContext {
   cudaEvent_t repulsion_start = nullptr;
   cudaEvent_t repulsion_end = nullptr;
   bool owns_stream = false;
+  bool csr_validation_pending = false;
   cufftHandle forward = 0;
   cufftHandle inverse = 0;
   cufftHandle fft3d = 0;
@@ -7343,6 +7513,7 @@ struct MassiveTsneCudaContext {
   int* tails = nullptr;
   float* weights = nullptr;
   int* graph_cache = nullptr;
+  bool csr_cache = false;
   std::size_t edge_count = 0;
   std::size_t edges_uploaded = 0;
   std::vector<int> graph_batches;
@@ -7357,6 +7528,11 @@ struct MassiveTsneCudaContext {
   int bound_blocks = 0;
   int bins3d = 0;
   std::size_t cube3d = 0;
+
+  unsigned int* csr_invalid() {
+    // Repulsion has finished using stats. The layout update overwrites it.
+    return reinterpret_cast<unsigned int*>(stats);
+  }
 
   ~MassiveTsneCudaContext() {
     if (fft3d != 0) cufftDestroy(fft3d);
@@ -7691,7 +7867,7 @@ extern "C" int fastembedr_massive_tsne_cuda_repulsion_ms(
 
 // Return 1 for an admitted cache, 0 for bounded streaming, and -1 on error.
 extern "C" int fastembedr_massive_tsne_cuda_cache_begin(void* raw,
-    std::uint64_t edges) {
+    std::uint64_t edges, double cache_budget, std::uint64_t* csr_edges) {
   auto* ctx = static_cast<MassiveTsneCudaContext*>(raw);
   if (ctx == nullptr || ctx->graph_cache != nullptr) {
     set_embedding_error("invalid file-backed t-SNE graph cache request");
@@ -7703,11 +7879,19 @@ extern "C" int fastembedr_massive_tsne_cuda_cache_begin(void* raw,
   std::size_t free = 0, total = 0;
   if (check_cuda(cudaMemGetInfo(&free, &total),
         "cudaMemGetInfo(file-backed t-SNE cache)")) return -1;
-  const auto bytes = static_cast<std::size_t>(edges) * edge_bytes;
-  if (free <= reserve || bytes > (free - reserve) / 2u) return 0;
+  auto bytes = static_cast<std::size_t>(edges) * edge_bytes;
+  if (csr_edges) {
+    const double limit = cache_budget >= 0 ? cache_budget :
+      std::numeric_limits<double>::infinity();
+    *csr_edges = umap_csr_cache_edges(edges, ctx->capacity, 0, limit, free);
+    if (!*csr_edges) return 0;
+    edges = *csr_edges;
+    bytes = static_cast<std::size_t>(edges) * 8;
+  } else if (free <= reserve || bytes > (free - reserve) / 2u) return 0;
   if (check_cuda(cudaMalloc(reinterpret_cast<void**>(&ctx->graph_cache),
         bytes), "cudaMalloc(file-backed t-SNE graph cache)")) return -1;
   ctx->edge_count = static_cast<std::size_t>(edges);
+  ctx->csr_cache = csr_edges != nullptr;
   return 1;
 }
 
@@ -7727,7 +7911,7 @@ void massive_tsne_cuda_launch_attraction(MassiveTsneCudaContext* ctx,
 extern "C" int fastembedr_massive_tsne_cuda_cache_replay(void* raw,
     float exaggeration) {
   auto* ctx = static_cast<MassiveTsneCudaContext*>(raw);
-  if (ctx == nullptr || ctx->graph_cache == nullptr ||
+  if (ctx == nullptr || ctx->graph_cache == nullptr || ctx->csr_cache ||
       ctx->edges_uploaded != ctx->edge_count ||
       !std::isfinite(exaggeration) || exaggeration <= 0.0f) {
     set_embedding_error("incomplete file-backed t-SNE graph cache");
@@ -7753,7 +7937,7 @@ extern "C" int fastembedr_massive_tsne_cuda_attract(
     void* raw, const int* heads, const int* tails,
     const float* weights, int edges, float exaggeration) {
   auto* ctx = static_cast<MassiveTsneCudaContext*>(raw);
-  if (ctx == nullptr || heads == nullptr || tails == nullptr ||
+  if (ctx == nullptr || ctx->csr_cache || heads == nullptr || tails == nullptr ||
       weights == nullptr || edges < 1 || edges > ctx->capacity ||
       !std::isfinite(exaggeration) || exaggeration <= 0.0f) {
     set_embedding_error("invalid massive CUDA t-SNE edge batch");
@@ -7796,10 +7980,11 @@ extern "C" int fastembedr_massive_tsne_cuda_attract(
 
 extern "C" int fastembedr_massive_tsne_cuda_attract_rows(
     void* raw, int first_row, int rows, const int* row_ends,
-    const void* indices, const void* weights, int edges, float exaggeration) {
+    const void* indices, const void* weights, int edges, float exaggeration,
+    std::uint64_t graph_offset) {
   auto* ctx = static_cast<MassiveTsneCudaContext*>(raw);
-  if (ctx == nullptr || ctx->graph_cache != nullptr ||
-      row_ends == nullptr || indices == nullptr || weights == nullptr ||
+  if (ctx == nullptr || (ctx->graph_cache != nullptr && !ctx->csr_cache) ||
+      row_ends == nullptr || ((indices == nullptr) != (weights == nullptr)) ||
       first_row < 0 || first_row >= ctx->n ||
       rows < 1 || rows > ctx->n - first_row || rows > ctx->capacity ||
       edges < 1 || edges > ctx->capacity ||
@@ -7807,29 +7992,52 @@ extern "C" int fastembedr_massive_tsne_cuda_attract_rows(
     set_embedding_error("invalid massive CUDA t-SNE CSR batch");
     return 1;
   }
+  const bool cached = ctx->csr_cache &&
+    umap_csr_cache_contains(ctx->edge_count, graph_offset, edges);
+  if ((!cached && indices == nullptr) ||
+      (cached && indices && graph_offset != ctx->edges_uploaded) ||
+      (cached && !indices &&
+       !umap_csr_cache_contains(ctx->edges_uploaded, graph_offset, edges))) {
+    set_embedding_error("invalid CUDA t-SNE CSR cache access");
+    return 1;
+  }
+  auto* d_tails = ctx->tails;
+  auto* d_weights = ctx->weights;
+  if (cached) {
+    d_tails = ctx->graph_cache + graph_offset;
+    d_weights = reinterpret_cast<float*>(d_tails + ctx->edge_count);
+  }
+  if (!ctx->csr_validation_pending) {
+    if (check_cuda(cudaMemsetAsync(ctx->csr_invalid(), 0, sizeof(unsigned int),
+          ctx->stream), "CUDA t-SNE CSR validation reset")) return 1;
+    ctx->csr_validation_pending = true;
+  }
   const auto edge_bytes = static_cast<std::size_t>(edges) * sizeof(float);
   const auto row_bytes = static_cast<std::size_t>(rows) * sizeof(int);
   if (check_cuda(cudaMemcpyAsync(ctx->heads, row_ends, row_bytes,
         cudaMemcpyHostToDevice, ctx->stream), "CUDA t-SNE CSR offsets") ||
-      check_cuda(cudaMemcpyAsync(ctx->tails, indices, edge_bytes,
+      (indices && (check_cuda(cudaMemcpyAsync(d_tails, indices, edge_bytes,
         cudaMemcpyHostToDevice, ctx->stream), "CUDA t-SNE CSR indices") ||
-      check_cuda(cudaMemcpyAsync(ctx->weights, weights, edge_bytes,
-        cudaMemcpyHostToDevice, ctx->stream), "CUDA t-SNE CSR weights"))
+      check_cuda(cudaMemcpyAsync(d_weights, weights, edge_bytes,
+        cudaMemcpyHostToDevice, ctx->stream), "CUDA t-SNE CSR weights"))))
     return 1;
   constexpr int threads = 256;
   constexpr int rows_per_block = threads / 32;
   const int blocks = (rows - 1) / rows_per_block + 1;
   if (ctx->dimensions == 3) {
     massive_tsne_attractive_rows_kernel<3><<<blocks, threads, 0, ctx->stream>>>(
-      ctx->heads, ctx->tails, ctx->weights, ctx->current, ctx->gradient,
-      first_row, rows, exaggeration);
+      ctx->heads, d_tails, d_weights, ctx->current, ctx->gradient,
+      first_row, rows, edges, ctx->n, ctx->csr_invalid(), exaggeration);
   } else {
     massive_tsne_attractive_rows_kernel<2><<<blocks, threads, 0, ctx->stream>>>(
-      ctx->heads, ctx->tails, ctx->weights, ctx->current, ctx->gradient,
-      first_row, rows, exaggeration);
+      ctx->heads, d_tails, d_weights, ctx->current, ctx->gradient,
+      first_row, rows, edges, ctx->n, ctx->csr_invalid(), exaggeration);
   }
-  return check_cuda(cudaGetLastError(), "massive CUDA t-SNE CSR launch") ||
-    check_cuda(cudaStreamSynchronize(ctx->stream), "CUDA t-SNE CSR batch");
+  if (check_cuda(cudaGetLastError(), "massive CUDA t-SNE CSR launch") ||
+      check_cuda(cudaStreamSynchronize(ctx->stream), "CUDA t-SNE CSR batch"))
+    return 1;
+  if (cached && indices) ctx->edges_uploaded += edges;
+  return 0;
 }
 
 extern "C" int fastembedr_massive_tsne_cuda_finish(
@@ -7842,6 +8050,19 @@ extern "C" int fastembedr_massive_tsne_cuda_finish(
       min_gain <= 0.0f || max_step_norm <= 0.0f) {
     set_embedding_error("invalid massive CUDA t-SNE update");
     return 1;
+  }
+  if (ctx->csr_validation_pending) {
+    unsigned int invalid = 0;
+    if (check_cuda(cudaMemcpyAsync(&invalid, ctx->csr_invalid(),
+          sizeof(invalid), cudaMemcpyDeviceToHost, ctx->stream),
+          "CUDA t-SNE CSR validation result") ||
+        check_cuda(cudaStreamSynchronize(ctx->stream),
+          "CUDA t-SNE CSR validation wait")) return 1;
+    ctx->csr_validation_pending = false;
+    if (invalid != 0u) {
+      set_embedding_error("CSR graph has invalid targets or weights.");
+      return 1;
+    }
   }
   if (ctx->dimensions == 3) {
     cuda_tsne_update_3d<<<ctx->point_blocks, 256,

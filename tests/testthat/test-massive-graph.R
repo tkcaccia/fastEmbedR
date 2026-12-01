@@ -2191,10 +2191,11 @@ test_that("streamed CUDA t-SNE uses its FFT optimizer", {
     cpu_path <- tempfile(fileext = ".f32")
     cuda_path <- tempfile(fileext = ".f32")
     public_path <- tempfile(fileext = ".f32")
+    prefix_path <- tempfile(fileext = ".f32")
     csr_path <- tempfile(fileext = ".f32")
     reference_path <- tempfile(fileext = ".f32")
     on.exit(unlink(c(inputs, edges, init_path, cpu_path,
-        cuda_path, public_path, csr_path, reference_path,
+        cuda_path, public_path, prefix_path, csr_path, reference_path,
         paste0(affinity, ".affinity.rds"))))
     n <- 32L
     ids <- outer(seq_len(n), 1:4,
@@ -2217,8 +2218,8 @@ test_that("streamed CUDA t-SNE uses its FFT optimizer", {
     observed <- massive_read_rows(cuda, 1L, n)
     expect_identical(cuda$backend, "native_cuda_fft_graph_stream")
     expect_identical(cuda$optimizer, "fft_grid_cuda_cufft")
-    expect_identical(cuda$resources$graph_feeder, "cached_device")
-    expect_equal(cuda$resources$device_graph_cache_bytes, graph$n_edges * 12)
+    expect_identical(cuda$resources$graph_feeder, "cached_csr_device")
+    expect_equal(cuda$resources$device_graph_cache_bytes, graph$n_edges * 8)
     stages <- unlist(cuda$stage_seconds, use.names = TRUE)
     expect_named(stages, c("repulsion_enqueue", "graph_visit",
         "attraction_sync", "update_sync", "output_write"))
@@ -2236,6 +2237,22 @@ test_that("streamed CUDA t-SNE uses its FFT optimizer", {
     expect_identical(public$backend, "native_cuda_fft_graph_stream")
     expect_equal(massive_read_rows(public, 1L, n), observed,
         tolerance = 1e-4)
+    prefix <- local({
+        previous <- options(fastEmbedR.cuda_tsne_csr_device_cache = TRUE)
+        on.exit(options(previous))
+        tsne(graph, perplexity = 4, n_components = 2L, Y_init = start,
+            backend = "cuda", massive = "out_of_core_graph",
+            output = prefix_path, early_exaggeration_iter = 2L, n_iter = 3L,
+            learning_rate = 1, max_step_norm = Inf,
+            memory_limit = list(ram = "1GB", vram = "1GB"))
+    })
+    expect_identical(prefix$backend, "native_cuda_fft_graph_stream")
+    expect_identical(prefix$resources$graph_feeder, "cached_csr_device")
+    expect_equal(prefix$resources$cached_csr_edges, graph$n_edges)
+    expect_equal(prefix$resources$device_graph_cache_bytes, 8 * graph$n_edges)
+    expect_lte(prefix$resources$estimated_peak_vram_bytes, 1024^3)
+    expect_lt(prefix$resources$graph_upload_payload_bytes, 40 * graph$n_edges)
+    expect_equal(massive_read_rows(prefix, 1L, n), observed, tolerance = 1e-4)
     single <- list(graph, start, early_exaggeration_iter = 0L,
         n_iter = 1L, learning_rate = 1, memory_limit = "1GB")
     reference <- do.call(massive_tsne_optimize,
@@ -3147,11 +3164,12 @@ test_that("CUDA streams fuzzy UMAP edges without CPU fallback", {
     one_batch_path <- tempfile(fileext = ".f32")
     public_path <- tempfile(fileext = ".f32")
     checkpoint_path <- tempfile(fileext = ".f32")
+    csr_paths <- replicate(2L, tempfile(fileext = ".f32"))
     on.exit(unlink(c(paste0(source, c(".indices.u32",
         ".distances.f32")), paste0(prefix, c(".offsets.u64",
         ".indices.u32", ".weights.f32")), init_path, output,
         explicit_path, one_batch_path, managed_path, public_path,
-        checkpoint_path,
+        csr_paths, checkpoint_path,
         paste0(checkpoint_path, ".checkpoint.rds"),
         Sys.glob(paste0(checkpoint_path, ".epoch_*.f32")),
         paste0(prefix, ".work")),
@@ -3171,7 +3189,8 @@ test_that("CUDA streams fuzzy UMAP edges without CPU fallback", {
         endian = "little")
     init <- massive_matrix(init_path, n, 2L)
     fitted <- local({
-        previous <- options(fastEmbedR.cuda_umap_graph_cache = FALSE)
+        previous <- options(fastEmbedR.cuda_umap_graph_cache = FALSE,
+            fastEmbedR.cuda_umap_csr_device_cache = FALSE)
         on.exit(options(previous))
         massive_umap_optimize(graph, init, output,
             n_epochs = 30L, negative_sample_rate = 2L,
@@ -3179,6 +3198,30 @@ test_that("CUDA streams fuzzy UMAP edges without CPU fallback", {
             memory_limit = "256MB", backend = "cuda")
     })
     expect_identical(fitted$native_backend_used, "native_cuda_umap_stream")
+    expect_identical(fitted$resources$graph_feeder, "serial")
+    expect_null(fitted$resources$uploaded_graph_edges_this_call)
+    csr <- local({
+        previous <- options(fastEmbedR.cuda_umap_graph_cache = FALSE,
+            fastEmbedR.cuda_umap_csr_device_cache = TRUE)
+        on.exit(options(previous))
+        lapply(seq_along(csr_paths), function(i)
+            massive_umap_optimize(graph, init, csr_paths[i],
+                n_epochs = 30L, negative_sample_rate = 2L,
+                learning_rate = 0.05, chunk_rows = 3L, backend = "cuda",
+                memory_limit = c("256MB", "512MB")[i]))
+    })
+    expect_identical(csr[[1L]]$resources$graph_feeder, "csr_rows")
+    expect_identical(csr[[2L]]$resources$graph_feeder, "cached_csr_device")
+    expect_identical(csr[[2L]]$native_backend_used, "native_cuda_umap_cached")
+    expect_true(csr[[2L]]$parameters$csr_device_cache)
+    expect_equal(csr[[2L]]$resources$cached_csr_edges, graph$n_edges)
+    uploaded <- csr[[1L]]$resources$uploaded_graph_edges_this_call
+    expect_gte(uploaded, csr[[1L]]$updates$edge_visits)
+    expect_lt(csr[[2L]]$resources$graph_upload_payload_bytes,
+        csr[[1L]]$resources$graph_upload_payload_bytes)
+    expect_equal(csr[[2L]]$updates$edge_visits, fitted$updates$edge_visits)
+    for (fit in csr)
+        expect_true(all(is.finite(massive_read_rows(fit, 1L, n))))
     layout <- massive_read_rows(fitted, 1L, n)
     expect_identical(fitted$backend, "cuda")
     expect_identical(fitted$gpu_devices, 0L)
@@ -3224,7 +3267,7 @@ test_that("CUDA streams fuzzy UMAP edges without CPU fallback", {
     managed <- massive_umap_optimize(graph, init, managed_path,
         n_epochs = 30L, negative_sample_rate = 2L,
         learning_rate = 0.05, chunk_rows = 3L,
-        memory_limit = "256MB", backend = "cuda",
+        memory_limit = "512MB", backend = "cuda",
         layout_storage = "managed")
     managed_layout <- massive_read_rows(managed, 1L, n)
     expect_identical(managed$backend, "cuda")
@@ -3234,9 +3277,9 @@ test_that("CUDA streams fuzzy UMAP edges without CPU fallback", {
     expect_equal(managed$resources$device_buffer_bytes,
         managed$resources$edge_batch_capacity * 16)
     expect_identical(managed$native_backend_used, "native_cuda_umap_cached")
-    expect_identical(managed$resources$graph_feeder, "cached_device")
+    expect_identical(managed$resources$graph_feeder, "cached_csr_device")
     expect_equal(managed$resources$device_graph_cache_bytes,
-        graph$n_edges * 16)
+        graph$n_edges * 8)
     expect_equal(managed$updates$edge_visits, fitted$updates$edge_visits)
     expect_true(all(is.finite(managed_layout)))
     expect_gt(stats::cor(as.vector(stats::dist(layout)),

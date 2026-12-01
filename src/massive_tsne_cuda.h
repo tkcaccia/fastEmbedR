@@ -16,9 +16,10 @@ extern "C" int fastembedr_massive_tsne_cuda_attract(
 extern "C" int fastembedr_massive_tsne_cuda_attract_rows(
     void* context, int first_row, int rows, const int* row_ends,
     const void* indices, const void* weights, int edges,
-    float exaggeration);
+    float exaggeration, std::uint64_t graph_offset = 0);
 extern "C" int fastembedr_massive_tsne_cuda_cache_begin(
-    void* context, std::uint64_t edges);
+    void* context, std::uint64_t edges, double cache_budget = -1,
+    std::uint64_t* csr_edges = nullptr);
 extern "C" int fastembedr_massive_tsne_cuda_cache_replay(
     void* context, float exaggeration);
 extern "C" int fastembedr_massive_tsne_cuda_finish(

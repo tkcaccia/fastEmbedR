@@ -1,3 +1,79 @@
+file_cagra_working_memory <- function(limit, backend) {
+    if (backend == "cuda") return(min(
+        massive_auto_memory_limit(limit),
+        fastembedr_device_memory_limit(limit)))
+    massive_memory_bytes(limit)
+}
+
+precompute_knn_selected_cagra <- function(data, k, output, selection,
+        audit_rows, devices, checkpoint, workers, limit, cuda_auto,
+        memory_bytes, format) {
+    backend <- selection$backend
+    eligible <- backend == "cuda" && is.null(devices) &&
+        data$ncol <= 4096L && data$nrow <= .Machine$integer.max &&
+        isTRUE(k <= 1023L) &&
+        !checkpoint && format %in% c("f32", "fbin") &&
+        identical(getOption("fastEmbedR.cuda_knn_method", "auto"), "auto")
+    if (eligible) {
+        lib <- asNamespace("faissR")
+        available <- get0("file_cagra_compact_supported_cpp", envir = lib,
+            inherits = FALSE)
+        fit <- get0("cagra_file_compact_raw_groups", envir = lib,
+            inherits = FALSE)
+        if (is.function(available) && available() && is.function(fit))
+            return(precompute_knn_file_compact(data, k, output, selection,
+                audit_rows, workers, limit, fit))
+    }
+    if (selection$method == "cagra_sharded") return(
+        precompute_knn_file_cagra_sharded(data, k, output, selection,
+            audit_rows, devices, checkpoint))
+    budget <- if (cuda_auto && length(devices) < 2L)
+        massive_cuda_memory_cpp()$free_bytes else memory_bytes
+    precompute_knn_file_cagra(data, k, output, budget, selection, audit_rows,
+        massive_validate_devices(devices, backend, data$nrow),
+        checkpoint, workers)
+}
+
+precompute_knn_file_compact <- function(data, k, output, selection,
+        audit_rows, workers, limit, fit) {
+    k <- validate_precompute_k(k, data$nrow - 1L, "nrow(data) - 1")
+    audit_rows <- integer_scalar(audit_rows)
+    if (is.na(audit_rows) || audit_rows < 0L ||
+        audit_rows > min(data$nrow, 10000L)) stop(
+        "`audit_rows` must be between zero and 10,000 rows.", call. = FALSE)
+    host <- massive_auto_memory_limit(limit)
+    device <- fastembedr_device_memory_limit(limit)
+    output_bytes <- 8 * as.double(data$nrow) * k
+    paths <- massive_knn_paths(output, output_bytes)
+    parts <- stats::setNames(paste0(unname(paths), ".part"), names(paths))
+    on.exit(unlink(parts), add = TRUE)
+    identity <- massive_checkpoint_source_identity(data)
+    consume <- function(query, first, count, group, result) {
+        massive_full_knn_assert_source(data, identity)
+        massive_merge_knn_shard_cpp(parts[["indices"]], parts[["distances"]],
+            result$indices, result$distances, query, first, count,
+            data$nrow, k, first_shard = group == 1L)
+    }
+    index <- fit(data, k, device, selection$target_recall, workers, consume,
+        host_limit = host)
+    massive_full_knn_assert_source(data, identity)
+    massive_knn_finish(NULL, NULL, parts, paths, data$nrow, k)
+    resources <- list(chunk_rows = index$params$query_batch_rows,
+        output_bytes = output_bytes, reference_group_rows = index$shard_rows,
+        reference_chunk_rows = max(index$shard_rows),
+        cpu_worker_limit = index$workers,
+        memory_limit_bytes = host, vram_budget_bytes = device)
+    setup <- list(k = k, workers = workers, resources = resources,
+        target_recall = selection$target_recall)
+    measure <- list(search_seconds = index$query_seconds,
+        graph_write_seconds = index$merge_write_seconds,
+        seconds = index$query_seconds + index$merge_write_seconds)
+    graph <- massive_file_cagra_graph(data, output, setup, index, selection,
+        measure, identity)
+    graph$reference_group_timings <- index$groups
+    massive_full_knn_audit(graph, data, audit_rows, setup)
+}
+
 precompute_knn_file_cagra <- function(data, k, output, memory_bytes,
         selection, audit_rows, devices, checkpoint, workers = 1L) {
     multi <- length(devices) > 1L && selection$backend == "cuda" &&

@@ -1,4 +1,5 @@
 massive_memory_bytes <- function(value) {
+    value <- fastembedr_memory_component(value, "ram")
     if (identical(value, "available")) return(massive_auto_memory_limit(value))
     if (is.numeric(value) && length(value) == 1L &&
         is.finite(value) && value > 0) return(as.numeric(value))
@@ -112,6 +113,7 @@ massive_available_ram_bytes <- function() {
 
 massive_auto_memory_limit <- function(memory_limit,
         available = massive_available_ram_bytes()) {
+    memory_limit <- fastembedr_memory_component(memory_limit, "ram")
     if (length(available) != 1L || !is.finite(available) ||
         available <= 0) stop(
         "Auto mode cannot determine available RAM; use an explicit ",

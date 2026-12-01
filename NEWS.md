@@ -1,5 +1,16 @@
 # fastEmbedR 0.1
 
+* Single-device file-backed CUDA t-SNE and UMAP cache a CSR prefix within
+  the device budget and stream the remaining rows. t-SNE validates edges
+  during CUDA attraction. The fits report cached edges and upload bytes.
+* File-backed CUDA UMAP performs spectral graph multiplication on CUDA,
+  including when the graph needs streaming. The basis transfer workspace
+  is bounded independently of the size of the input.
+* Where faissR has the compact CUDA CAGRA build, automatic file-backed KNN
+  uses CAGRA NN-descent, in-place candidate sorting and original-float32
+  reranking for supported shapes. Both GPU workflows accept independent
+  RAM and VRAM limits.
+
 * Exact file-backed CUDA KNN on the current device accepts `n.cores`
   as an upper limit. The graph reports its one effective CPU worker.
 

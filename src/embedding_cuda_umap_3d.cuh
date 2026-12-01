@@ -240,20 +240,30 @@ __global__ void umap_sanitize_layout_3d_kernel(
   }
 }
 
+template <bool csr = false>
 __global__ void embed_epoch_coo_atomic_3d_kernel(
     float* layout, const int* heads, const int* tails,
     const float* weights, const float* periods,
-    EmbedParams p, unsigned int epoch, int edges) {
+    EmbedParams p, unsigned int epoch, int edges, float min_weight = 0.0f) {
   const int id = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (id >= edges) return;
   const int head = heads[id];
-  const int tail = tails[id];
+  const int tail = tails[id] - static_cast<int>(csr);
   if (head < 0 || head >= p.n || tail < 0 || tail >= p.n ||
       head == tail) return;
-  const float period = periods[id];
+  float weight = 0.0f;
+  float period;
+  if constexpr (csr) {
+    weight = weights[id];
+    if (weight < min_weight) return;
+    period = __fdiv_rn(p.max_weight, fmaxf(weight, 1.0e-6f));
+  } else {
+    period = periods[id];
+  }
   const int positives = positive_samples_this_epoch_umap_schedule(
     period, epoch);
   if (positives <= 0) return;
+  if constexpr (!csr) weight = weights[id];
   const float alpha = p.learning_rate *
     (1.0f - static_cast<float>(epoch) /
       fmaxf(1.0f, static_cast<float>(p.n_epochs)));
@@ -269,7 +279,7 @@ __global__ void embed_epoch_coo_atomic_3d_kernel(
       distance += diff[axis] * diff[axis];
     }
     const float coeff = attractive_coeff(
-      fmaxf(eps, distance), weights[id], p);
+      fmaxf(eps, distance), weight, p);
     for (int axis = 0; axis < 3; ++axis) {
       const float delta = clip4(coeff * diff[axis]) * alpha;
       atomicAdd(layout + head_base + axis, delta);

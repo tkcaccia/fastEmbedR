@@ -28,7 +28,19 @@ fastembedr_memory_option <- function() {
     getOption("memory_limit", "available")
 }
 
+fastembedr_memory_component <- function(memory_limit, component) {
+    if (!is.list(memory_limit)) return(memory_limit)
+    keys <- names(memory_limit)
+    if (length(keys) != 2L || !setequal(keys, c("ram", "vram")) ||
+        any(lengths(memory_limit) != 1L) ||
+        any(vapply(memory_limit, is.list, logical(1)))) stop(
+        "`memory_limit` must have one `ram` and one `vram` budget.",
+        call. = FALSE)
+    memory_limit[[component]]
+}
+
 fastembedr_device_memory_limit <- function(memory_limit) {
+    memory_limit <- fastembedr_memory_component(memory_limit, "vram")
     if (identical(memory_limit, "available")) return(Inf)
     massive_memory_bytes(memory_limit)
 }
