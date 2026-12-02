@@ -83,9 +83,12 @@ first half of the epochs, then Metal for the remaining epochs.
 Stage counts are recorded in \code{fit$parameters}. Resident 3D Metal UMAP
 runs its optimizer on Metal. Other GPU requests must resolve to a
 native backend; the package does not relabel CPU work as GPU.
-File-backed full-graph Metal UMAP runs its main optimizer on Metal,
-followed by a bounded one-thread CPU refinement: 25 epochs in 2D or
-50 epochs in 3D. Both stages and their times are recorded in the fit.
+File-backed 2D Metal UMAP uses the compact Metal optimizer from
+100,000 rows when the memory and SSD budgets admit it. It caches part
+of the packed graph in unified memory and streams any remainder.
+Smaller, checkpointed, or 3D fits use the Metal snapshot optimizer
+with a one-thread CPU refinement. The fit records the chosen route
+and its timing.
 Its one-call file-backed route prepares neighbors with faissR's
 native Metal search. \code{fit$pipeline$stage_backend} and \code{knn_method}
 record the KNN and optimizer stages separately.}

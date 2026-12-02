@@ -57,9 +57,10 @@ value. CUDA preflights device allocations against free device memory;
 managed CUDA coordinates count against the host budget.}
 
 \item{backend}{\code{"cpu"}, \code{"metal"}, or \code{"cuda"}; GPU requests have no
-CPU fallback. Metal streams edges but keeps one 2D or 3D layout in shared
-unified memory. It finishes with 25 ordered CPU epochs in 2D or 50 in
-3D; the returned fit records both optimizer stages and timings.}
+CPU fallback. Metal holds the layout in unified memory. Eligible 2D
+fits cache packed edges within the budget and stream any remainder.
+Snapshot fits include an ordered CPU refinement of 25 epochs in 2D
+or 50 in 3D. The fit records the optimizer stages and timings.}
 
 \item{n.cores}{CPU workers for \code{cpu_update = "synchronized"}.
 The default in-place SGD route uses one worker.}

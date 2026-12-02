@@ -30,9 +30,10 @@
 #'   value. CUDA preflights device allocations against free device memory;
 #'   managed CUDA coordinates count against the host budget.
 #' @param backend `"cpu"`, `"metal"`, or `"cuda"`; GPU requests have no
-#'   CPU fallback. Metal streams edges but keeps one 2D or 3D layout in shared
-#'   unified memory. It finishes with 25 ordered CPU epochs in 2D or 50 in
-#'   3D; the returned fit records both optimizer stages and timings.
+#'   CPU fallback. Metal holds the layout in unified memory. Eligible 2D
+#'   fits cache packed edges within the budget and stream any remainder.
+#'   Snapshot fits include an ordered CPU refinement of 25 epochs in 2D
+#'   or 50 in 3D. The fit records the optimizer stages and timings.
 #' @param n.cores CPU workers for `cpu_update = "synchronized"`.
 #'   The default in-place SGD route uses one worker.
 #' @param cpu_update `"sgd"` (default) retains ordered in-place updates;
@@ -247,14 +248,17 @@ massive_umap_metal_result <- function(result, plan, built) {
         result$optimizer_stage_seconds <- c(result$optimizer_stage_seconds,
             cache_prepare = built$cache_prepare_seconds)
         result$optimizer_work <- built[c("active_edges", "coordinates_changed",
-            "epochs_dispatched")]
+            "epochs_dispatched", "cached_edges", "packed_scratch_bytes")]
+        result$resources$estimated_peak_ram_bytes <- max(
+            result$resources$estimated_peak_ram_bytes,
+            built$optimizer_workspace_estimate_bytes)
     }
     result$parameters$metal_epochs <- built$metal_epochs
     result$parameters$cpu_tail_epochs <- built$cpu_tail_epochs
     result$resources <- c(result$resources,
         list(metal_memory_model = "unified_shared",
             metal_buffer_bytes_estimate = if (built$cpu_tail_epochs == 0)
-                plan$layout_bytes + 12 * built$n_edges else
+                built$observed_metal_owned_buffer_peak_bytes else
                 2 * plan$layout_bytes + 24 * plan$edge_capacity,
             observed_metal_owned_buffer_peak_bytes =
                 built$observed_metal_owned_buffer_peak_bytes,

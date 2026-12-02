@@ -360,6 +360,9 @@ test_that("full-graph Metal UMAP streams a prepared fuzzy graph", {
     expect_equal(cached$optimizer_work$epochs_dispatched, 15L)
     expect_gt(cached$optimizer_work$active_edges, 0)
     expect_lte(cached$optimizer_work$active_edges, graph$n_edges)
+    expect_equal(cached$optimizer_work$cached_edges,
+        cached$optimizer_work$active_edges)
+    expect_equal(cached$optimizer_work$packed_scratch_bytes, 0)
     expect_gt(cached$optimizer_work$coordinates_changed, 0)
     expect_lte(cached$optimizer_work$coordinates_changed, 2 * rows)
     expect_gte(cached$resources$observed_metal_owned_buffer_peak_bytes,

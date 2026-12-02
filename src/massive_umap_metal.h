@@ -30,13 +30,18 @@ struct FastembedrUmapCompactResult {
   std::uint64_t active_edges = 0;
   std::uint64_t coordinates_changed = 0;
   std::uint32_t epochs_dispatched = 0;
+  std::uint64_t cached_edges = 0;
+  std::uint64_t spill_bytes = 0;
 };
+
+using FastembedrUmapCompactAppend = std::function<void(
+  const FastembedrUmapCompactEdge*, std::size_t)>;
 
 FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
     float* layout, int n, int epochs, int negatives, double learning_rate,
     double a, double b, double repulsion, int seed, std::uint64_t edge_bound,
-    double memory_limit,
-    const std::function<std::size_t(FastembedrUmapCompactEdge*)>& fill);
+    double memory_limit, const std::string& output,
+    const std::function<void(const FastembedrUmapCompactAppend&)>& fill);
 
 extern "C" {
 void* fastembedr_massive_umap_metal_create(const float* init,

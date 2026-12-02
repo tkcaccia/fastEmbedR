@@ -6426,29 +6426,38 @@ List massive_umap_optimize_metal_cpp(std::string offsets_path,
   const auto curve = fastembedr_umap_curve(min_dist);
   SEXP cached_setting = Rf_GetOption1(
     Rf_install("fastEmbedR.metal_umap_cache_graph"));
-  const bool cached = Rf_isLogical(cached_setting) &&
-    Rf_xlength(cached_setting) == 1 && LOGICAL(cached_setting)[0] == TRUE &&
-    n_components == 2 && checkpoint_every == 0 && start_epoch == 0;
+  const bool cache_graph = Rf_isNull(cached_setting) ?
+    graph.vertices() >= 100000 :
+    Rf_isLogical(cached_setting) && Rf_xlength(cached_setting) == 1 &&
+      LOGICAL(cached_setting)[0] == TRUE;
+  const bool cached = cache_graph && n_components == 2 &&
+    checkpoint_every == 0 && start_epoch == 0;
   if (cached) {
-    const auto fill = [&](FastembedrUmapCompactEdge* edges) {
-      std::size_t count = 0;
+    const auto fill = [&](const FastembedrUmapCompactAppend& append) {
+      constexpr std::size_t batch = 65536;
+      std::vector<FastembedrUmapCompactEdge> edges;
+      edges.reserve(batch);
       const float min_weight = max_weight / n_epochs;
       massive_umap_scan(graph, chunk_rows, edge_capacity,
         [&](std::uint64_t head, std::uint64_t tail, float weight,
             std::uint64_t) {
           if (weight < min_weight || head == tail) return;
-          edges[count++] = {static_cast<std::uint32_t>(head),
+          edges.push_back({static_cast<std::uint32_t>(head),
             static_cast<std::uint32_t>(tail),
-            std::max(1.0f, max_weight / std::max(weight, 1e-6f))};
+            std::max(1.0f, max_weight / std::max(weight, 1e-6f))});
+          if (edges.size() == batch) {
+            append(edges.data(), edges.size());
+            edges.clear();
+          }
         });
-      return count;
+      if (!edges.empty()) append(edges.data(), edges.size());
     };
     const double cache_limit = memory_limit_bytes - staging_bytes -
       128.0 * 1024 * 1024 - edge_capacity * 32.0;
     const auto result = fastembedr_massive_umap_metal_compact(
       layout, static_cast<int>(graph.vertices()), n_epochs,
       negative_sample_rate, learning_rate, curve.first, curve.second,
-      repulsion_strength, seed, graph.edges(), cache_limit, fill);
+      repulsion_strength, seed, graph.edges(), cache_limit, output, fill);
     if (result.bytes > 0) {
       if (mapped) mapped->finish(output);
       else massive_umap_write_layout(layout, output, graph.vertices(),
@@ -6463,6 +6472,12 @@ List massive_umap_optimize_metal_cpp(std::string offsets_path,
         Rcpp::Named("cpu_tail_epochs") = 0,
         Rcpp::Named("metal_seconds") = result.device_seconds,
         Rcpp::Named("cache_prepare_seconds") = result.prepare_seconds,
+        Rcpp::Named("cached_edges") = static_cast<double>(result.cached_edges),
+        Rcpp::Named("packed_scratch_bytes") =
+          static_cast<double>(result.spill_bytes),
+        Rcpp::Named("optimizer_workspace_estimate_bytes") =
+          static_cast<double>(result.bytes) + staging_bytes +
+            edge_capacity * 32.0 + 65536.0 * 12.0,
         Rcpp::Named("active_edges") = static_cast<double>(result.active_edges),
         Rcpp::Named("coordinates_changed") =
           static_cast<double>(result.coordinates_changed),

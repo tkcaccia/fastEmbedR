@@ -180,10 +180,13 @@ buffers with 64-bit offsets. Unsupported shapes raise an error.
 Resident 2D Metal UMAP uses an ordered, single-thread CPU warm stage followed
 by the native `atomic_inplace` Metal optimizer. The public result records both
 stage lengths. Resident 3D Metal UMAP uses the native optimizer throughout.
-File-backed full-graph UMAP follows a separate Metal snapshot route with a
-25-epoch ordered CPU tail in 2D or 50 epochs in 3D. Both stage times are
-reported. Fixed-graph 5,000-row development checks passed the paired
-silhouette margin; large-data quality still needs qualification.
+File-backed 2D UMAP with at least 100,000 rows uses the compact Metal
+optimizer when the memory and SSD budgets admit it and checkpointing is
+off. It packs the CSR graph once, caches a bounded prefix in unified memory,
+and streams the remaining edges from a temporary file. The fit records
+the cache size, temporary disk bytes, and stage times. The snapshot route
+supports smaller fits, checkpointing, and 3D. It includes 25 ordered CPU
+refinement epochs in 2D or 50 in 3D.
 
 The validated t-SNE Metal path is the package-native FFT-grid path with PCA
 initialization. Its PCA initialization uses a single resident float32 workspace,

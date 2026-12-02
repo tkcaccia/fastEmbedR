@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -8721,11 +8722,32 @@ struct MetalBufferRelease {
   void operator()(id<MTLBuffer> buffer) const { [buffer release]; }
 };
 
+void encode_compact_umap_epoch(MetalEmbeddingState& state,
+    id<MTLCommandBuffer> command, id<MTLBuffer> layout, id<MTLBuffer> graph,
+    std::size_t count, const EmbedParams& params, std::uint32_t epoch) {
+  if (count == 0) return;
+  const auto pipeline = state.umap_compact_edge_pipeline;
+  const auto threads = MTLSizeMake(bounded_threads(pipeline), 1, 1);
+  id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+  if (encoder == nil) Rcpp::stop("Failed to encode Metal UMAP epoch.");
+  [encoder setComputePipelineState:pipeline];
+  [encoder setBuffer:layout offset:0 atIndex:0];
+  [encoder setBuffer:graph offset:0 atIndex:1];
+  [encoder setBytes:&params length:sizeof(params) atIndex:2];
+  [encoder setBytes:&epoch length:sizeof(epoch) atIndex:3];
+  fastembedr_csr_edge_tiles(0, count, kMetalUmapCompactTileEdges,
+    [&](std::uint64_t base, std::uint32_t edges) {
+      const auto offset = base * sizeof(FastembedrUmapCompactEdge);
+      [encoder setBufferOffset:offset atIndex:1];
+      [encoder dispatchThreads:MTLSizeMake(edges, 1, 1)
+        threadsPerThreadgroup:threads];
+    });
+  [encoder endEncoding];
+}
+
 std::uint32_t metal_umap_compact_epochs(MetalEmbeddingState& state,
     id<MTLBuffer> layout, id<MTLBuffer> graph, std::size_t count,
     const EmbedParams& params) {
-  const auto pipeline = state.umap_compact_edge_pipeline;
-  const auto threads = MTLSizeMake(bounded_threads(pipeline), 1, 1);
   const std::uint32_t batch = 16u;
   std::uint32_t completed_epochs = 0;
   for (std::uint32_t first = 1; first < params.n_epochs; first += batch) {
@@ -8733,23 +8755,9 @@ std::uint32_t metal_umap_compact_epochs(MetalEmbeddingState& state,
       id<MTLCommandBuffer> command = [state.queue commandBuffer];
       if (command == nil) Rcpp::stop("Failed to create Metal UMAP command.");
       const auto last = std::min(first + batch, params.n_epochs);
-      for (auto epoch = first; epoch < last; ++epoch) {
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-        if (encoder == nil) Rcpp::stop("Failed to encode Metal UMAP epoch.");
-        [encoder setComputePipelineState:pipeline];
-        [encoder setBuffer:layout offset:0 atIndex:0];
-        [encoder setBuffer:graph offset:0 atIndex:1];
-        [encoder setBytes:&params length:sizeof(params) atIndex:2];
-        [encoder setBytes:&epoch length:sizeof(epoch) atIndex:3];
-        fastembedr_csr_edge_tiles(0, count, kMetalUmapCompactTileEdges,
-          [&](std::uint64_t base, std::uint32_t edges) {
-            const auto offset = base * sizeof(FastembedrUmapCompactEdge);
-            [encoder setBufferOffset:offset atIndex:1];
-            [encoder dispatchThreads:MTLSizeMake(edges, 1, 1)
-              threadsPerThreadgroup:threads];
-          });
-        [encoder endEncoding];
-      }
+      for (auto epoch = first; epoch < last; ++epoch)
+        encode_compact_umap_epoch(state, command, layout, graph, count,
+          params, epoch);
       wait_for_command(command, "compact UMAP epochs");
       if (command.status != MTLCommandBufferStatusCompleted)
         Rcpp::stop("Compact Metal UMAP epochs did not complete.");
@@ -8758,6 +8766,60 @@ std::uint32_t metal_umap_compact_epochs(MetalEmbeddingState& state,
     Rcpp::checkUserInterrupt();
   }
   return completed_epochs;
+}
+
+using MetalUmapSpill = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
+
+MetalUmapSpill open_umap_spill(const std::string& output) {
+  auto path = output + ".metal-edges.XXXXXX";
+  const int descriptor = mkstemp(path.data());
+  if (descriptor < 0) Rcpp::stop("Cannot create Metal UMAP edge scratch.");
+  if (unlink(path.c_str()) != 0) {
+    close(descriptor);
+    Rcpp::stop("Cannot unlink Metal UMAP edge scratch.");
+  }
+  auto* file = fdopen(descriptor, "w+b");
+  if (file == nullptr) {
+    close(descriptor);
+    Rcpp::stop("Cannot open Metal UMAP edge scratch.");
+  }
+  return MetalUmapSpill(file, &std::fclose);
+}
+
+void compact_umap_step(MetalEmbeddingState& state, id<MTLBuffer> layout,
+    id<MTLBuffer> graph, std::size_t count, const EmbedParams& params,
+    std::uint32_t epoch) {
+  if (count == 0) return;
+  @autoreleasepool {
+    id<MTLCommandBuffer> command = [state.queue commandBuffer];
+    if (command == nil) Rcpp::stop("Failed to create Metal UMAP command.");
+    encode_compact_umap_epoch(state, command, layout, graph, count,
+      params, epoch);
+    wait_for_command(command, "compact UMAP graph tile");
+    if (command.status != MTLCommandBufferStatusCompleted)
+      Rcpp::stop("Compact Metal UMAP graph tile did not complete.");
+  }
+  Rcpp::checkUserInterrupt();
+}
+
+std::uint32_t run_compact_umap_spill(MetalEmbeddingState& state,
+    id<MTLBuffer> layout, id<MTLBuffer> cache, std::size_t cached,
+    id<MTLBuffer> tile, std::size_t tile_edges, std::FILE* file,
+    std::size_t spilled, const EmbedParams& params) {
+  for (std::uint32_t epoch = 1; epoch < params.n_epochs; ++epoch) {
+    compact_umap_step(state, layout, cache, cached, params, epoch);
+    if (std::fseek(file, 0, SEEK_SET) != 0)
+      Rcpp::stop("Cannot rewind Metal UMAP edge scratch.");
+    for (std::size_t offset = 0; offset < spilled;) {
+      const auto count = std::min(tile_edges, spilled - offset);
+      if (std::fread([tile contents], sizeof(FastembedrUmapCompactEdge),
+          count, file) != count)
+        Rcpp::stop("Cannot read Metal UMAP edge scratch.");
+      compact_umap_step(state, layout, tile, count, params, epoch);
+      offset += count;
+    }
+  }
+  return params.n_epochs - 1;
 }
 
 NumericMatrix metal_umap_compact_fit(const IntegerVector& offsets,
@@ -8862,8 +8924,8 @@ NumericMatrix metal_umap_compact_fit(const IntegerVector& offsets,
 FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
     float* layout, int n, int epochs, int negatives, double learning_rate,
     double a, double b, double repulsion, int seed, std::uint64_t edge_bound,
-    double memory_limit,
-    const std::function<std::size_t(FastembedrUmapCompactEdge*)>& fill) {
+    double memory_limit, const std::string& output,
+    const std::function<void(const FastembedrUmapCompactAppend&)>& fill) {
   using Clock = std::chrono::steady_clock;
   const auto started = Clock::now();
   @autoreleasepool {
@@ -8873,45 +8935,86 @@ FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
           sizeof(FastembedrUmapCompactEdge)) {
       return {};
     }
-    const auto edge_bytes = static_cast<std::size_t>(edge_bound) *
-      sizeof(FastembedrUmapCompactEdge);
+    constexpr auto stride = sizeof(FastembedrUmapCompactEdge);
     const auto elements = 2u * static_cast<std::size_t>(n);
     const auto layout_bytes = elements * sizeof(std::int32_t);
     const double budget = std::min(memory_limit,
       0.7 * state.device.recommendedMaxWorkingSetSize -
         state.device.currentAllocatedSize);
-    if (edge_bytes > state.device.maxBufferLength ||
-        layout_bytes > state.device.maxBufferLength ||
-        static_cast<double>(edge_bytes) + layout_bytes > budget) return {};
-    using Buffer = std::unique_ptr<void, MetalBufferRelease>;
-    id<MTLBuffer> graph = [state.device newBufferWithLength:edge_bytes
-      options:MTLResourceStorageModeShared];
-    Buffer graph_ptr(graph);
-    id<MTLBuffer> coords = [state.device newBufferWithLength:layout_bytes
-      options:MTLResourceStorageModeShared];
-    Buffer layout_ptr(coords);
-    if (graph == nil || coords == nil) {
-      Rcpp::stop("Unable to allocate the cached Metal UMAP graph or layout.");
+    if (layout_bytes > state.device.maxBufferLength ||
+        !std::isfinite(budget) || budget <= layout_bytes) return {};
+    const auto edge_limit = static_cast<std::size_t>(std::min(
+      (budget - layout_bytes) / stride,
+      static_cast<double>(state.device.maxBufferLength / stride)));
+    constexpr std::size_t tile_edges = 1u << 22;
+    constexpr std::size_t spill_reserve = 384u * 1024 * 1024 / stride;
+    const auto reserve = tile_edges + spill_reserve;
+    const auto cache_edges = edge_bound <= edge_limit ?
+      static_cast<std::size_t>(edge_bound) :
+      (edge_limit > reserve ? edge_limit - reserve : 0);
+    if (cache_edges == 0) return {};
+    if (edge_bound > cache_edges) {
+      auto folder = std::filesystem::path(output).parent_path();
+      if (folder.empty()) folder = ".";
+      const auto bytes = (edge_bound - cache_edges) * stride;
+      const auto available = std::filesystem::space(folder).available;
+      if (available < bytes || available - bytes < layout_bytes) return {};
     }
-    auto* fixed = static_cast<std::int32_t*>([coords contents]);
+    const auto options = MTLResourceStorageModeShared;
+    using Buffer = std::unique_ptr<void, MetalBufferRelease>;
+    Buffer cache([state.device newBufferWithLength:cache_edges * stride
+      options:options]);
+    Buffer coords([state.device newBufferWithLength:layout_bytes
+      options:options]);
+    if (!cache || !coords)
+      Rcpp::stop("Unable to allocate Metal UMAP graph or layout buffers.");
+    std::size_t cached = 0, spilled = 0;
+    MetalUmapSpill spill(nullptr, &std::fclose);
+    const auto append = [&](const FastembedrUmapCompactEdge* edges,
+                            std::size_t count) {
+      if (count > edge_bound - cached - spilled)
+        Rcpp::stop("Metal UMAP active edges exceed the graph size.");
+      const auto keep = std::min(count, cache_edges - cached);
+      auto* destination =
+        static_cast<FastembedrUmapCompactEdge*>([cache.get() contents]);
+      std::copy_n(edges, keep, destination + cached);
+      cached += keep;
+      if (keep == count) return;
+      if (!spill) spill = open_umap_spill(output);
+      if (std::fwrite(edges + keep, stride, count - keep,
+          spill.get()) != count - keep)
+        Rcpp::stop("Cannot write Metal UMAP edge scratch.");
+      spilled += count - keep;
+    };
+    fill(append);
+    if (cached + spilled == 0)
+      Rcpp::stop("Compact Metal UMAP has no active edges.");
+    Buffer tile;
+    if (spilled) {
+      if (std::fflush(spill.get()) != 0)
+        Rcpp::stop("Could not flush Metal UMAP edge scratch.");
+      tile.reset([state.device newBufferWithLength:tile_edges * stride
+        options:options]);
+      if (!tile) Rcpp::stop("Unable to allocate Metal UMAP graph tile.");
+    }
+    auto* fixed = static_cast<std::int32_t*>([coords.get() contents]);
     for (std::size_t i = 0; i < elements; ++i) {
       const double value = layout[i];
       if (!std::isfinite(value) || std::abs(value) > 16000.0)
         Rcpp::stop("Cached Metal UMAP initialization is invalid.");
       fixed[i] = static_cast<std::int32_t>(value * 65536.0);
     }
-    const auto count = fill(
-      static_cast<FastembedrUmapCompactEdge*>([graph contents]));
-    if (count == 0 || count > edge_bound)
-      Rcpp::stop("Cached Metal UMAP has an invalid number of active edges.");
     const EmbedParams params{static_cast<std::uint32_t>(n), 0u,
       static_cast<std::uint32_t>(epochs), static_cast<std::uint32_t>(negatives),
       kObjectiveUmap, static_cast<std::uint32_t>(seed),
       static_cast<float>(learning_rate), static_cast<float>(a),
       static_cast<float>(b), 1.0f, static_cast<float>(repulsion)};
     const auto ready = Clock::now();
-    const auto completed =
-      metal_umap_compact_epochs(state, coords, graph, count, params);
+    const auto completed = spilled ?
+      run_compact_umap_spill(state, coords.get(), cache.get(), cached,
+        tile.get(), tile_edges, spill.get(), spilled, params) :
+      metal_umap_compact_epochs(state, coords.get(), cache.get(), cached,
+        params);
     const auto done = Clock::now();
     std::uint64_t changed = 0;
     for (std::size_t i = 0; i < elements; ++i) {
@@ -8919,10 +9022,11 @@ FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
       changed += (fixed[i] != initial);
       layout[i] = static_cast<float>(fixed[i]) / 65536.0f;
     }
-    return {graph.allocatedSize + coords.allocatedSize,
+    return {[cache.get() allocatedSize] + [coords.get() allocatedSize] +
+        (tile ? [tile.get() allocatedSize] : 0),
       std::chrono::duration<double>(ready - started).count(),
       std::chrono::duration<double>(done - ready).count(),
-      count, changed, completed};
+      cached + spilled, changed, completed, cached, spilled * stride};
   }
 }
 
