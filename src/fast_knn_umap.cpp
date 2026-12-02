@@ -256,7 +256,6 @@ struct CsrGraphNativeTyped {
 };
 
 using CsrGraphNative = CsrGraphNativeTyped<int>;
-using CsrGraphNativeWide = CsrGraphNativeTyped<std::uint64_t>;
 
 void require_resident_csr_capacity(const int rows, const int width) {
   if (rows < 2 || width < 1 ||
@@ -1589,17 +1588,18 @@ int compact_directed_rows_inplace_unit_weight(const std::vector<int>& raw_offset
   return graph;
 }
 
-template <typename Offset>
-CsrGraphNativeTyped<Offset> build_graph_csr_native_direct_values_typed(
+template <typename Offset, bool r_output = false>
+auto build_graph_csr_native_direct_values_typed(
                                                     const IntegerMatrix& indices,
-                                                    const std::vector<float>& distance_values,
+                                                    std::vector<float> distance_values,
                                                     const int edge_budget,
                                                     const int n_threads,
                                                     const int index_offset,
                                                     const int col_start,
                                                     const int n_cols,
                                                     const bool schedule = true,
-                                                    const bool binary = false) {
+                                                    const bool binary = false,
+                                                    const bool float_input = true) {
   const int n = indices.nrow();
   const int k = n_cols;
   const int kept_k = std::min(k, std::max(1, edge_budget));
@@ -1676,6 +1676,7 @@ CsrGraphNativeTyped<Offset> build_graph_csr_native_direct_values_typed(
     }
   };
   parallel_for_chunks(n, n_threads, fill_directed_worker);
+  release_vector(distance_values);
 
   std::vector<Offset> directed_offsets(static_cast<std::size_t>(n) + 1u, 0);
   const Offset write = compact_directed_rows_inplace(
@@ -1750,9 +1751,8 @@ CsrGraphNativeTyped<Offset> build_graph_csr_native_direct_values_typed(
   release_nested_vector(incoming_counts);
 
   auto merge_union_row = [&](const int i,
-                             const bool write_output,
-                             Offset& output_pos,
-                             CsrGraphNativeTyped<Offset>& graph) {
+                             Offset output_pos,
+                             auto write_edge) {
     Offset out_pos = directed_offsets[static_cast<std::size_t>(i)];
     const Offset out_end = directed_offsets[static_cast<std::size_t>(i + 1)];
     Offset in_pos = incoming_offsets[static_cast<std::size_t>(i)];
@@ -1788,11 +1788,7 @@ CsrGraphNativeTyped<Offset> build_graph_csr_native_direct_values_typed(
       if (neighbor == i) continue;
       const float weight = forward + reverse - forward * reverse;
       if (!std::isfinite(weight) || weight <= 1.0e-6f) continue;
-      if (write_output) {
-        graph.neighbors[static_cast<std::size_t>(output_pos)] = neighbor;
-        graph.weights[static_cast<std::size_t>(output_pos)] = weight;
-        ++output_pos;
-      }
+      write_edge(output_pos++, neighbor, weight);
       ++count;
     }
     return count;
@@ -1800,114 +1796,117 @@ CsrGraphNativeTyped<Offset> build_graph_csr_native_direct_values_typed(
 
   std::vector<int>& final_counts = raw_counts;
   std::fill(final_counts.begin(), final_counts.end(), 0);
-  CsrGraphNativeTyped<Offset> dummy_graph;
   parallel_for_chunks(n, n_threads, [&](const int begin_row, const int end_row, const int) {
     for (int i = begin_row; i < end_row; ++i) {
-      Offset ignored_output_pos = 0;
-      final_counts[static_cast<std::size_t>(i)] =
-        merge_union_row(i, false, ignored_output_pos, dummy_graph);
+      final_counts[static_cast<std::size_t>(i)] = merge_union_row(
+        i, Offset{0}, [](Offset, int, float) {});
     }
   });
 
-  CsrGraphNativeTyped<Offset> graph;
   auto offsets = FastembedrCsrOffsetStorage::from_counts(final_counts);
   if (offsets.edges() > std::numeric_limits<Offset>::max()) {
     Rcpp::stop("Symmetric CSR offsets exceed their selected width.");
   }
   release_vector(final_counts);
-  if constexpr (std::is_same<Offset, std::int32_t>::value) {
-    if (offsets.kind() == FastembedrCsrOffsetKind::Int32) {
-      graph.offsets = std::move(offsets).take_narrow();
+  if constexpr (r_output) {
+    const auto nnz = offsets.edges();
+    if (nnz > (std::uint64_t{1} << 53)) {
+      Rcpp::stop("CSR offsets exceed exact R numeric representation.");
     }
-  } else if constexpr (std::is_same<Offset, std::uint64_t>::value) {
-    if (offsets.kind() == FastembedrCsrOffsetKind::Uint64) {
-      graph.offsets = std::move(offsets).take_wide();
-    }
-  }
-  if (graph.offsets.empty()) {
-    graph.offsets.resize(static_cast<std::size_t>(n) + 1u);
-    for (int i = 0; i <= n; ++i) {
-      graph.offsets[static_cast<std::size_t>(i)] =
-        static_cast<Offset>(offsets.offset(i));
-    }
-  }
-  const Offset nnz = graph.offsets[static_cast<std::size_t>(n)];
-  graph.neighbors.resize(static_cast<std::size_t>(nnz));
-  graph.weights.resize(static_cast<std::size_t>(nnz));
-  parallel_for_chunks(n, n_threads, [&](const int begin_row, const int end_row, const int) {
-    for (int i = begin_row; i < end_row; ++i) {
-      Offset output_pos = graph.offsets[static_cast<std::size_t>(i)];
-      merge_union_row(i, true, output_pos, graph);
-    }
-  });
-
-  release_vector(directed_neighbors);
-  release_vector(directed_weights);
-  release_vector(incoming_neighbors);
-  release_vector(incoming_weights);
-  release_vector(directed_offsets);
-  release_vector(incoming_offsets);
-  if (schedule) {
-    attach_csr_epoch_schedule(graph);
+    Rcpp::NumericVector out_offsets(Rcpp::no_init(
+      static_cast<R_xlen_t>(n) + 1));
+    for (int row = 0; row <= n; ++row)
+      out_offsets[row] = static_cast<double>(offsets.offset(row));
+    Rcpp::IntegerVector neighbors(Rcpp::no_init(nnz));
+    Rcpp::IntegerVector weight_bits(Rcpp::no_init(nnz));
+    auto* targets = INTEGER(neighbors);
+    auto* bits = INTEGER(weight_bits);
+    std::vector<float> maxima(static_cast<std::size_t>(
+      effective_cpu_threads(n_threads, n)), 0.0f);
+    parallel_for_chunks(n, n_threads, [&](int first, int last, int worker) {
+      float maximum = 0.0f;
+      for (int row = first; row < last; ++row) {
+        merge_union_row(row, static_cast<Offset>(offsets.offset(row)),
+          [&](Offset edge, int neighbor, float weight) {
+            targets[edge] = neighbor;
+            std::memcpy(bits + edge, &weight, sizeof(weight));
+            maximum = std::max(maximum, weight);
+          });
+      }
+      maxima[worker] = maximum;
+    });
+    Rcpp::S4 weights("float32");
+    weights.slot("Data") = weight_bits;
+    return Rcpp::List::create(
+      Rcpp::Named("offsets") = out_offsets,
+      Rcpp::Named("neighbors") = neighbors,
+      Rcpp::Named("weights") = weights,
+      Rcpp::Named("epochs_per_sample") = R_NilValue,
+      Rcpp::Named("max_weight") =
+        *std::max_element(maxima.begin(), maxima.end()),
+      Rcpp::Named("n") = n,
+      Rcpp::Named("nnz") = static_cast<double>(nnz),
+      Rcpp::Named("offset_dtype") = "uint64",
+      Rcpp::Named("distance_type") = float_input ? "float32" : "double"
+    );
   } else {
-    for (const float weight : graph.weights) {
-      graph.max_weight = std::max(graph.max_weight, weight);
+    CsrGraphNativeTyped<Offset> graph;
+    if constexpr (std::is_same<Offset, std::int32_t>::value) {
+      if (offsets.kind() == FastembedrCsrOffsetKind::Int32) {
+        graph.offsets = std::move(offsets).take_narrow();
+      }
+    } else if constexpr (std::is_same<Offset, std::uint64_t>::value) {
+      if (offsets.kind() == FastembedrCsrOffsetKind::Uint64) {
+        graph.offsets = std::move(offsets).take_wide();
+      }
     }
+    if (graph.offsets.empty()) {
+      graph.offsets.resize(static_cast<std::size_t>(n) + 1u);
+      for (int i = 0; i <= n; ++i) {
+        graph.offsets[static_cast<std::size_t>(i)] =
+          static_cast<Offset>(offsets.offset(i));
+      }
+    }
+    const Offset nnz = graph.offsets[static_cast<std::size_t>(n)];
+    graph.neighbors.resize(static_cast<std::size_t>(nnz));
+    graph.weights.resize(static_cast<std::size_t>(nnz));
+    parallel_for_chunks(n, n_threads, [&](const int begin_row, const int end_row, const int) {
+      for (int i = begin_row; i < end_row; ++i) {
+        Offset output_pos = graph.offsets[static_cast<std::size_t>(i)];
+        merge_union_row(i, output_pos, [&](Offset edge, int neighbor, float w) {
+          graph.neighbors[edge] = neighbor;
+          graph.weights[edge] = w;
+        });
+      }
+    });
+
+    release_vector(directed_neighbors);
+    release_vector(directed_weights);
+    release_vector(incoming_neighbors);
+    release_vector(incoming_weights);
+    release_vector(directed_offsets);
+    release_vector(incoming_offsets);
+    if (schedule) {
+      attach_csr_epoch_schedule(graph);
+    } else {
+      for (const float weight : graph.weights) {
+        graph.max_weight = std::max(graph.max_weight, weight);
+      }
+    }
+    return graph;
   }
-  return graph;
 }
 
 CsrGraphNative build_graph_csr_native_direct_values(
     const IntegerMatrix& indices,
-    const std::vector<float>& distance_values,
+    std::vector<float> distance_values,
     const int edge_budget, const int n_threads,
     const int index_offset, const int col_start, const int n_cols) {
   const int kept_k = std::min(n_cols, std::max(1, edge_budget));
   require_resident_csr_capacity(indices.nrow(), kept_k);
   return build_graph_csr_native_direct_values_typed<int>(
-    indices, distance_values, edge_budget, n_threads,
+    indices, std::move(distance_values), edge_budget, n_threads,
     index_offset, col_start, n_cols);
-}
-
-Rcpp::List wrap_wide_csr_graph(const CsrGraphNativeWide& graph,
-                              const int rows, const bool float_input) {
-  Rcpp::NumericVector offsets(graph.offsets.size());
-  for (std::size_t row = 0; row < graph.offsets.size(); ++row) {
-    const auto value = graph.offsets[row];
-    if (value > (std::uint64_t{1} << 53)) {
-      Rcpp::stop("CSR offsets exceed exact R numeric representation.");
-    }
-    offsets[static_cast<R_xlen_t>(row)] = static_cast<double>(value);
-  }
-  Rcpp::IntegerVector weight_bits(graph.weights.size());
-  for (std::size_t edge = 0; edge < graph.weights.size(); ++edge) {
-    int bits;
-    std::memcpy(&bits, &graph.weights[edge], sizeof(bits));
-    weight_bits[static_cast<R_xlen_t>(edge)] = bits;
-  }
-  Rcpp::S4 weights("float32");
-  weights.slot("Data") = weight_bits;
-  return Rcpp::List::create(
-    Rcpp::Named("offsets") = offsets,
-    Rcpp::Named("neighbors") = Rcpp::wrap(graph.neighbors),
-    Rcpp::Named("weights") = weights,
-    Rcpp::Named("epochs_per_sample") = R_NilValue,
-    Rcpp::Named("max_weight") = graph.max_weight,
-    Rcpp::Named("n") = rows,
-    Rcpp::Named("nnz") = static_cast<double>(graph.neighbors.size()),
-    Rcpp::Named("offset_dtype") = "uint64",
-    Rcpp::Named("distance_type") = float_input ? "float32" : "double"
-  );
-}
-
-Rcpp::List build_wide_csr_graph(const IntegerMatrix& indices,
-    const std::vector<float>& distances, const int edge_budget,
-    const int n_threads, const int index_offset,
-    const int col_start, const int n_cols, const bool float_input) {
-  auto graph = build_graph_csr_native_direct_values_typed<
-    std::uint64_t>(indices, distances, edge_budget, n_threads,
-                   index_offset, col_start, n_cols, false);
-  return wrap_wide_csr_graph(graph, indices.nrow(), float_input);
 }
 
 CsrGraphNative build_graph_csr_native_direct(const IntegerMatrix& indices,
@@ -1919,7 +1918,8 @@ CsrGraphNative build_graph_csr_native_direct(const IntegerMatrix& indices,
                                              const int n_cols) {
   std::vector<float> distance_values = copy_distances_float(distances, n_threads, col_start, n_cols);
   return build_graph_csr_native_direct_values(
-    indices, distance_values, edge_budget, n_threads, index_offset, col_start, n_cols
+    indices, std::move(distance_values), edge_budget, n_threads,
+    index_offset, col_start, n_cols
   );
 }
 
@@ -4192,6 +4192,61 @@ Rcpp::List umap_graph_csr_cpp(IntegerMatrix indices,
 }
 
 // [[Rcpp::export]]
+Rcpp::List umap_float32_distance_profile_cpp(SEXP distances,
+                                            IntegerVector rows) {
+  if (!is_float32_s4(distances)) Rcpp::stop("Expected float32 KNN distances");
+  const IntegerMatrix values(Rcpp::S4(distances).slot("Data"));
+  if (values.ncol() < 1) Rcpp::stop("KNN distances have no columns");
+  std::vector<int> columns{
+    std::min(14, values.ncol() - 1), std::min(29, values.ncol() - 1),
+    std::min(49, values.ncol() - 1)};
+  const int rank15 = columns[0], rank30 = columns[1], rank50 = columns[2];
+  columns.erase(std::unique(columns.begin(), columns.end()), columns.end());
+  std::vector<double> medians;
+  std::size_t count = 0;
+  double mean = 0.0, squared_delta = 0.0;
+  for (const int col : columns) {
+    std::vector<float> sample;
+    sample.reserve(rows.size());
+    for (const int row : rows) {
+      if (row < 1 || row > values.nrow()) Rcpp::stop("Invalid KNN sample row");
+      const int bits = values(row - 1, col);
+      float value;
+      std::memcpy(&value, &bits, sizeof(value));
+      if (!std::isfinite(value)) continue;
+      sample.push_back(value);
+      const double delta = value - mean;
+      mean += delta / ++count;
+      squared_delta += delta * (value - mean);
+    }
+    if (sample.empty()) {
+      medians.push_back(NA_REAL);
+      continue;
+    }
+    const auto mid = sample.begin() + sample.size() / 2;
+    std::nth_element(sample.begin(), mid, sample.end());
+    double median = *mid;
+    if (sample.size() % 2 == 0)
+      median = (median + *std::max_element(sample.begin(), mid)) / 2.0;
+    medians.push_back(median);
+  }
+  const auto median = [&](int column) {
+    return medians[std::find(columns.begin(), columns.end(), column) -
+      columns.begin()];
+  };
+  const double denominator = median(rank15);
+  const auto ratio = [&](int column) {
+    return denominator > 0.0 ? median(column) / denominator : NA_REAL;
+  };
+  return Rcpp::List::create(
+    Rcpp::Named("cv") = count > 1 && mean > 0.0 ?
+      std::sqrt(squared_delta / (count - 1)) / mean : NA_REAL,
+    Rcpp::Named("ratio_50_15") = ratio(rank50),
+    Rcpp::Named("ratio_30_15") = ratio(rank30),
+    Rcpp::Named("sampled_rows") = static_cast<int>(rows.size()));
+}
+
+// [[Rcpp::export]]
 Rcpp::List umap_graph_csr_float_cpp(IntegerMatrix indices,
                                     SEXP distances,
                                     int col_start,
@@ -4237,12 +4292,14 @@ Rcpp::List umap_graph_csr_float_cpp(IntegerMatrix indices,
   const auto offset_plan = fastembedr_csr_offset_plan(n, kept_k);
   if (force_wide || offset_plan.kind ==
       FastembedrCsrOffsetKind::Uint64) {
-    return build_wide_csr_graph(indices, distance_values, edge_budget,
-      n_threads, index_offset, col_start, n_cols,
+    return build_graph_csr_native_direct_values_typed<std::uint64_t, true>(
+      indices, std::move(distance_values), edge_budget, n_threads,
+      index_offset, col_start, n_cols, false, false,
       is_float32_s4(distances));
   }
   CsrGraphNative graph = build_graph_csr_native_direct_values(
-    indices, distance_values, edge_budget, n_threads, index_offset, col_start, n_cols
+    indices, std::move(distance_values), edge_budget, n_threads,
+    index_offset, col_start, n_cols
   );
 
   return Rcpp::List::create(
@@ -4485,11 +4542,9 @@ Rcpp::List umap_graph_csr_binary_union_cpp(IntegerMatrix indices,
   const int index_offset = (min_idx >= 1 && max_idx <= n) ? 1 : 0;
   const auto plan = fastembedr_csr_offset_plan(n, n_cols);
   if (force_wide || plan.kind == FastembedrCsrOffsetKind::Uint64) {
-    const std::vector<float> no_distances;
-    auto native = build_graph_csr_native_direct_values_typed<
-      std::uint64_t>(indices, no_distances, n_cols, n_threads,
-        index_offset, col_start, n_cols, false, true);
-    auto graph = wrap_wide_csr_graph(native, n, true);
+    auto graph = build_graph_csr_native_direct_values_typed<std::uint64_t, true>(
+      indices, {}, n_cols, n_threads, index_offset, col_start, n_cols,
+      false, true);
     graph["cuda_like_width"] = Rcpp::IntegerVector::create(NA_INTEGER);
     graph["graph_builder"] =
       "binary_symmetric_union_direct_csr_wide";

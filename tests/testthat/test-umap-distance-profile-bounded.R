@@ -16,6 +16,9 @@ test_that("UMAP profiles sample before converting float32 distances", {
         nrow = rows, ncol = 30L)
     distances <- float::fl(values)
     profile <- fastEmbedR:::fast_knn_umap_distance_profile(distances)
+    direct <- fastEmbedR:::fast_knn_umap_distance_profile(
+        distances, direct_float = TRUE)
+    expect_equal(direct, profile, tolerance = 1e-10)
     expect_identical(profile$sampled_rows, 100000L)
     expect_true(is.finite(profile$cv))
     expect_true(is.finite(profile$ratio_30_15))

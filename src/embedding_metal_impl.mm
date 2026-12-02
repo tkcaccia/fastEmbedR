@@ -86,6 +86,26 @@ Rcpp::S4 metal_make_float32_matrix(const float* values,
   return out;
 }
 
+template <class Read>
+Rcpp::RObject metal_umap_layout(int rows, int dims, bool packed, Read value) {
+  if (packed) {
+    IntegerMatrix payload(rows, dims);
+    for (int col = 0; col < dims; ++col) {
+      for (int row = 0; row < rows; ++row) {
+        payload(row, col) = metal_float_to_int_bits(value(row, col));
+      }
+    }
+    Rcpp::S4 out("float32");
+    out.slot("Data") = payload;
+    return Rcpp::RObject(static_cast<SEXP>(out));
+  }
+  NumericMatrix out(rows, dims);
+  for (int col = 0; col < dims; ++col) {
+    for (int row = 0; row < rows; ++row) out(row, col) = value(row, col);
+  }
+  return Rcpp::RObject(static_cast<SEXP>(out));
+}
+
 std::vector<float> metal_copy_float_vector(SEXP values,
                                            const char* name) {
   if (metal_is_float32_s4(values)) {
@@ -6238,8 +6258,9 @@ void copy_umap_spectral_csr(SEXP offsets, const IntegerVector& neighbors,
 
 } // namespace
 
-NumericMatrix umap_csr_spectral_metal_impl(SEXP offsets, IntegerVector neighbors,
-    SEXP weights, int dims, int iterations, int seed, double memory_limit) {
+SEXP umap_csr_spectral_metal_impl(SEXP offsets, IntegerVector neighbors,
+    SEXP weights, int dims, int iterations, int seed, double memory_limit,
+    bool return_float32, double target_sdev) {
   const auto rows = XLENGTH(offsets) - 1;
   if (rows < 2 || rows > std::numeric_limits<int>::max() ||
       neighbors.size() == 0 || (dims != 2 && dims != 3) ||
@@ -6316,15 +6337,30 @@ NumericMatrix umap_csr_spectral_metal_impl(SEXP offsets, IntegerVector neighbors
       std::swap(current, next);
       Rcpp::checkUserInterrupt();
     }
-    NumericMatrix out(static_cast<int>(rows), dims);
     const auto* result = static_cast<const float*>([current contents]);
-    for (std::uint32_t row = 0; row < n; ++row) {
+    std::array<float, 3> center{}, factor{1.0f, 1.0f, 1.0f};
+    if (return_float32 && std::isfinite(target_sdev) && target_sdev > 0) {
       for (int col = 0; col < dims; ++col) {
-        const float value = result[static_cast<std::uint64_t>(row) * d + col];
-        if (!std::isfinite(value)) Rcpp::stop("Nonfinite Metal spectral layout");
-        out(row, col) = value;
+        double sum = 0.0, sum_squared = 0.0;
+        for (std::uint32_t row = 0; row < n; ++row) {
+          const double value = result[static_cast<std::uint64_t>(row) * d + col];
+          sum += value;
+          sum_squared += value * value;
+        }
+        const double mean = sum / n;
+        const double variance = (sum_squared - sum * mean) / (n - 1u);
+        center[col] = static_cast<float>(mean);
+        factor[col] = static_cast<float>(target_sdev /
+          (variance > 0.0 ? std::sqrt(variance) : 1.0));
       }
     }
+    auto out = metal_umap_layout(static_cast<int>(rows), dims, return_float32,
+      [&](int row, int col) {
+        const float value = (result[static_cast<std::uint64_t>(row) * d + col] -
+          center[col]) * factor[col];
+        if (!std::isfinite(value)) Rcpp::stop("Nonfinite Metal spectral layout");
+        return value;
+      });
     out.attr("backend") = "metal_csr_diffusion";
     out.attr("metal_spectral_buffer_bytes") = static_cast<double>(
       starts.allocatedSize + ids.allocatedSize + edges.allocatedSize +
@@ -8822,25 +8858,32 @@ std::uint32_t run_compact_umap_spill(MetalEmbeddingState& state,
   return params.n_epochs - 1;
 }
 
-NumericMatrix metal_umap_compact_fit(const IntegerVector& offsets,
-    const IntegerVector& neighbors, SEXP weights, const NumericMatrix& init,
+Rcpp::RObject metal_umap_compact_fit(const IntegerVector& offsets,
+    const IntegerVector& neighbors, SEXP weights, SEXP init,
     const EmbedParams& params) {
   const auto started = std::chrono::steady_clock::now();
-  const int n = init.nrow();
+  const int n = metal_matrix_dims(init, "initialization").first;
   const int nnz = neighbors.size();
   if (offsets.size() != static_cast<R_xlen_t>(n) + 1 ||
       offsets[0] != 0 || offsets[n] != nnz) {
     Rcpp::stop("Invalid offsets for compact Metal UMAP.");
   }
-  const auto w = metal_copy_float_vector(weights, "CSR weights");
-  if (w.size() != static_cast<std::size_t>(nnz)) {
-    Rcpp::stop("Compact Metal UMAP edge and weight counts differ.");
+  const bool packed = metal_is_float32_s4(weights);
+  SEXP payload = packed ? static_cast<SEXP>(Rcpp::S4(weights).slot("Data")) :
+    weights;
+  if (TYPEOF(payload) != (packed ? INTSXP : REALSXP) ||
+      XLENGTH(payload) != nnz) {
+    Rcpp::stop("Invalid compact Metal UMAP weights.");
   }
+  const int* bits = packed ? INTEGER(payload) : nullptr;
+  const double* numeric = packed ? nullptr : REAL(payload);
+  const auto weight = [&](int i) { return packed ?
+    metal_int_bits_to_float(bits[i]) : static_cast<float>(numeric[i]); };
   const float threshold = params.max_weight / params.n_epochs;
   const int* ids = INTEGER(neighbors);
   const int* starts = INTEGER(offsets);
-  const auto active = [&](int row, int i) {
-    return ids[i] != row && w[i] > 0 && w[i] >= threshold;
+  const auto active = [&](int row, int i, float value) {
+    return ids[i] != row && value > 0 && value >= threshold;
   };
   std::size_t count = 0;
   for (int row = 0; row < n; ++row) {
@@ -8851,10 +8894,11 @@ NumericMatrix metal_umap_compact_fit(const IntegerVector& offsets,
     }
     for (int i = first; i < last; ++i) {
       const int tail = ids[i];
-      if (tail < 0 || tail >= n || !std::isfinite(w[i])) {
+      const float w = weight(i);
+      if (tail < 0 || tail >= n || !std::isfinite(w)) {
         Rcpp::stop("Invalid compact Metal UMAP edge.");
       }
-      count += active(row, i);
+      count += active(row, i, w);
     }
   }
   if (count == 0) Rcpp::stop("No compact Metal UMAP edges are sampled.");
@@ -8880,32 +8924,35 @@ NumericMatrix metal_umap_compact_fit(const IntegerVector& offsets,
   auto* edge = static_cast<FastembedrUmapCompactEdge*>([graph contents]);
   for (int row = 0; row < n; ++row) {
     for (int i = starts[row]; i < starts[row + 1]; ++i) {
-      if (!active(row, i)) continue;
+      const float w = weight(i);
+      if (!active(row, i, w)) continue;
       *edge++ = {static_cast<std::uint32_t>(row),
         static_cast<std::uint32_t>(ids[i]),
-        std::max(1.0f, params.max_weight / std::max(w[i], 1e-6f))};
+        std::max(1.0f, params.max_weight / std::max(w, 1e-6f))};
     }
   }
   auto* coordinates = static_cast<std::int32_t*>([layout contents]);
+  const bool float_init = metal_is_float32_s4(init);
+  const int* init_bits = float_init ?
+    INTEGER(Rcpp::S4(init).slot("Data")) : nullptr;
+  const double* init_numeric = float_init ? nullptr : REAL(init);
   for (int col = 0; col < 2; ++col) {
     for (int row = 0; row < n; ++row) {
-      const double v = init(row, col);
+      const auto at = static_cast<std::size_t>(col) * n + row;
+      const float v = float_init ? metal_int_bits_to_float(init_bits[at]) :
+        static_cast<float>(init_numeric[at]);
       if (!std::isfinite(v)) Rcpp::stop("Nonfinite Metal UMAP coordinates.");
       coordinates[static_cast<std::size_t>(row) * 2 + col] =
         static_cast<std::int32_t>(
-          std::clamp(v * 65536.0, -2140000000.0, 2140000000.0));
+          std::clamp(v * 65536.0f, -2140000000.0f, 2140000000.0f));
     }
   }
   const auto device_started = std::chrono::steady_clock::now();
   metal_umap_compact_epochs(state, layout, graph, count, params);
   const auto done = std::chrono::steady_clock::now();
-  NumericMatrix out(n, 2);
-  for (int col = 0; col < 2; ++col) {
-    for (int row = 0; row < n; ++row) {
-      out(row, col) = coordinates[static_cast<std::size_t>(row) * 2 + col] /
-        65536.0;
-    }
-  }
+  auto out = metal_umap_layout(n, 2, float_init, [&](int row, int col) {
+    return coordinates[static_cast<std::size_t>(row) * 2 + col] / 65536.0f;
+  });
   out.attr("metal_optimizer") = "compact_edges_atomic_head_aggregated";
   out.attr("metal_graph_input") = "resident_compact_edges";
   out.attr("metal_truncated_edges") = 0;
@@ -8922,10 +8969,12 @@ NumericMatrix metal_umap_compact_fit(const IntegerVector& offsets,
 }  // namespace
 
 FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
-    float* layout, int n, int epochs, int negatives, double learning_rate,
+    int n, int epochs, int negatives, double learning_rate,
     double a, double b, double repulsion, int seed, std::uint64_t edge_bound,
     double memory_limit, const std::string& output,
-    const std::function<void(const FastembedrUmapCompactAppend&)>& fill) {
+    const std::function<void(const FastembedrUmapCompactAppend&)>& fill,
+    const std::function<void(std::int32_t*)>& initialize,
+    const std::function<std::uint64_t(const std::int32_t*)>& finish) {
   using Clock = std::chrono::steady_clock;
   const auto started = Clock::now();
   @autoreleasepool {
@@ -8998,12 +9047,7 @@ FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
       if (!tile) Rcpp::stop("Unable to allocate Metal UMAP graph tile.");
     }
     auto* fixed = static_cast<std::int32_t*>([coords.get() contents]);
-    for (std::size_t i = 0; i < elements; ++i) {
-      const double value = layout[i];
-      if (!std::isfinite(value) || std::abs(value) > 16000.0)
-        Rcpp::stop("Cached Metal UMAP initialization is invalid.");
-      fixed[i] = static_cast<std::int32_t>(value * 65536.0);
-    }
+    initialize(fixed);
     const EmbedParams params{static_cast<std::uint32_t>(n), 0u,
       static_cast<std::uint32_t>(epochs), static_cast<std::uint32_t>(negatives),
       kObjectiveUmap, static_cast<std::uint32_t>(seed),
@@ -9016,12 +9060,7 @@ FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
       metal_umap_compact_epochs(state, coords.get(), cache.get(), cached,
         params);
     const auto done = Clock::now();
-    std::uint64_t changed = 0;
-    for (std::size_t i = 0; i < elements; ++i) {
-      const auto initial = static_cast<std::int32_t>(layout[i] * 65536.0);
-      changed += (fixed[i] != initial);
-      layout[i] = static_cast<float>(fixed[i]) / 65536.0f;
-    }
+    const auto changed = finish(fixed);
     return {[cache.get() allocatedSize] + [coords.get() allocatedSize] +
         (tile ? [tile.get() allocatedSize] : 0),
       std::chrono::duration<double>(ready - started).count(),
@@ -9030,10 +9069,10 @@ FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
   }
 }
 
-NumericMatrix knn_embed_metal_csr_impl(IntegerVector offsets,
+SEXP knn_embed_metal_csr_impl(IntegerVector offsets,
                                        IntegerVector csr_neighbors,
                                        SEXP csr_weights,
-                                       NumericMatrix init,
+                                       SEXP init_input,
                                        int n_epochs,
                                        int negative_sample_rate,
                                        double learning_rate,
@@ -9044,8 +9083,9 @@ NumericMatrix knn_embed_metal_csr_impl(IntegerVector offsets,
                                        int sampler_mode,
                                        int start_epoch,
                                        int total_epochs) {
-  const int n = init.nrow();
-  const int n_components = init.ncol();
+  const auto dims = metal_matrix_dims(init_input, "initialization");
+  const int n = dims.first;
+  const int n_components = dims.second;
   if (n < 1 || (n_components != 2 && n_components != 3)) {
     Rcpp::stop("Metal CSR embedding requires a 2D or 3D initialization.");
   }
@@ -9078,11 +9118,12 @@ NumericMatrix knn_embed_metal_csr_impl(IntegerVector offsets,
         static_cast<float>(max_weight_input),
         static_cast<float>(repulsion_strength)};
       return metal_umap_compact_fit(offsets, csr_neighbors,
-        csr_weights, init, params);
+        csr_weights, init_input, params);
     }
     if (sampler_mode < 0 || sampler_mode > 2) {
       Rcpp::stop("Metal UMAP sampler mode must be between 0 and 3.");
     }
+    const NumericMatrix init(init_input);
     const bool snapshot_sampler = sampler_mode == 2;
     const bool clean_sampler = sampler_mode != 0;
     std::vector<std::int32_t> neighbors;

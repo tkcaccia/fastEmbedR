@@ -38,10 +38,12 @@ using FastembedrUmapCompactAppend = std::function<void(
   const FastembedrUmapCompactEdge*, std::size_t)>;
 
 FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
-    float* layout, int n, int epochs, int negatives, double learning_rate,
+    int n, int epochs, int negatives, double learning_rate,
     double a, double b, double repulsion, int seed, std::uint64_t edge_bound,
     double memory_limit, const std::string& output,
-    const std::function<void(const FastembedrUmapCompactAppend&)>& fill);
+    const std::function<void(const FastembedrUmapCompactAppend&)>& fill,
+    const std::function<void(std::int32_t*)>& initialize,
+    const std::function<std::uint64_t(const std::int32_t*)>& finish);
 
 extern "C" {
 void* fastembedr_massive_umap_metal_create(const float* init,

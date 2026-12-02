@@ -222,7 +222,9 @@ native_umap_initialization <- function(prepared, cfg, seed, n_components) {
 compute_umap_initialization <- function(prepared, cfg, seed) {
     timed <- system.time({
         native <- cfg$backend %in% c("cuda", "metal") &&
-            identical(cfg$graph_mode, "fuzzy")
+            identical(cfg$graph_mode, "fuzzy") &&
+            !(cfg$backend == "metal" &&
+                isTRUE(prepared$graph$metal_compact_resident))
         layout <- if (native) {
             native_umap_initialization(
                 prepared, cfg, seed, cfg$initialization_n_components %||% 2L
@@ -242,8 +244,12 @@ validate_umap_initialization <- function(layout, prepared, n_components) {
     expected <- c(
         nrow(prepared$knn$indices), as.integer(n_components)
     )
-    if (!is.matrix(layout) || !identical(dim(layout), expected) ||
-        any(!is.finite(layout))) {
+    finite <- if (is_float32_matrix(layout)) {
+        float32_all_finite_cpp(layout)
+    } else {
+        is.matrix(layout) && all(is.finite(layout))
+    }
+    if (!identical(dim(layout), expected) || !finite) {
         stop("UMAP initialization produced an invalid layout.", call. = FALSE)
     }
     invisible(TRUE)

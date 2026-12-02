@@ -8,9 +8,11 @@ using Rcpp::NumericMatrix;
 using Rcpp::NumericVector;
 
 FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
-    float*, int, int, int, double, double, double, double, int, std::uint64_t,
+    int, int, int, double, double, double, double, int, std::uint64_t,
     double, const std::string&,
-    const std::function<void(const FastembedrUmapCompactAppend&)>&) {
+    const std::function<void(const FastembedrUmapCompactAppend&)>&,
+    const std::function<void(std::int32_t*)>&,
+    const std::function<std::uint64_t(const std::int32_t*)>&) {
   Rcpp::stop("Full-graph Metal UMAP requires macOS Metal.");
 }
 
@@ -49,8 +51,8 @@ NumericMatrix spectral_knn_init_metal_impl(IntegerMatrix,
   Rcpp::stop("Metal spectral initialization is only available on macOS with Metal support.");
 }
 
-NumericMatrix umap_csr_spectral_metal_impl(SEXP, IntegerVector, SEXP,
-    int, int, int, double) {
+SEXP umap_csr_spectral_metal_impl(SEXP, IntegerVector, SEXP,
+    int, int, int, double, bool, double) {
   Rcpp::stop("Metal CSR spectral initialization requires macOS Metal.");
 }
 
@@ -110,10 +112,10 @@ NumericMatrix knn_embed_metal_impl(IntegerMatrix,
   Rcpp::stop("Metal embedding backend is only available on macOS with Metal support.");
 }
 
-NumericMatrix knn_embed_metal_csr_impl(IntegerVector,
+SEXP knn_embed_metal_csr_impl(IntegerVector,
                                        IntegerVector,
                                        SEXP,
-                                       NumericMatrix,
+                                       SEXP,
                                        int,
                                        int,
                                        double,

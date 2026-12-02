@@ -118,6 +118,13 @@ case. Large-graph memory, speed, and quality are unqualified.
 
 ## Metal
 
+With float32 neighbor distances, resident Metal UMAP builds one compact
+float32 CSR graph. Metal spectral initialization reads the same graph and
+returns float32 coordinates. The 2D compact optimizer and the 3D tiled
+optimizer read those coordinates directly and return float32 layouts.
+Distance profiling reads the selected float32 distances and returns scalar
+summary statistics. The graph, initialization and layout stay in RAM.
+
 Metal is implemented with Objective-C++ and Metal kernels. Public Metal and CUDA
 UMAP/t-SNE paths do not call Python, Torch, MLX, or `reticulate`.
 

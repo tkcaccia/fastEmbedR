@@ -662,7 +662,8 @@ compute_prepared_umap_init <- function(prepared, cfg, seed) {
     # Wide CUDA graphs already contain the complete fuzzy affinities.
     spectral <- cfg$backend %in% c("cuda", "metal") &&
         cfg$graph_mode == "fuzzy" && !(cfg$backend == "cuda" &&
-            identical(prepared$graph$offset_dtype, "uint64"))
+            identical(prepared$graph$offset_dtype, "uint64")) &&
+        !isTRUE(prepared$graph$metal_compact_resident)
     init <- if (spectral) {
         distances <- if (is_float32_matrix(knn$distances)) {
             matrix(
@@ -788,9 +789,11 @@ optimize_prepared_umap_metal <- function(graph, init, cfg, seed) {
             call. = FALSE
         )
     }
-    if (identical(graph$offset_dtype, "uint64"))
-        return(optimize_prepared_umap_metal_wide(graph, init, cfg, seed))
-    compact <- cfg$n_components == 2L && nrow(init) >= 100000L
+    packed <- isTRUE(graph$metal_compact_resident) &&
+        cfg$n_components == 2L && graph$nnz <= .Machine$integer.max
+    if (identical(graph$offset_dtype, "uint64") && !packed) return(
+        optimize_prepared_umap_metal_wide(graph, init, cfg, seed))
+    compact <- packed || (cfg$n_components == 2L && nrow(init) >= 100000L)
     if (!compact && metal_csr_needs_edge_tiles(graph))
         return(optimize_prepared_umap_metal_tiled(graph, init, cfg, seed))
     warm_epochs <- 0L
@@ -809,9 +812,8 @@ optimize_prepared_umap_metal <- function(graph, init, cfg, seed) {
     }
     gpu_epochs <- as.integer(cfg$n_epochs - warm_epochs)
     layout <- knn_embed_metal_csr_cpp(
-        graph$offsets,
-        graph$neighbors,
-        graph$weights,
+        if (packed) as.integer(graph$offsets) else graph$offsets,
+        graph$neighbors, graph$weights,
         init,
         gpu_epochs,
         as.integer(cfg$negative_sample_rate),
@@ -1077,7 +1079,8 @@ umap_build_csr_graph <- function(indices,
     width <- if (identical(graph_mode, "binary")) n_cols else
         min(n_cols, edge_budget)
     float_input <- is_float32_matrix(distances)
-    compact <- (compact_cpu && float_input &&
+    metal_compact <- compact_metal && allow_wide && float_input
+    compact <- metal_compact || (compact_cpu && float_input &&
         umap_resident_cpu_needs_compact(rows, width, n_threads)) ||
         (compact_metal && allow_wide && umap_csr_needs_wide(rows, width))
     force_wide <- force_wide || compact
@@ -1095,19 +1098,19 @@ umap_build_csr_graph <- function(indices,
         )
         graph$graph_mode <- "binary"
         graph$offset_dtype <- graph$offset_dtype %||% "int32"
+        graph$metal_compact_resident <- metal_compact
         return(umap_graph_keep_float32(graph, TRUE))
     }
     graph <- umap_graph_csr_float_cpp(
         indices,
         distances,
-        as.integer(col_start),
-        as.integer(n_cols),
-        as.integer(edge_budget),
+        as.integer(col_start), as.integer(n_cols), as.integer(edge_budget),
         as.integer(n_threads),
         force_wide = force_wide
     )
     graph$graph_mode <- "fuzzy"
-    graph$offset_dtype <- graph$offset_dtype %||% "int32"
+    graph$metal_compact_resident <- metal_compact
+    if (!force_wide) graph$offset_dtype <- graph$offset_dtype %||% "int32"
     umap_graph_keep_float32(graph, TRUE)
 }
 
@@ -1134,23 +1137,30 @@ umap_graph_keep_float32 <- function(graph, use_float32) {
     graph
 }
 
+initialize_umap_metal_csr <- function(graph, n_components, cfg, seed) {
+    limit <- min(massive_available_ram_bytes(),
+        massive_memory_bytes(fastembedr_memory_option()), na.rm = TRUE)
+    packed <- isTRUE(graph$metal_compact_resident)
+    init <- umap_csr_spectral_metal_cpp(graph$offsets, graph$neighbors,
+        graph$weights, as.integer(n_components),
+        as.integer(cfg$spectral_n_iter), as.integer(seed), limit,
+        return_float32 = packed, target_sdev = cfg$init_scale)
+    if (packed) return(init)
+    scaled <- scale_embedding_sdev_r(init, cfg$init_scale)
+    stats <- "metal_spectral_buffer_bytes"
+    attr(scaled, stats) <- attr(init, stats)
+    scaled
+}
+
 umap_init_from_csr_graph <- function(graph,
                                         n_components,
                                         cfg,
                                         seed,
                                         verbose = FALSE) {
     if (identical(cfg$backend, "metal") &&
-        isTRUE(getOption("fastEmbedR.metal_umap_csr_spectral"))) {
-        limit <- min(massive_available_ram_bytes(),
-            massive_memory_bytes(fastembedr_memory_option()),
-            na.rm = TRUE)
-        init <- umap_csr_spectral_metal_cpp(graph$offsets, graph$neighbors,
-            graph$weights, as.integer(n_components),
-            as.integer(cfg$spectral_n_iter), as.integer(seed), limit)
-        scaled <- scale_embedding_sdev_r(init, cfg$init_scale)
-        attr(scaled, "metal_spectral_buffer_bytes") <-
-            attr(init, "metal_spectral_buffer_bytes")
-        return(scaled)
+        (isTRUE(graph$metal_compact_resident) ||
+            isTRUE(getOption("fastEmbedR.metal_umap_csr_spectral")))) {
+        return(initialize_umap_metal_csr(graph, n_components, cfg, seed))
     }
     if (identical(graph$offset_dtype, "uint64")) {
         if (!n_components %in% c(2L, 3L)) stop(
@@ -1168,8 +1178,7 @@ umap_init_from_csr_graph <- function(graph,
         graph$offsets,
         graph$neighbors,
         graph$weights,
-        as.integer(n_components),
-        0L,
+        as.integer(n_components), 0L,
         cfg$min_dist,
         0L,
         1,
@@ -1536,7 +1545,8 @@ apply_fast_knn_umap_distance_profile_rule <- function(cfg, distances) {
         return(cfg)
     }
 
-    profile <- fast_knn_umap_distance_profile(distances)
+    profile <- fast_knn_umap_distance_profile(distances,
+        direct_float = identical(cfg$backend, "metal"))
     cfg$knn_distance_cv <- profile$cv
     cfg$knn_distance_profile_rows <- profile$sampled_rows
     cfg$knn_distance_ratio_50_15 <- profile$ratio_50_15
@@ -1605,8 +1615,11 @@ umap_profile_row_indices <- function(n, max_rows = 100000L) {
     unique(as.integer(round(seq.int(1, n, length.out = max_rows))))
 }
 
-fast_knn_umap_distance_profile <- function(distances) {
+fast_knn_umap_distance_profile <- function(distances, direct_float = FALSE) {
     rows <- umap_profile_row_indices(nrow(distances))
+    if (direct_float && is_float32_matrix(distances)) {
+        return(umap_float32_distance_profile_cpp(distances, rows))
+    }
     selected <- distances[rows, , drop = FALSE]
     sampled <- umap_distance_profile_matrix(selected)
     finite <- is.finite(sampled)

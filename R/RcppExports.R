@@ -129,8 +129,8 @@ spectral_knn_init_metal_cpp <- function(indices, distances, n_components, spectr
     .Call(`_fastEmbedR_spectral_knn_init_metal_cpp`, indices, distances, n_components, spectral_n_iter, seed)
 }
 
-umap_csr_spectral_metal_cpp <- function(offsets, neighbors, weights, n_components, n_iterations, seed, memory_limit) {
-    .Call(`_fastEmbedR_umap_csr_spectral_metal_cpp`, offsets, neighbors, weights, n_components, n_iterations, seed, memory_limit)
+umap_csr_spectral_metal_cpp <- function(offsets, neighbors, weights, n_components, n_iterations, seed, memory_limit, return_float32 = FALSE, target_sdev = 0.0) {
+    .Call(`_fastEmbedR_umap_csr_spectral_metal_cpp`, offsets, neighbors, weights, n_components, n_iterations, seed, memory_limit, return_float32, target_sdev)
 }
 
 standardize_metal_cpp <- function(data) {
@@ -435,6 +435,10 @@ knn_connectivity_cpp <- function(indices) {
 
 umap_graph_csr_cpp <- function(indices, distances, col_start, n_cols, edge_budget, n_threads) {
     .Call(`_fastEmbedR_umap_graph_csr_cpp`, indices, distances, col_start, n_cols, edge_budget, n_threads)
+}
+
+umap_float32_distance_profile_cpp <- function(distances, rows) {
+    .Call(`_fastEmbedR_umap_float32_distance_profile_cpp`, distances, rows)
 }
 
 umap_graph_csr_float_cpp <- function(indices, distances, col_start, n_cols, edge_budget, n_threads, force_wide = FALSE) {

@@ -19,8 +19,9 @@ using Rcpp::NumericMatrix;
 using Rcpp::NumericVector;
 
 bool embedding_metal_available_impl();
-NumericMatrix umap_csr_spectral_metal_impl(SEXP offsets, IntegerVector neighbors,
-    SEXP weights, int dims, int iterations, int seed, double memory_limit);
+SEXP umap_csr_spectral_metal_impl(SEXP offsets, IntegerVector neighbors,
+    SEXP weights, int dims, int iterations, int seed, double memory_limit,
+    bool return_float32, double target_sdev);
 
 NumericMatrix spectral_knn_init_metal_impl(IntegerMatrix indices,
                                            NumericMatrix distances,
@@ -62,10 +63,10 @@ NumericMatrix knn_embed_metal_impl(IntegerMatrix indices,
                                    double learning_rate,
                                    double min_dist,
                                    int seed);
-NumericMatrix knn_embed_metal_csr_impl(IntegerVector offsets,
+SEXP knn_embed_metal_csr_impl(IntegerVector offsets,
                                        IntegerVector neighbors,
                                        SEXP weights,
-                                       NumericMatrix init,
+                                       SEXP init,
                                        int n_epochs,
                                        int negative_sample_rate,
                                        double learning_rate,
@@ -174,11 +175,12 @@ NumericMatrix spectral_knn_init_metal_cpp(IntegerMatrix indices,
 }
 
 // [[Rcpp::export]]
-NumericMatrix umap_csr_spectral_metal_cpp(SEXP offsets, IntegerVector neighbors,
+SEXP umap_csr_spectral_metal_cpp(SEXP offsets, IntegerVector neighbors,
     SEXP weights, int n_components, int n_iterations, int seed,
-    double memory_limit) {
+    double memory_limit, bool return_float32 = false,
+    double target_sdev = 0.0) {
   return umap_csr_spectral_metal_impl(offsets, neighbors, weights, n_components,
-    n_iterations, seed, memory_limit);
+    n_iterations, seed, memory_limit, return_float32, target_sdev);
 }
 
 // [[Rcpp::export]]
@@ -267,10 +269,10 @@ NumericMatrix knn_embed_metal_cpp(IntegerMatrix indices,
 }
 
 // [[Rcpp::export]]
-NumericMatrix knn_embed_metal_csr_cpp(IntegerVector offsets,
+SEXP knn_embed_metal_csr_cpp(IntegerVector offsets,
                                       IntegerVector neighbors,
                                       SEXP weights,
-                                      NumericMatrix init,
+                                      SEXP init,
                                       int n_epochs,
                                       int negative_sample_rate,
                                       double learning_rate,
@@ -316,14 +318,20 @@ int resident_metal_negatives(int epoch, double period, int rate) {
 // [[Rcpp::export]]
 SEXP umap_metal_optimize_csr_wide_cpp(
     NumericVector offsets, IntegerVector neighbors, SEXP weights,
-    NumericMatrix init, int n_epochs, int negative_sample_rate,
+    SEXP init, int n_epochs, int negative_sample_rate,
     double learning_rate, double min_dist,
     double repulsion_strength, int seed,
     int edge_capacity = 1000000) {
   if (!embedding_metal_available_impl()) Rcpp::stop(
     "Native Metal UMAP is unavailable in this build.");
-  const int n = init.nrow();
-  const int dimensions = init.ncol();
+  const bool packed = Rf_isS4(init) && Rcpp::S4(init).is("float32");
+  SEXP init_data = packed ?
+    static_cast<SEXP>(Rcpp::S4(init).slot("Data")) : init;
+  if (!Rf_isMatrix(init_data) ||
+      TYPEOF(init_data) != (packed ? INTSXP : REALSXP))
+    Rcpp::stop("Invalid resident Metal UMAP initialization.");
+  const int n = Rf_nrows(init_data);
+  const int dimensions = Rf_ncols(init_data);
   if (n < 2 || (dimensions != 2 && dimensions != 3) ||
       n_epochs < 1 || negative_sample_rate < 0 ||
       !std::isfinite(learning_rate) || learning_rate <= 0 ||
@@ -339,13 +347,18 @@ SEXP umap_metal_optimize_csr_wide_cpp(
   const auto curve = fastembedr_umap_curve(min_dist);
   std::vector<float> layout(
     static_cast<std::size_t>(n) * dimensions);
+  const int* bits = packed ? INTEGER(init_data) : nullptr;
+  const double* numeric = packed ? nullptr : REAL(init_data);
   for (int row = 0; row < n; ++row) {
     for (int axis = 0; axis < dimensions; ++axis) {
-      const double value = init(row, axis);
+      const auto at = static_cast<std::size_t>(axis) * n + row;
+      float value;
+      if (packed) std::memcpy(&value, bits + at, sizeof(float));
+      else value = static_cast<float>(numeric[at]);
       if (!std::isfinite(value)) Rcpp::stop(
         "Metal UMAP initialization must be finite.");
       layout[static_cast<std::size_t>(row) * dimensions + axis] =
-        static_cast<float>(value);
+        value;
     }
   }
   using MetalContext = std::unique_ptr<void, decltype(

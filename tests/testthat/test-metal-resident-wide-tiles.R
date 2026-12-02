@@ -46,15 +46,16 @@ test_that("resident fuzzy UMAP completes the wide Metal route", {
         function(i, j) (i + j - 1L) %% rows + 1L)
     dst <- float::fl(matrix(rep(seq_len(cols), each = rows), rows))
     with_mocked_bindings({
-        fit <- umap_knn(idx, dst, backend = "metal", n.cores = 1L)
+        fit <- umap_knn(idx, dst, backend = "metal", n.cores = 1L,
+            n_components = 3L)
         meta <- attr(fit, "fastEmbedR_config")
-        expect_identical(meta$init_backend, "cpu_wide_csr_diffusion")
+        expect_identical(meta$init_backend, "metal_csr_diffusion")
         expect_identical(meta$optimizer_backend, "metal")
         expect_identical(meta$metal_optimizer_pipeline, "metal_wide_edge_tiles")
         expect_gt(meta$metal_allocated_bytes_observed, 0)
         expect_identical(meta$metal_memory_measurement_scope,
             "peak_owned_optimizer_buffers")
-        expect_identical(dim(fit), c(rows, 2L))
+        expect_identical(dim(fit), c(rows, 3L))
         expect_true(all(is.finite(as.numeric(fit))))
     },
     umap_csr_needs_wide = function(rows, width) TRUE,
@@ -93,7 +94,7 @@ test_that("resident Metal UMAP can initialize from the same small CSR", {
     cols <- 4L
     idx <- outer(seq_len(rows), seq_len(cols),
         function(i, j) (i + j - 1L) %% rows + 1L)
-    dst <- float::fl(matrix(rep(seq_len(cols), each = rows), rows))
+    dst <- matrix(as.double(rep(seq_len(cols), each = rows)), rows)
     before <- options(fastEmbedR.metal_umap_init_from_csr = TRUE)
     on.exit(options(before))
     with_mocked_bindings({

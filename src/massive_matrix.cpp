@@ -6395,25 +6395,9 @@ List massive_umap_optimize_metal_cpp(std::string offsets_path,
       required > memory_limit_bytes) {
     Rcpp::stop("Metal UMAP layout exceeds the shared-memory budget.");
   }
-  std::unique_ptr<MappedUmapLayout> mapped;
-  std::vector<float> resident;
-  if (layout_storage == "mmap") {
-    if (init_path == output + ".part") {
-      Rcpp::stop("Metal UMAP mapped input cannot be its output .part file.");
-    }
-    mapped.reset(new MappedUmapLayout(output, init, graph.vertices(),
-                                     n_components, chunk_rows, bytes,
-                                     start_epoch > 0));
-  } else {
-    resident.resize(static_cast<std::size_t>(elements));
-    for (std::uint64_t row = 0; row < graph.vertices();) {
-      const auto count = std::min<std::uint64_t>(chunk_rows,
-        graph.vertices() - row);
-      init.read_rows(row, count, resident.data() + row * n_components);
-      row += count;
-    }
+  if (layout_storage == "mmap" && init_path == output + ".part") {
+    Rcpp::stop("Metal UMAP mapped input cannot be its output .part file.");
   }
-  float* layout = mapped ? mapped->data() : resident.data();
   float max_weight = 0.0f;
   massive_umap_scan(graph, chunk_rows, edge_capacity,
     [&](std::uint64_t, std::uint64_t, float weight,
@@ -6454,14 +6438,50 @@ List massive_umap_optimize_metal_cpp(std::string offsets_path,
     };
     const double cache_limit = memory_limit_bytes - staging_bytes -
       128.0 * 1024 * 1024 - edge_capacity * 32.0;
+    const auto block_rows = std::min(chunk_rows, 8192);
+    const auto layout_workspace = static_cast<std::size_t>(block_rows) * 2;
+    std::vector<float> block(layout_workspace);
+    const auto visit_layout = [&](const auto& visit) {
+      for (std::uint64_t row = 0; row < graph.vertices();) {
+        const auto count = std::min<std::uint64_t>(
+          block_rows, graph.vertices() - row);
+        init.read_rows(row, count, block.data());
+        visit(2 * row, 2 * count);
+        row += count;
+      }
+    };
+    constexpr float fixed_scale = 65536.0f;
+    const auto to_fixed = [](float value) {
+      if (!std::isfinite(value) || std::abs(value) > 16000.0f)
+        Rcpp::stop("Cached Metal UMAP initialization is invalid.");
+      return static_cast<std::int32_t>(value * fixed_scale);
+    };
+    const auto initialize = [&](std::int32_t* fixed) {
+      visit_layout([&](std::uint64_t offset, std::uint64_t count) {
+        for (std::uint64_t i = 0; i < count; ++i)
+          fixed[offset + i] = to_fixed(block[i]);
+      });
+    };
+    const auto finish = [&](const std::int32_t* fixed) {
+      Float32Sink sink(output);
+      std::uint64_t changed = 0;
+      visit_layout([&](std::uint64_t offset, std::uint64_t count) {
+        for (std::uint64_t i = 0; i < count; ++i) {
+          const auto initial = to_fixed(block[i]);
+          changed += (initial != fixed[offset + i]);
+          block[i] = static_cast<float>(fixed[offset + i]) / fixed_scale;
+        }
+        sink.append(block.data(), count);
+      });
+      sink.finish(bytes);
+      return changed;
+    };
     const auto result = fastembedr_massive_umap_metal_compact(
-      layout, static_cast<int>(graph.vertices()), n_epochs,
+      static_cast<int>(graph.vertices()), n_epochs,
       negative_sample_rate, learning_rate, curve.first, curve.second,
-      repulsion_strength, seed, graph.edges(), cache_limit, output, fill);
+      repulsion_strength, seed, graph.edges(), cache_limit, output, fill,
+      initialize, finish);
     if (result.bytes > 0) {
-      if (mapped) mapped->finish(output);
-      else massive_umap_write_layout(layout, output, graph.vertices(),
-        n_components, chunk_rows, bytes);
       return List::create(
         Rcpp::Named("n_vertices") = static_cast<double>(graph.vertices()),
         Rcpp::Named("n_edges") = static_cast<double>(graph.edges()),
@@ -6476,7 +6496,8 @@ List massive_umap_optimize_metal_cpp(std::string offsets_path,
         Rcpp::Named("packed_scratch_bytes") =
           static_cast<double>(result.spill_bytes),
         Rcpp::Named("optimizer_workspace_estimate_bytes") =
-          static_cast<double>(result.bytes) + staging_bytes +
+          static_cast<double>(result.bytes) +
+            layout_workspace * sizeof(float) +
             edge_capacity * 32.0 + 65536.0 * 12.0,
         Rcpp::Named("active_edges") = static_cast<double>(result.active_edges),
         Rcpp::Named("coordinates_changed") =
@@ -6487,6 +6508,22 @@ List massive_umap_optimize_metal_cpp(std::string offsets_path,
           static_cast<double>(result.bytes));
     }
   }
+  std::unique_ptr<MappedUmapLayout> mapped;
+  std::vector<float> resident;
+  if (layout_storage == "mmap") {
+    mapped.reset(new MappedUmapLayout(output, init, graph.vertices(),
+                                     n_components, chunk_rows, bytes,
+                                     start_epoch > 0));
+  } else {
+    resident.resize(static_cast<std::size_t>(elements));
+    for (std::uint64_t row = 0; row < graph.vertices();) {
+      const auto count = std::min<std::uint64_t>(chunk_rows,
+        graph.vertices() - row);
+      init.read_rows(row, count, resident.data() + row * n_components);
+      row += count;
+    }
+  }
+  float* layout = mapped ? mapped->data() : resident.data();
   using MetalContext = std::unique_ptr<void, decltype(
     &fastembedr_massive_umap_metal_destroy)>;
   MetalContext context(fastembedr_massive_umap_metal_create(

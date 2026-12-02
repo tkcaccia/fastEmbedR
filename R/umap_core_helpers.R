@@ -209,6 +209,7 @@ initialize_umap_gpu_host_knn <- function(indices,
     }
     if (cfg$backend == "metal" &&
         (umap_csr_needs_wide(nrow(indices), ncol(indices)) ||
+            is_float32_matrix(distances) ||
             isTRUE(getOption("fastEmbedR.metal_umap_init_from_csr")) ||
             isTRUE(getOption("fastEmbedR.metal_umap_csr_spectral")))) {
         cfg$init_backend_reason <- "Initialize from the optimizer's CSR graph."
@@ -237,10 +238,7 @@ initialize_umap_gpu_host_knn <- function(indices,
     init <- scale_embedding_sdev_r(init, cfg$init_scale)
     cfg$initialization_elapsed_sec <- proc.time()[[3L]] - started
     cfg$init_backend <- attr(init, "backend")
-    cfg$init_backend_reason <- paste(
-        "CPU initialization avoids a separate GPU initialization round trip;",
-        "the native optimizer uploads KNN and initialization once."
-    )
+    cfg$init_backend_reason <- "Initialize from KNN on the CPU."
     list(init = init, cfg = cfg)
 }
 

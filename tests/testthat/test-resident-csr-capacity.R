@@ -113,6 +113,7 @@ test_that("wide resident Metal UMAP uses the bounded graph plan", {
 
 test_that("wide Metal UMAP initializes from its float32 CSR graph", {
     skip_if_not_installed("float")
+    skip_if_not(fastEmbedR:::embedding_metal_available_cpp())
     rows <- 24L
     width <- 4L
     ids <- outer(seq_len(rows), seq_len(width),
@@ -128,8 +129,9 @@ test_that("wide Metal UMAP initializes from its float32 CSR graph", {
             ids, distances, 0L, width, pending$cfg, "fuzzy", 2L, 42L)
         expect_identical(state$graph$offset_dtype, "uint64")
         expect_s4_class(state$graph$weights, "float32")
-        expect_identical(state$cfg$init_backend, "cpu_wide_csr_diffusion")
-        expect_true(all(is.finite(state$init)))
+        expect_identical(state$cfg$init_backend, "metal_csr_diffusion")
+        expect_s4_class(state$init, "float32")
+        expect_true(fastEmbedR:::float32_all_finite_cpp(state$init))
     },
     umap_csr_needs_wide = function(rows, width) TRUE,
     spectral_knn_init = function(...) stop("Narrow initializer called"),

@@ -614,8 +614,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // umap_csr_spectral_metal_cpp
-NumericMatrix umap_csr_spectral_metal_cpp(SEXP offsets, IntegerVector neighbors, SEXP weights, int n_components, int n_iterations, int seed, double memory_limit);
-RcppExport SEXP _fastEmbedR_umap_csr_spectral_metal_cpp(SEXP offsetsSEXP, SEXP neighborsSEXP, SEXP weightsSEXP, SEXP n_componentsSEXP, SEXP n_iterationsSEXP, SEXP seedSEXP, SEXP memory_limitSEXP) {
+SEXP umap_csr_spectral_metal_cpp(SEXP offsets, IntegerVector neighbors, SEXP weights, int n_components, int n_iterations, int seed, double memory_limit, bool return_float32, double target_sdev);
+RcppExport SEXP _fastEmbedR_umap_csr_spectral_metal_cpp(SEXP offsetsSEXP, SEXP neighborsSEXP, SEXP weightsSEXP, SEXP n_componentsSEXP, SEXP n_iterationsSEXP, SEXP seedSEXP, SEXP memory_limitSEXP, SEXP return_float32SEXP, SEXP target_sdevSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -626,7 +626,9 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< int >::type n_iterations(n_iterationsSEXP);
     Rcpp::traits::input_parameter< int >::type seed(seedSEXP);
     Rcpp::traits::input_parameter< double >::type memory_limit(memory_limitSEXP);
-    rcpp_result_gen = Rcpp::wrap(umap_csr_spectral_metal_cpp(offsets, neighbors, weights, n_components, n_iterations, seed, memory_limit));
+    Rcpp::traits::input_parameter< bool >::type return_float32(return_float32SEXP);
+    Rcpp::traits::input_parameter< double >::type target_sdev(target_sdevSEXP);
+    rcpp_result_gen = Rcpp::wrap(umap_csr_spectral_metal_cpp(offsets, neighbors, weights, n_components, n_iterations, seed, memory_limit, return_float32, target_sdev));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -736,7 +738,7 @@ BEGIN_RCPP
 END_RCPP
 }
 // knn_embed_metal_csr_cpp
-NumericMatrix knn_embed_metal_csr_cpp(IntegerVector offsets, IntegerVector neighbors, SEXP weights, NumericMatrix init, int n_epochs, int negative_sample_rate, double learning_rate, double min_dist, double max_weight, double repulsion_strength, int seed, int sampler_mode, int start_epoch, int total_epochs);
+SEXP knn_embed_metal_csr_cpp(IntegerVector offsets, IntegerVector neighbors, SEXP weights, SEXP init, int n_epochs, int negative_sample_rate, double learning_rate, double min_dist, double max_weight, double repulsion_strength, int seed, int sampler_mode, int start_epoch, int total_epochs);
 RcppExport SEXP _fastEmbedR_knn_embed_metal_csr_cpp(SEXP offsetsSEXP, SEXP neighborsSEXP, SEXP weightsSEXP, SEXP initSEXP, SEXP n_epochsSEXP, SEXP negative_sample_rateSEXP, SEXP learning_rateSEXP, SEXP min_distSEXP, SEXP max_weightSEXP, SEXP repulsion_strengthSEXP, SEXP seedSEXP, SEXP sampler_modeSEXP, SEXP start_epochSEXP, SEXP total_epochsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
@@ -744,7 +746,7 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< IntegerVector >::type offsets(offsetsSEXP);
     Rcpp::traits::input_parameter< IntegerVector >::type neighbors(neighborsSEXP);
     Rcpp::traits::input_parameter< SEXP >::type weights(weightsSEXP);
-    Rcpp::traits::input_parameter< NumericMatrix >::type init(initSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type init(initSEXP);
     Rcpp::traits::input_parameter< int >::type n_epochs(n_epochsSEXP);
     Rcpp::traits::input_parameter< int >::type negative_sample_rate(negative_sample_rateSEXP);
     Rcpp::traits::input_parameter< double >::type learning_rate(learning_rateSEXP);
@@ -760,7 +762,7 @@ BEGIN_RCPP
 END_RCPP
 }
 // umap_metal_optimize_csr_wide_cpp
-SEXP umap_metal_optimize_csr_wide_cpp(NumericVector offsets, IntegerVector neighbors, SEXP weights, NumericMatrix init, int n_epochs, int negative_sample_rate, double learning_rate, double min_dist, double repulsion_strength, int seed, int edge_capacity);
+SEXP umap_metal_optimize_csr_wide_cpp(NumericVector offsets, IntegerVector neighbors, SEXP weights, SEXP init, int n_epochs, int negative_sample_rate, double learning_rate, double min_dist, double repulsion_strength, int seed, int edge_capacity);
 RcppExport SEXP _fastEmbedR_umap_metal_optimize_csr_wide_cpp(SEXP offsetsSEXP, SEXP neighborsSEXP, SEXP weightsSEXP, SEXP initSEXP, SEXP n_epochsSEXP, SEXP negative_sample_rateSEXP, SEXP learning_rateSEXP, SEXP min_distSEXP, SEXP repulsion_strengthSEXP, SEXP seedSEXP, SEXP edge_capacitySEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
@@ -768,7 +770,7 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< NumericVector >::type offsets(offsetsSEXP);
     Rcpp::traits::input_parameter< IntegerVector >::type neighbors(neighborsSEXP);
     Rcpp::traits::input_parameter< SEXP >::type weights(weightsSEXP);
-    Rcpp::traits::input_parameter< NumericMatrix >::type init(initSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type init(initSEXP);
     Rcpp::traits::input_parameter< int >::type n_epochs(n_epochsSEXP);
     Rcpp::traits::input_parameter< int >::type negative_sample_rate(negative_sample_rateSEXP);
     Rcpp::traits::input_parameter< double >::type learning_rate(learning_rateSEXP);
@@ -1820,6 +1822,18 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< int >::type edge_budget(edge_budgetSEXP);
     Rcpp::traits::input_parameter< int >::type n_threads(n_threadsSEXP);
     rcpp_result_gen = Rcpp::wrap(umap_graph_csr_cpp(indices, distances, col_start, n_cols, edge_budget, n_threads));
+    return rcpp_result_gen;
+END_RCPP
+}
+// umap_float32_distance_profile_cpp
+Rcpp::List umap_float32_distance_profile_cpp(SEXP distances, IntegerVector rows);
+RcppExport SEXP _fastEmbedR_umap_float32_distance_profile_cpp(SEXP distancesSEXP, SEXP rowsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< SEXP >::type distances(distancesSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type rows(rowsSEXP);
+    rcpp_result_gen = Rcpp::wrap(umap_float32_distance_profile_cpp(distances, rows));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -3607,7 +3621,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_pca_tsvd_cuda_cpp", (DL_FUNC) &_fastEmbedR_pca_tsvd_cuda_cpp, 8},
     {"_fastEmbedR_embedding_metal_available_cpp", (DL_FUNC) &_fastEmbedR_embedding_metal_available_cpp, 0},
     {"_fastEmbedR_spectral_knn_init_metal_cpp", (DL_FUNC) &_fastEmbedR_spectral_knn_init_metal_cpp, 5},
-    {"_fastEmbedR_umap_csr_spectral_metal_cpp", (DL_FUNC) &_fastEmbedR_umap_csr_spectral_metal_cpp, 7},
+    {"_fastEmbedR_umap_csr_spectral_metal_cpp", (DL_FUNC) &_fastEmbedR_umap_csr_spectral_metal_cpp, 9},
     {"_fastEmbedR_standardize_metal_cpp", (DL_FUNC) &_fastEmbedR_standardize_metal_cpp, 1},
     {"_fastEmbedR_project_embedding_knn_metal_cpp", (DL_FUNC) &_fastEmbedR_project_embedding_knn_metal_cpp, 3},
     {"_fastEmbedR_project_embedding_affine_metal_cpp", (DL_FUNC) &_fastEmbedR_project_embedding_affine_metal_cpp, 8},
@@ -3684,6 +3698,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_knn_connectivity_range_cpp", (DL_FUNC) &_fastEmbedR_knn_connectivity_range_cpp, 3},
     {"_fastEmbedR_knn_connectivity_cpp", (DL_FUNC) &_fastEmbedR_knn_connectivity_cpp, 1},
     {"_fastEmbedR_umap_graph_csr_cpp", (DL_FUNC) &_fastEmbedR_umap_graph_csr_cpp, 6},
+    {"_fastEmbedR_umap_float32_distance_profile_cpp", (DL_FUNC) &_fastEmbedR_umap_float32_distance_profile_cpp, 2},
     {"_fastEmbedR_umap_graph_csr_float_cpp", (DL_FUNC) &_fastEmbedR_umap_graph_csr_float_cpp, 7},
     {"_fastEmbedR_umap_graph_csr_cuda_like_cpp", (DL_FUNC) &_fastEmbedR_umap_graph_csr_cuda_like_cpp, 6},
     {"_fastEmbedR_umap_graph_csr_binary_union_cpp", (DL_FUNC) &_fastEmbedR_umap_graph_csr_binary_union_cpp, 5},
