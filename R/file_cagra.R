@@ -34,20 +34,39 @@ precompute_knn_selected_cagra <- function(data, k, output, selection,
         checkpoint, workers)
 }
 
+file_cagra_audit_rows <- function(audit_rows, n) {
+    audit_rows <- integer_scalar(audit_rows)
+    if (is.na(audit_rows) || audit_rows < 0L ||
+        audit_rows > min(n, 10000L)) stop(
+        "`audit_rows` must be between zero and 10,000 rows.", call. = FALSE)
+    audit_rows
+}
+
 precompute_knn_file_compact <- function(data, k, output, selection,
         audit_rows, workers, limit, fit) {
     k <- validate_precompute_k(k, data$nrow - 1L, "nrow(data) - 1")
-    audit_rows <- integer_scalar(audit_rows)
-    if (is.na(audit_rows) || audit_rows < 0L ||
-        audit_rows > min(data$nrow, 10000L)) stop(
-        "`audit_rows` must be between zero and 10,000 rows.", call. = FALSE)
+    audit_rows <- file_cagra_audit_rows(audit_rows, data$nrow)
     host <- massive_auto_memory_limit(limit)
     device <- fastembedr_device_memory_limit(limit)
     output_bytes <- 8 * as.double(data$nrow) * k
     paths <- massive_knn_paths(output, output_bytes)
+    identity <- massive_checkpoint_source_identity(data)
+    routed <- get0("cagra_file_spatial_default", envir = asNamespace("faissR"),
+        inherits = FALSE)
+    if (is.function(routed)) {
+        prefix <- sub("\\.indices\\.u32$", "", paths[["indices"]])
+        index <- routed(data, k, prefix, selection$target_recall, workers,
+            host, device)
+        if (identical(index$backend_used, "cuda_cuvs_cagra_compact_routed"))
+            return(precompute_knn_spatial_graph(data, paths, selection,
+                audit_rows, k, identity, index))
+        if (!is.character(index$reason) || length(index$reason) != 1L)
+            stop("faissR returned an invalid routed CAGRA admission result.",
+                call. = FALSE)
+        selection$execution_reason <- index$reason
+    }
     parts <- stats::setNames(paste0(unname(paths), ".part"), names(paths))
     on.exit(unlink(parts), add = TRUE)
-    identity <- massive_checkpoint_source_identity(data)
     consume <- function(query, first, count, group, result) {
         massive_full_knn_assert_source(data, identity)
         massive_merge_knn_shard_cpp(parts[["indices"]], parts[["distances"]],
@@ -74,6 +93,33 @@ precompute_knn_file_compact <- function(data, k, output, selection,
     massive_full_knn_audit(graph, data, audit_rows, setup)
 }
 
+precompute_knn_spatial_graph <- function(data, paths, selection, audit_rows,
+        k, identity, index) {
+    stopifnot(identical(unname(index$paths), unname(paths)))
+    massive_full_knn_assert_source(data, identity)
+    selection$execution_reason <- "cuda_spatial_cagra_admitted"
+    resources <- list(chunk_rows = index$params$query_batch_rows,
+        reference_chunk_rows = max(index$partition_rows),
+        reference_group_rows = index$partition_rows,
+        cpu_worker_limit = index$workers,
+        memory_limit_bytes = index$memory$host_budget_bytes,
+        vram_budget_bytes = index$memory$device_budget_bytes,
+        output_bytes = 8 * as.double(data$nrow) * k,
+        routed_query_rows = index$queried_rows,
+        candidate_and_output_bytes = index$candidate_and_output_bytes)
+    setup <- list(k = k, workers = index$workers, resources = resources,
+        target_recall = selection$target_recall)
+    measure <- list(search_seconds = index$query_seconds,
+        graph_write_seconds = index$merge_write_seconds,
+        seconds = index$query_seconds + index$merge_write_seconds)
+    prefix <- sub("\\.indices\\.u32$", "", paths[["indices"]])
+    graph <- massive_file_cagra_graph(data, prefix, setup, index, selection,
+        measure, identity)
+    graph$reference_group_timings <- index$groups
+    graph$routing_seconds <- index$routing_seconds
+    massive_full_knn_audit(graph, data, audit_rows, setup)
+}
+
 precompute_knn_file_cagra <- function(data, k, output, memory_bytes,
         selection, audit_rows, devices, checkpoint, workers = 1L) {
     multi <- length(devices) > 1L && selection$backend == "cuda" &&
@@ -82,10 +128,7 @@ precompute_knn_file_cagra <- function(data, k, output, memory_bytes,
         "File-backed CAGRA needs checkpointing off. CUDA width-four CAGRA ",
         "supports an explicit set of two or more devices.", call. = FALSE)
     k <- validate_precompute_k(k, data$nrow - 1L, "nrow(data) - 1")
-    audit_rows <- integer_scalar(audit_rows)
-    if (is.na(audit_rows) || audit_rows < 0L ||
-        audit_rows > min(data$nrow, 10000L)) stop(
-        "`audit_rows` must be between zero and 10,000 rows.", call. = FALSE)
+    audit_rows <- file_cagra_audit_rows(audit_rows, data$nrow)
     entry <- if (multi) "cuvs_cagra_wide_file_multi" else if (
         selection$backend == "metal") "metal_cagra_file" else
         "cuvs_cagra_wide_file"
@@ -221,10 +264,7 @@ precompute_knn_file_cagra_sharded <- function(data, k, output, selection,
         "File-backed sharded CAGRA requires checkpointing off and one GPU.",
         call. = FALSE)
     k <- validate_precompute_k(k, data$nrow - 1L, "nrow(data) - 1")
-    audit_rows <- integer_scalar(audit_rows)
-    if (is.na(audit_rows) || audit_rows < 0L ||
-        audit_rows > min(data$nrow, 10000L)) stop(
-        "`audit_rows` must be between zero and 10,000 rows.", call. = FALSE)
+    audit_rows <- file_cagra_audit_rows(audit_rows, data$nrow)
     builder <- get0("cuvs_cagra_wide_file", envir = asNamespace("faissR"),
         inherits = FALSE)
     if (!is.function(builder)) stop(

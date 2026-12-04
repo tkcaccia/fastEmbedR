@@ -145,7 +145,7 @@ fastembedr_knn_selection <- function(backend, n, p, k, metric,
         target_recall, n_query = n, self_query = TRUE,
         file_backed = FALSE, allow_ivf = TRUE,
         allow_cuda_profile = FALSE, memory_limit_bytes = NULL,
-        cuda_devices = NULL) {
+        cuda_devices = NULL, allow_metal_tiled = FALSE) {
     backend <- resolve_embedding_backend(backend)
     cuda_method <- if (backend == "cuda" && self_query) {
         getOption("fastEmbedR.cuda_knn_method", "auto")
@@ -170,6 +170,7 @@ fastembedr_knn_selection <- function(backend, n, p, k, metric,
         n_query = integer_scalar(n_query %||% NA_integer_),
         k = integer_scalar(k), self_query = self_query,
         file_backed = file_backed, allow_ivf = allow_ivf,
+        allow_metal_tiled = allow_metal_tiled,
         allow_cuda_profile = allow_cuda_profile && !cuda_multi,
         target_recall = fastembedr_target_recall(target_recall))
     if (!is.null(memory_limit_bytes))
@@ -526,7 +527,7 @@ precompute_knn_backed <- function(data, k, metric, backend, n.cores,
             memory_bytes,
         allow_cuda_profile = origin$format %in% c("f32", "fbin") &&
             length(devices) != 1L && !checkpoint && !resume,
-        cuda_devices = devices)
+        cuda_devices = devices, allow_metal_tiled = !checkpoint && !resume)
     selection <- select(allow_ivf)
     if (selection$method %in% c("cagra", "cagra_width4", "cagra_sharded"))
         return(precompute_knn_selected_cagra(data, k, output, selection,

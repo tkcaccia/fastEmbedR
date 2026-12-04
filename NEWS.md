@@ -1,5 +1,9 @@
 # fastEmbedR 0.1
 
+* Eligible automatic file-backed GPU KNN calls now use faissR's
+  direct-file CUDA CAGRA routing or Metal tiled NN-descent. Results
+  identify the CUDA route or the Metal builder and report its stage timings.
+
 * Build file-backed UMAP fuzzy graphs in bounded row blocks and compute
   memberships with the requested CPU worker limit. CUDA keeps the spectral
   basis on the device and overlaps graph uploads with multiplication.
