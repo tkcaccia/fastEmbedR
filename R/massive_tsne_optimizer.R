@@ -241,10 +241,11 @@ massive_tsne_result_resources <- function(plan, graph, fit, saved) {
         resources <- massive_tsne_cuda_resources(resources, plan, fit)
     if (identical(plan$backend, "metal")) {
         resources$graph_access <- switch(plan$graph_access,
-            stream = "bounded_stream", resident_ids = "resident_ids",
+            stream = "bounded_stream", stream_ids = "bounded_stream_ids",
+            resident_ids = "resident_ids",
             "read_only_mmap")
-        resources$streaming_scope <- if (plan$graph_access ==
-            "stream") "graph_upload_only" else "none"
+        resources$streaming_scope <- if (plan$graph_access %in%
+            c("stream", "stream_ids")) "graph_upload_only" else "none"
         resources$optimizer_state_residency <-
             "admission_bounded_resident"
         resources$fft_workspace_residency <- "resident_with_reserved_headroom"
@@ -253,13 +254,11 @@ massive_tsne_result_resources <- function(plan, graph, fit, saved) {
         resources$metal_working_set_cap_bytes <-
             fit$metal_working_set_cap_bytes %||% NA_real_
         resources$graph_upload_peak_bytes_estimate <-
-            if (plan$graph_access == "stream")
-                min(graph$n_edges, plan$edge_chunk_capacity) * 8 +
-                    (min(graph$n_vertices, 262144) + 1) * 8
-            else resources$graph_bytes
+            massive_tsne_metal_graph_bytes(graph, plan$graph_access,
+                plan$edge_chunk_capacity)
         resources$layout_state_bytes_estimate <-
             graph$n_vertices * plan$dimensions * 24 +
-                graph$n_vertices * 8
+                graph$n_vertices * if (massive_tsne_is_direct(graph)) 16 else 8
         resources$fft_and_misc_reserve_bytes <- 1024 * 1024^2
         if (!is.null(fit$compact_prepare_seconds))
             resources$compact_prepare_seconds <- fit$compact_prepare_seconds
@@ -487,13 +486,23 @@ massive_tsne_validate_graph_init <- function(graph, init, backend) {
         call. = FALSE)
 }
 
+massive_tsne_direct_access <- function(graph, backend, memory_limit) {
+    limit <- massive_auto_memory_limit(memory_limit)
+    bytes <- massive_tsne_graph_bytes(graph)
+    # Leave room for the global optimizer state and bounded I/O buffers.
+    mode <- if (backend == "metal") {
+        resident <- bytes + 64 * graph$n_vertices + 1024^3 <= 0.8 * limit
+        if (resident) "resident_ids" else "stream_ids"
+    } else if (bytes <= 0.5 * limit) "mmap" else "stream"
+    list(mode = mode, capacity = 8388608L)
+}
+
 massive_tsne_graph_access <- function(graph, backend,
         graph_access, edge_chunk_capacity, memory_limit, dimensions = 2L) {
     if (massive_tsne_is_direct(graph)) {
         if (!identical(graph_access, "auto") || !is.null(edge_chunk_capacity))
             stop("Compact t-SNE chooses its own graph access.", call. = FALSE)
-        return(list(mode = if (backend == "metal") "resident_ids" else "mmap",
-            capacity = 8388608L))
+        return(massive_tsne_direct_access(graph, backend, memory_limit))
     }
     explicit_capacity <- !is.null(edge_chunk_capacity)
     edge_chunk_capacity <- edge_chunk_capacity %||% 8388608L
@@ -591,6 +600,14 @@ massive_tsne_output_path <- function(output) {
     path
 }
 
+massive_tsne_metal_graph_bytes <- function(graph, access, capacity) {
+    switch(access,
+        stream = min(graph$n_edges, capacity) * 8 +
+            (min(graph$n_vertices, 262144) + 1) * 8,
+        stream_ids = min(graph$n_edges, floor(capacity / 30) * 30) * 4,
+        massive_tsne_graph_bytes(graph))
+}
+
 massive_tsne_resource_plan <- function(graph, init, path,
         memory_limit, backend, devices, graph_access = "auto",
         edge_chunk_capacity = NULL) {
@@ -604,10 +621,8 @@ massive_tsne_resource_plan <- function(graph, init, path,
         init$ncol, grid, graph_access, limit, memory_limit, devices) else NULL
     peak <- if (backend == "cuda") resource$peak_ram else if (
             backend == "metal") {
-        graph_bytes <- if (graph_access == "stream")
-            min(graph$n_edges, edge_chunk_capacity) * 8 +
-                (min(graph$n_vertices, 262144) + 1) * 8 else
-            massive_tsne_graph_bytes(graph)
+        graph_bytes <- massive_tsne_metal_graph_bytes(graph, graph_access,
+            edge_chunk_capacity)
         graph_bytes +
             coords * 24 + graph$n_vertices *
                 (if (massive_tsne_is_direct(graph)) 16 else 8) +

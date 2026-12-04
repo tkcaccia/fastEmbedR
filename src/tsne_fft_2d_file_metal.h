@@ -250,6 +250,23 @@ void metal_tsne_2d_wait(id<MTLCommandBuffer> command,
     ns_error_message(command.error).c_str());
 }
 
+void metal_tsne_compact_scatter(id<MTLCommandBuffer> command,
+    id<MTLComputePipelineState> pipeline, id<MTLBuffer> ids,
+    id<MTLBuffer> current, id<MTLBuffer> force,
+    std::uint32_t first, std::uint32_t rows, float mass) {
+  id<MTLComputeCommandEncoder> scatter = [command computeCommandEncoder];
+  [scatter setComputePipelineState:pipeline];
+  [scatter setBuffer:ids offset:0 atIndex:0];
+  [scatter setBuffer:current offset:0 atIndex:1];
+  [scatter setBuffer:force offset:0 atIndex:2];
+  [scatter setBytes:&rows length:sizeof(rows) atIndex:3];
+  [scatter setBytes:&mass length:sizeof(mass) atIndex:4];
+  [scatter setBytes:&first length:sizeof(first) atIndex:5];
+  [scatter dispatchThreadgroups:MTLSizeMake((rows + 7u) / 8u, 1, 1)
+    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  [scatter endEncoding];
+}
+
 List run_metal_tsne_2d_file(
     MetalEmbeddingState& state, const std::vector<float>& initial,
     int n, int early_iter, int normal_iter,
@@ -262,7 +279,8 @@ List run_metal_tsne_2d_file(
     const std::string& output_path, int start_iter,
     const std::string& state_path, int checkpoint_every,
     SEXP checkpoint_callback, std::uint64_t resident_buffer_cap,
-    std::uint64_t working_set_cap, bool direct = false) {
+    std::uint64_t working_set_cap, bool direct = false,
+    std::ifstream* compact_source = nullptr, int compact_chunk_rows = 0) {
   MetalTsne2dFileWorkspace work(state, initial, n,
                                 resident_buffer_cap);
   const auto layout_bytes = initial.size() * sizeof(float);
@@ -315,19 +333,29 @@ List run_metal_tsne_2d_file(
       id<MTLBlitCommandEncoder> clear = [command blitCommandEncoder];
       [clear fillBuffer:compact_force range:NSMakeRange(0, layout_bytes) value:0];
       [clear endEncoding];
-      id<MTLComputeCommandEncoder> scatter = [command computeCommandEncoder];
-      [scatter setComputePipelineState:compact_pipeline];
-      [scatter setBuffer:col offset:0 atIndex:0];
-      [scatter setBuffer:work.current offset:0 atIndex:1];
-      [scatter setBuffer:compact_force offset:0 atIndex:2];
-      const auto rows = static_cast<std::uint32_t>(n);
       const auto mass = static_cast<float>(phase_exag /
         (2.0 * n * kTsneCompactDegree));
-      [scatter setBytes:&rows length:sizeof(rows) atIndex:3];
-      [scatter setBytes:&mass length:sizeof(mass) atIndex:4];
-      [scatter dispatchThreadgroups:MTLSizeMake((rows + 7u) / 8u, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-      [scatter endEncoding];
+      if (!compact_source) {
+        metal_tsne_compact_scatter(command, compact_pipeline, col,
+          work.current, compact_force, 0u, n, mass);
+      } else {
+        metal_tsne_2d_wait(command, "compact FFT repulsion");
+        compact_source->clear();
+        compact_source->seekg(0);
+        for (int first = 0; first < n;) {
+          const auto rows = std::min(n - first, compact_chunk_rows);
+          const auto bytes = std::streamsize(rows) * kTsneCompactDegree * 4;
+          compact_source->read(static_cast<char*>([col contents]), bytes);
+          if (!*compact_source) Rcpp::stop("Cannot read compact t-SNE IDs.");
+          id<MTLCommandBuffer> batch = [state.queue commandBuffer];
+          metal_tsne_compact_scatter(batch, compact_pipeline, col,
+            work.current, compact_force, first, rows, mass);
+          metal_tsne_2d_wait(batch, "compact ID attraction");
+          first += rows;
+          Rcpp::checkUserInterrupt();
+        }
+        command = [state.queue commandBuffer];
+      }
       work.encode_update(command, compact_force, col, col, 0u, n, 0u,
         params, 2u);
     } else if (stream == nullptr) {
@@ -384,7 +412,9 @@ List run_metal_tsne_2d_file(
   const double elapsed = std::chrono::duration<double>(
     std::chrono::steady_clock::now() - started).count();
   return List::create(
-    Rcpp::Named("backend_used") = direct ? "native_metal_fft_compact_resident_ids" :
+    Rcpp::Named("backend_used") = direct ? (compact_source ?
+      "native_metal_fft_compact_stream_ids" :
+      "native_metal_fft_compact_resident_ids") :
       stream == nullptr ? "native_metal_fft_graph_mmap" :
       "native_metal_fft_graph_stream",
     Rcpp::Named("repulsion") = "fft_grid_2d_metal",

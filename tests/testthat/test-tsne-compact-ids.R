@@ -44,18 +44,20 @@ check_compact_tsne_ids <- function(backend) {
         backend = backend, n.cores = 1L, memory_limit = budget)
     expect_equal(massive_read_rows(public, 1L, n), out, tolerance = 2e-5)
     expect_match(public$backend, "compact.*ids")
-    if (backend == "cuda") {
+    {
         dest <- file.path(work, "streamed.f32")
         plan <- massive_tsne_optimize_plan(compact, init, dest,
             1L, 1L, 12, 1, 50, .8, .8, .01, 5, budget, backend,
             1L, NULL, "auto", NULL)
+        plan$graph_access <- if (backend == "cuda") "stream" else "stream_ids"
         plan$graph_cache_budget <- 0
-        plan$edge_capacity <- 8L * k
+        plan$edge_capacity <- plan$edge_chunk_capacity <- 8L * k
         saved <- massive_tsne_checkpoint_prepare(plan, FALSE, FALSE, 100L)
         args <- list("", index, "", "mmap", path, dest, n, 2L,
             1L, 1L, 12, 1, 50, FALSE, .8, .8, .01, 5)
         streamed <- massive_tsne_native_fit(args, plan, saved, backend)
-        expect_match(streamed$backend_used, "compact.*ids")
+        expect_match(streamed$backend_used, if (backend == "metal")
+            "compact_stream_ids" else "compact.*ids")
         expect_equal(massive_read_rows(massive_matrix(dest, n, 2L), 1L, n),
             out, tolerance = 2e-5)
     }
@@ -66,6 +68,18 @@ check_compact_tsne_ids <- function(backend) {
     bad_graph <- massive_tsne_direct_ids(bad, n, k, k)
     expect_error(fit(bad_graph, "bad"), "Invalid or repeated")
 }
+
+test_that("billion-row compact IDs use bounded graph reads", {
+    graph <- list(n_vertices = 1e9, n_edges = 30e9,
+        weight_method = "tsne_uniform_ids")
+    cuda <- massive_tsne_direct_access(graph, "cuda",
+        list(ram = "16GB", vram = "12GB"))
+    metal <- massive_tsne_direct_access(graph, "metal", "128GB")
+    expect_identical(cuda$mode, "stream")
+    expect_identical(metal$mode, "stream_ids")
+    expect_lte(massive_tsne_metal_graph_bytes(graph,
+        metal$mode, metal$capacity), 32 * 1024^2)
+})
 
 test_that("CUDA direct IDs match weighted t-SNE for full entropy", {
     skip_if_not(embedding_cuda_available_cpp())

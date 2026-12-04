@@ -7745,7 +7745,7 @@ List massive_tsne_optimize_cuda_cpp(
         !std::isfinite(graph_cache_budget) || graph_cache_budget < 0)
       Rcpp::stop("Invalid CUDA compact-ID t-SNE plan.");
     compact = std::make_unique<GraphFile>(indices_path, 4 * compact_edges,
-      "mmap");
+      access);
   } else {
     graph = std::make_unique<CsrGraphSource>(
       offsets_path, indices_path, weights_path, n, access);
