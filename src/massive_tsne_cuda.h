@@ -7,6 +7,12 @@ extern "C" void* fastembedr_massive_tsne_cuda_create(
     int vertices, int dimensions, int edge_capacity);
 extern "C" int fastembedr_massive_tsne_cuda_upload(
     void* context, int field, int first, int rows, const float* values);
+extern "C" int fastembedr_massive_tsne_cuda_ids_prepare(
+    void* context, std::uint64_t cached_rows);
+extern "C" int fastembedr_massive_tsne_cuda_ids_upload(
+    void* context, int first, int rows, const void* ids);
+extern "C" int fastembedr_massive_tsne_cuda_ids_attract(
+    void* context, int first, int rows, const void* ids, float exaggeration);
 extern "C" int fastembedr_massive_tsne_cuda_begin(void* context);
 extern "C" int fastembedr_massive_tsne_cuda_repulsion_ms(
     void* context, float* elapsed_ms);
@@ -16,7 +22,9 @@ extern "C" int fastembedr_massive_tsne_cuda_attract(
 extern "C" int fastembedr_massive_tsne_cuda_attract_rows(
     void* context, int first_row, int rows, const int* row_ends,
     const void* indices, const void* weights, int edges,
-    float exaggeration, std::uint64_t graph_offset = 0);
+    float exaggeration, std::uint64_t graph_offset = 0,
+    bool symmetric = false, bool pipelined = false);
+extern "C" int fastembedr_massive_tsne_cuda_pipeline_begin(void* context);
 extern "C" int fastembedr_massive_tsne_cuda_cache_begin(
     void* context, std::uint64_t edges, double cache_budget = -1,
     std::uint64_t* csr_edges = nullptr);

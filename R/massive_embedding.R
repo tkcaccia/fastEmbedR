@@ -616,6 +616,13 @@ run_massive_tsne <- function(data, nn, settings, extra, controls,
 run_massive_tsne_graph <- function(data, nn, settings, extra,
         controls, output, chunk_rows, memory_limit,
         devices, landmark_method, checkpoint, resume) {
+    if (identical(data$storage, "fixed_knn") &&
+        identical(data$edge_value, "distance") && isTRUE(data$validated) &&
+        isTRUE(data$k == 30) && isTRUE(settings$perplexity == 30) &&
+        settings$backend %in% c("cuda", "metal")) {
+        data <- massive_tsne_prepare_saved_knn(data, settings$perplexity,
+            NULL, memory_limit, settings$n_threads, settings$backend)
+    }
     massive_tsne_graph_controls(data, nn, settings, extra,
         controls, output, chunk_rows, devices,
         landmark_method)
@@ -647,7 +654,8 @@ massive_tsne_graph_controls <- function(data, nn, settings, extra,
         controls, output, chunk_rows, devices,
         landmark_method) {
     if (!inherits(data, "fastEmbedR_massive_graph") ||
-        !identical(data$weight_method, "tsne_compact_affinity") ||
+        !(data$weight_method %||% "") %in%
+            c("tsne_compact_affinity", "tsne_uniform_ids") ||
         !inherits(settings$Y_init, "fastEmbedR_massive_matrix") ||
         is.null(output)) stop(
         "Full-graph t-SNE requires affinities, file-backed `Y_init`, ",

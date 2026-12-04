@@ -835,6 +835,10 @@ validate_tsne_affinity_scope <- function(affinity_k, massive) {
 #'   `"out_of_core_graph"` for a prepared t-SNE affinity graph. When
 #'   omitted, a prepared file-backed graph selects full-graph mode; a
 #'   file-backed matrix selects a full fit unless landmarks are supplied.
+#'   A saved KNN graph with 30 neighbors per row can also be supplied directly
+#'   with `perplexity = 30` and file-backed `Y_init` for a fresh 2D fit on
+#'   one CUDA or Metal device. In that case, the optimizer uses only the
+#'   neighbor IDs because the conditional weights are uniform.
 #' @param landmark_method Sampling method for experimental landmark mode:
 #'   `"reservoir"` (default) or `"random"` for fast random-access storage.
 #'   Auto mode uses ordinary t-SNE when its conservative memory estimate fits;

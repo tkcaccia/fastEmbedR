@@ -1502,7 +1502,8 @@ test_that("directed memberships resume the global-mean scan", {
     expect_error(with_mocked_bindings(
         massive_umap_memberships(graph, checkpoint = TRUE,
             checkpoint_every = 1L),
-        massive_umap_global_mean_resume_cpp = interrupted),
+        massive_umap_global_mean_resume_cpp = interrupted,
+        .package = "fastEmbedR"),
         "deliberate mean interruption")
     sidecar <- paste0(prefix, ".weights.f32.checkpoint.rds")
     state <- readRDS(sidecar)
@@ -1526,7 +1527,8 @@ test_that("directed memberships resume the global-mean scan", {
     resumed <- with_mocked_bindings(
         massive_umap_memberships(graph, checkpoint = TRUE,
             resume = TRUE, checkpoint_every = 1L),
-        massive_umap_global_mean_resume_cpp = record_resume)
+        massive_umap_global_mean_resume_cpp = record_resume,
+        .package = "fastEmbedR")
     expect_identical(resumed_from$rows,
         as.numeric(65536L %/% 3L))
     baseline <- massive_umap_memberships(massive_knn_graph(
@@ -1838,15 +1840,17 @@ test_that("bucketed fuzzy sort matches the global graph byte for byte", {
     admission <- fastEmbedR:::massive_umap_fuzzy_preflight(
         knn, bucketed, "64MB", bucketed = TRUE)
     expect_equal(admission$disk_bytes,
-        12 * n * k + 8 * (n + 1))
+        20 * n * k + 8 * (n + 1))
     weighted <- massive_umap_memberships(knn)
     reference <- massive_umap_fuzzy_graph(weighted, global, "64MB")
     compact <- massive_umap_fuzzy_graph(knn, bucketed, "64MB",
-        sort_method = "bucketed")
+        sort_method = "bucketed", n.cores = 4L)
     expect_identical(unname(tools::md5sum(paste0(global, suffix))),
         unname(tools::md5sum(paste0(bucketed, suffix))))
     expect_identical(compact$n_edges, reference$n_edges)
     expect_identical(compact$sort_method, "bucketed")
+    expect_equal(compact$membership_workers, 4)
+    expect_identical(compact$row_merge, "outgoing_incoming_row_blocks")
     expect_lte(compact$sort_resources$peak_payload_bytes,
         compact$sort_resources$budget_bytes)
     expect_lte(compact$sort_resources$budget_bytes,
@@ -1855,6 +1859,7 @@ test_that("bucketed fuzzy sort matches the global graph byte for byte", {
         reference$sort_resources$peak_payload_bytes)
     reopened <- massive_fuzzy_graph(bucketed, n)
     expect_identical(reopened$sort_method, "bucketed")
+    expect_identical(reopened$row_merge, compact$row_merge)
     expect_false(file.exists(paste0(source, ".weights.f32.part")))
     expect_error(massive_umap_fuzzy_graph(knn, tempfile(), "64MB",
         sort_method = "bucketed", checkpoint = TRUE),
@@ -2193,9 +2198,11 @@ test_that("streamed CUDA t-SNE uses its FFT optimizer", {
     public_path <- tempfile(fileext = ".f32")
     prefix_path <- tempfile(fileext = ".f32")
     csr_path <- tempfile(fileext = ".f32")
+    symmetric_path <- tempfile(fileext = ".f32")
     reference_path <- tempfile(fileext = ".f32")
     on.exit(unlink(c(inputs, edges, init_path, cpu_path,
-        cuda_path, public_path, prefix_path, csr_path, reference_path,
+        cuda_path, public_path, prefix_path, csr_path, symmetric_path,
+        reference_path,
         paste0(affinity, ".affinity.rds"))))
     n <- 32L
     ids <- outer(seq_len(n), 1:4,
@@ -2253,6 +2260,24 @@ test_that("streamed CUDA t-SNE uses its FFT optimizer", {
     expect_lte(prefix$resources$estimated_peak_vram_bytes, 1024^3)
     expect_lt(prefix$resources$graph_upload_payload_bytes, 40 * graph$n_edges)
     expect_equal(massive_read_rows(prefix, 1L, n), observed, tolerance = 1e-4)
+    symmetric <- local({
+        previous <- options(fastEmbedR.cuda_tsne_symmetric_cache = TRUE,
+            fastEmbedR.cuda_tsne_csr_device_cache = FALSE)
+        on.exit(options(previous))
+        testthat::with_mocked_bindings(
+            do.call(massive_tsne_optimize, c(args,
+                list(output = symmetric_path, backend = "cuda"))),
+            massive_tsne_graph_access = function(...) list(
+                mode = "stream", capacity = NULL),
+            .package = "fastEmbedR")
+    })
+    expect_identical(symmetric$resources$graph_feeder,
+        "symmetric_csr_ram_and_device")
+    expect_gt(symmetric$resources$host_graph_cache_bytes, 0)
+    expect_equal(symmetric$resources$per_device_attraction_edges,
+        5 * graph$n_edges)
+    expect_equal(massive_read_rows(symmetric, 1L, n), observed,
+        tolerance = 1e-4)
     single <- list(graph, start, early_exaggeration_iter = 0L,
         n_iter = 1L, learning_rate = 1, memory_limit = "1GB")
     reference <- do.call(massive_tsne_optimize,
@@ -3868,6 +3893,7 @@ test_that("coordinated UMAP budgets padded device layouts", {
         device_step_seconds = 2, synchronization_seconds = 3,
         finalization_block_seconds = 5, owner_wall_seconds = 7,
         backend_used = "native_cuda_umap_coordinated_nccl",
+        graph_feeder = "concurrent_owner",
         devices = 0:1,
         per_device_edge_visits = c(7, 8),
         per_device_row_visits = c(13, 13),
@@ -3900,6 +3926,7 @@ test_that("coordinated UMAP budgets padded device layouts", {
         "concurrent_owner")
     expect_equal(single$resources$device_buffer_bytes, 548)
     plan$devices <- NULL
+    built$graph_feeder <- "serial"
     with_mocked_bindings(
         {
             standard <- fastEmbedR:::massive_umap_cuda_result(
@@ -3959,7 +3986,7 @@ test_that("coordinated UMAP budgets padded device layouts", {
 
 test_that("coordinated t-SNE budgets one edge buffer per device", {
     plan <- fastEmbedR:::massive_tsne_resource_plan
-    graph <- list(n_vertices = 1000L, n_edges = 2000L)
+    graph <- list(n_vertices = 1000L, n_edges = 200000L)
     init <- list(ncol = 2L)
     output <- tempfile(fileext = ".f32")
     on.exit(unlink(output), add = TRUE)

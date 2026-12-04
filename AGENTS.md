@@ -2,6 +2,14 @@
 
 These rules apply to the whole repository.
 
+## KNN package boundary
+
+Use faissR for KNN selection, tuning, index construction, search, and
+candidate merging. Add new KNN algorithms and backend improvements to
+faissR. In fastEmbedR, keep input adaptation, graph packaging, and
+embedding code that consumes the returned neighbors. Direct-ID t-SNE
+validates a saved KNN graph and computes attraction during optimization.
+
 ## Keep the implementation small
 
 - Treat every added line, branch, helper, dependency, and backend route as a

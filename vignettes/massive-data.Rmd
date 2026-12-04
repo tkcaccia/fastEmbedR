@@ -145,6 +145,10 @@ before the Metal optimizer. `fit$pipeline$stage_backend`, `knn_method`,
 and `stage_resources` record the work and memory estimates for each stage.
 Exact file-backed KNN can be much slower than approximate resident KNN;
 compare measured quality and timing on each dataset.
+For large file-backed 2D t-SNE fits on one CUDA device, fastEmbedR can
+cache symmetric affinities across host RAM and VRAM. If the compact
+graph fits in the two budgets, CUDA reads the affinity files once and
+reuses that cache across iterations.
 Metal t-SNE bounds graph uploads when graph streaming is selected, but
 keeps coordinates and optimizer state in memory and reserves FFT space.
 The device working-set admission rejects oversized fits before graph
@@ -159,7 +163,12 @@ the beginning; reusing a prepared graph only avoids rebuilding that graph.
 route. That route uses a restartable global graph sort and needs
 more SSD space. After an interruption, repeat the same call with
 `checkpoint = TRUE, resume = TRUE`; changed inputs or controls fail.
-An incomplete spectral output is rebuilt from the verified graph on resume.
+CUDA UMAP resumes spectral initialization from the last saved block of
+five completed iterations. The basis checkpoint stores the current
+float64 basis and random generator state. Plan SSD space for two basis
+files while the checkpoint is replaced. Resume verifies the fuzzy graph
+identity and reloads the CUDA graph cache. Other backends rebuild an
+incomplete spectral layout from the verified graph.
 Other work completed before its first native checkpoint may need a new output.
 
 ```{r eval=FALSE}

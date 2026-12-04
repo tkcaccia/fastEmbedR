@@ -273,9 +273,10 @@ massive_weighted_graph <- function(prefix, n_vertices, k,
 #' Externally sorts directed membership pairs in bounded native buffers,
 #' applies fuzzy union, and writes a symmetric weighted CSR graph and a
 #' content-hashed manifest. With `sort_method = "bucketed"`, distances
-#' from a KNN graph are converted to memberships while routing pairs into
-#' bounded vertex buckets; no directed weight file is written. The bucketed
-#' path does not yet support checkpoints. Both sorts are CPU-only.
+#' from a KNN graph are converted to memberships in parallel. The bucketed
+#' path merges outgoing and incoming neighbors in bounded row blocks and
+#' uses temporary files. Only the global sort supports checkpoints.
+#' Both sorts are CPU-only.
 #' Use [massive_fuzzy_graph()] after a restart.
 #'
 #' @param x Directed memberships from [massive_umap_memberships()] for the
@@ -286,6 +287,8 @@ massive_weighted_graph <- function(prefix, n_vertices, k,
 #' @param memory_limit RAM budget for external sorting, at least 64 MB. When
 #'   omitted, uses `options(memory_limit = ...)`, or detected available RAM.
 #' @param backend Only `"cpu"` is currently supported.
+#' @param n.cores CPU worker limit for bucketed membership calculation.
+#'   Defaults to `options(n.cores = ...)`, then one worker.
 #' @param checkpoint Save completed sorted-pair runs for resume.
 #' @param resume Continue a matching interrupted graph sort.
 #' @param checkpoint_every Save progress after this many input blocks.
@@ -300,7 +303,7 @@ massive_umap_fuzzy_graph <- function(x, output,
         memory_limit = fastembedr_memory_option(),
         backend = "cpu", checkpoint = FALSE, resume = FALSE,
         checkpoint_every = 100L, sort_method = c("global", "bucketed"),
-        consume_knn = FALSE) {
+        consume_knn = FALSE, n.cores = NULL) {
     sort_method <- match.arg(sort_method)
     if (!identical(backend, "cpu")) stop(
         "EXPERIMENTAL fuzzy graph sorting requires CPU; ",
@@ -317,7 +320,8 @@ massive_umap_fuzzy_graph <- function(x, output,
         " directed edges; initial disk admission=",
         round(plan$disk_bytes / 1024^3, 2), " GiB")
     method <- if (sort_method == "bucketed") "umap_bucketed" else "umap"
-    sorted <- massive_graph_sort_run(x, plan, method, 0, 1L,
+    workers <- if (sort_method == "bucketed") resolve_n_cores(n.cores) else 1L
+    sorted <- massive_graph_sort_run(x, plan, method, 0, workers,
         checkpoint, resume, checkpoint_every, release_input)
     built <- sorted$built
     if (!consume_knn) massive_checkpoint_validated_graph_identity(x, paths)
@@ -328,23 +332,30 @@ massive_umap_fuzzy_graph <- function(x, output,
     graph$symmetrized <- TRUE; graph$backend <- "cpu"
     graph$weight_method <- "umap_fuzzy_union"
     graph$sort_method <- sort_method; graph$source_k <- x$k
+    graph$membership_workers <- built$membership_workers
+    graph$row_merge <- built$merge
     graph$source_identity <- x$file_identity
     graph$consumed_knn_bytes <- built$released_input_bytes
     graph$sort_resources <- massive_graph_sort_resources(
         built$peak_sort_payload_bytes, built$disk_budget_bytes)
     graph$peak_graph_stage_bytes <- built$peak_with_knn_bytes
     graph$manifest_path <- paste0(prefix, ".fuzzy.rds")
-    manifest <- list(version = 1L, method = graph$weight_method,
+    massive_checkpoint_write(massive_fuzzy_manifest(graph), graph$manifest_path)
+    if (!is.null(sorted$sidecar)) unlink(sorted$sidecar)
+    graph
+}
+
+massive_fuzzy_manifest <- function(graph) {
+    list(version = 1L, method = graph$weight_method,
         n_vertices = graph$n_vertices, n_edges = graph$n_edges,
         max_degree = graph$max_degree, source_k = graph$source_k,
-        sort_method = sort_method,
+        sort_method = graph$sort_method,
+        membership_workers = graph$membership_workers,
+        row_merge = graph$row_merge,
         consumed_knn_bytes = graph$consumed_knn_bytes,
         peak_graph_stage_bytes = graph$peak_graph_stage_bytes,
         sort_resources = graph$sort_resources,
         hashes = massive_graph_hash(graph$file_identity))
-    massive_checkpoint_write(manifest, graph$manifest_path)
-    if (!is.null(sorted$sidecar)) unlink(sorted$sidecar)
-    graph
 }
 
 massive_graph_release_knn <- function(x, consume_knn, sort_method) {
@@ -473,6 +484,8 @@ massive_fuzzy_graph <- function(prefix, n_vertices,
     graph$backend <- "cpu"
     graph$weight_method <- manifest$method
     graph$sort_method <- manifest$sort_method %||% "global"
+    graph$membership_workers <- manifest$membership_workers
+    graph$row_merge <- manifest$row_merge
     if (!graph$sort_method %in% c("global", "bucketed")) stop(
         "Invalid fuzzy graph sort method.", call. = FALSE)
     graph$source_k <- manifest$source_k
@@ -607,8 +620,11 @@ massive_umap_fuzzy_preflight <- function(x, output, memory_limit,
         (resume && (!file.exists(sidecar) ||
             (file.exists(work) && !dir.exists(work))))) stop(
         "Graph output or work files already exist.", call. = FALSE)
-    needed <- (if (bucketed && consume_knn) 4 else if (bucketed)
-        12 else 19) * x$n_edges + 8 * (x$n_vertices + 1) +
+    staging <- if (!bucketed) 19 else {
+        direct <- identical(manifest_suffix, ".fuzzy.rds")
+        (if (direct) 20 else 12) - if (consume_knn) 8 else 0
+    }
+    needed <- staging * x$n_edges + 8 * (x$n_vertices + 1) +
         (if (bucketed && consume_knn) 12 * 65536 else 0)
     existing <- c(list.files(work, full.names = TRUE),
         pending[file.exists(pending) & !dir.exists(pending)])

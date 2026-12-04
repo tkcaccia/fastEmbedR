@@ -1,5 +1,15 @@
 # fastEmbedR 0.1
 
+* Build file-backed UMAP fuzzy graphs in bounded row blocks and compute
+  memberships with the requested CPU worker limit. CUDA keeps the spectral
+  basis on the device and overlaps graph uploads with multiplication.
+  Checkpointed CUDA UMAP resumes initialization from the last saved basis.
+* File-backed 2D t-SNE can consume a saved KNN graph directly on one CUDA
+  or Metal device at `perplexity = 30` and `k = 30`, using supplied
+  file-backed initial coordinates. Wider support uses weighted affinities.
+  Single-device CUDA can reuse symmetric weighted affinities across
+  iterations when the compressed graph fits the RAM and VRAM budgets.
+
 * Single-device file-backed CUDA t-SNE and UMAP cache a CSR prefix within
   the device budget and stream the remaining rows. t-SNE validates edges
   during CUDA attraction. The fits report cached edges and upload bytes.

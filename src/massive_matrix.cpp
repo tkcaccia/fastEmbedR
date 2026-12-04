@@ -40,6 +40,7 @@
 #include "louvain_objective.h"
 #include "float_matrix_common.h"
 #include "tsne_affinity_common.h"
+#include "tsne_compact_ids.h"
 #include "umap_membership.h"
 #include "umap_optimizer_common.h"
 #include "umap_csr_cache.h"
@@ -972,32 +973,46 @@ class GraphFile {
   }
 #endif
 
-  const unsigned char* read(std::uint64_t offset,
-                            std::uint64_t bytes) {
-    if (offset > size_ || bytes > size_ - offset) {
-      Rcpp::stop("Massive graph read exceeds file size.");
-    }
+  const unsigned char* read(std::uint64_t offset, std::uint64_t bytes) {
+    check_range(offset, bytes);
     if (bytes == 0) {
       static const unsigned char empty = 0;
       return &empty;
     }
     if (mapped_) return mapped_ + offset;
-    if (offset > static_cast<std::uint64_t>(
-        std::numeric_limits<std::streamoff>::max()) ||
-        bytes > static_cast<std::uint64_t>(
-        std::numeric_limits<std::streamsize>::max())) {
-      Rcpp::stop("Massive graph offset exceeds stream limits.");
-    }
     buffer_.resize(static_cast<std::size_t>(bytes));
-    stream_.clear();
-    stream_.seekg(static_cast<std::streamoff>(offset));
-    stream_.read(reinterpret_cast<char*>(buffer_.data()),
-                 static_cast<std::streamsize>(bytes));
-    if (!stream_) Rcpp::stop("Massive graph read was incomplete.");
+    read_stream(offset, bytes, buffer_.data());
     return buffer_.data();
   }
 
+#ifdef FASTEMBEDR_HAS_CUDA
+  void read_into(std::uint64_t offset, std::uint64_t bytes, void* target) {
+    check_range(offset, bytes);
+    if (!bytes) return;
+    if (mapped_) std::memcpy(target, mapped_ + offset, bytes);
+    else read_stream(offset, bytes, target);
+  }
+#endif
+
  private:
+  void check_range(std::uint64_t offset, std::uint64_t bytes) const {
+    if (offset > size_ || bytes > size_ - offset)
+      Rcpp::stop("Massive graph read exceeds file size.");
+    if (offset > static_cast<std::uint64_t>(
+          std::numeric_limits<std::streamoff>::max()) ||
+        bytes > static_cast<std::uint64_t>(
+          std::numeric_limits<std::streamsize>::max()))
+      Rcpp::stop("Massive graph offset exceeds stream limits.");
+  }
+
+  void read_stream(std::uint64_t offset, std::uint64_t bytes, void* target) {
+    stream_.clear();
+    stream_.seekg(static_cast<std::streamoff>(offset));
+    stream_.read(static_cast<char*>(target),
+                 static_cast<std::streamsize>(bytes));
+    if (!stream_) Rcpp::stop("Massive graph read was incomplete.");
+  }
+
   std::ifstream stream_;
   std::vector<unsigned char> buffer_;
   const unsigned char* mapped_;
@@ -4755,11 +4770,270 @@ void normalize_bucketed_affinity(const std::string& path,
   if (!stream) Rcpp::stop("Cannot close t-SNE affinities.");
 }
 
-List bucketed_symmetrize_graph(KnnGraphSource& graph,
+struct UmapNeighbor {
+  std::uint32_t target;
+  float weight;
+};
+
+static_assert(sizeof(UmapNeighbor) == 8,
+              "An outgoing UMAP edge occupies 8 bytes.");
+
+struct UmapRowMerge {
+  RunSink<std::uint64_t> offsets;
+  RunSink<std::uint32_t> indices;
+  RunSink<float> weights;
+  std::uint64_t edges = 0, max_degree = 0;
+  std::uint64_t degree = 0;
+  std::uint32_t last_target = 0;
+
+  UmapRowMerge(const std::string& path, GraphDiskPeak& disk)
+    : offsets(path + ".offsets.u64.part", &disk),
+      indices(path + ".indices.u32.part", &disk),
+      weights(path + ".weights.f32.part", &disk) {
+    offsets.push(0);
+  }
+
+  void edge(std::uint32_t target, float weight) {
+    if (target <= last_target) Rcpp::stop("Repeated UMAP graph edge.");
+    last_target = target;
+    if (weight <= 0.0f) return;
+    indices.push(target);
+    weights.push(weight);
+    ++edges;
+    ++degree;
+  }
+
+  void finish_row() {
+    offsets.push(edges);
+    max_degree = std::max(max_degree, degree);
+    degree = 0;
+    last_target = 0;
+  }
+
+  void finish() {
+    offsets.finish();
+    indices.finish();
+    weights.finish();
+  }
+};
+
+std::size_t umap_bucket_count(const KnnGraphSource& graph,
+                              std::size_t capacity) {
+  return std::min<std::uint64_t>(std::min<std::uint64_t>(64, graph.vertices()),
+    std::max<std::uint64_t>(2, 1 + (graph.edges() - 1) / capacity));
+}
+
+void umap_outgoing_block(KnnGraphSource& graph, std::uint64_t first,
+    std::uint64_t rows, double mean, int workers, std::vector<float>& distances,
+    std::vector<UmapNeighbor>& outgoing) {
+  const auto k = graph.k();
+  graph.visit(first, rows,
+    [&](std::uint64_t, std::uint32_t target, float distance,
+        std::uint64_t row, int column) {
+      const auto position = row * k + column;
+      distances[position] = distance;
+      outgoing[position].target = target;
+    });
+  parallel_rows(rows, workers,
+      [&](std::uint64_t begin, std::uint64_t end, int) {
+    for (auto row = begin; row < end; ++row) {
+      const auto* values = distances.data() + row * k;
+      auto* edges = outgoing.data() + row * k;
+      const auto scale = umap_membership_scale(values, k, mean);
+      for (int col = 0; col < k; ++col) {
+        const auto d = values[col];
+        edges[col].weight = d <= scale.rho ? 1.0f :
+          std::exp(-(d - scale.rho) / scale.sigma);
+      }
+      std::sort(edges, edges + k, [](const UmapNeighbor& a,
+                                    const UmapNeighbor& b) {
+        return a.target < b.target;
+      });
+    }
+  });
+}
+
+void umap_merge_bucket(GraphFile& outgoing,
+    const std::vector<std::string>& runs, std::uint64_t first,
+    std::uint64_t count, int k, UmapRowMerge& output) {
+  const auto block_rows = std::max(1, 262144 / k);
+  auto row = first;
+  auto block_end = first;
+  const unsigned char* block = nullptr;
+  const auto current = [&]() {
+    if (row == block_end) {
+      const auto n = std::min<std::uint64_t>(block_rows, first + count - row);
+      block = outgoing.read((row - first) * k * sizeof(UmapNeighbor),
+        n * k * sizeof(UmapNeighbor));
+      block_end += n;
+    }
+    return block;
+  };
+  int col = 0;
+  const auto at = [&](int index) {
+    UmapNeighbor value;
+    std::memcpy(&value, current() + index * sizeof(value), sizeof(value));
+    return value;
+  };
+  const auto flush = [&]() {
+    for (; col < k; ++col) {
+      const auto value = at(col);
+      output.edge(value.target, value.weight);
+    }
+    output.finish_row();
+    block += k * sizeof(UmapNeighbor);
+    col = 0;
+    ++row;
+  };
+  merge_graph_runs<RowRecord>(runs, RowLess{}, [&](const RowRecord& edge) {
+    if (edge.source < row || edge.source >= first + count)
+      Rcpp::stop("Incoming UMAP edge is outside its row block.");
+    while (row < edge.source) flush();
+    while (col < k && at(col).target < edge.target) {
+      const auto value = at(col++);
+      output.edge(value.target, value.weight);
+    }
+    float weight = edge.weight;
+    if (col < k && at(col).target == edge.target) {
+      const float other = at(col++).weight;
+      weight = std::min(1.0f, other + weight - other * weight);
+    }
+    output.edge(edge.target, weight);
+  });
+  while (row < first + count) {
+    flush();
+    if ((row & 65535u) == 0) Rcpp::checkUserInterrupt();
+  }
+}
+
+List bucketed_umap_rows(KnnGraphSource& graph, const std::string& prefix,
+    const std::string& indices_path, const std::string& values_path,
+    std::size_t capacity, int workers, SEXP release_input) {
+  GraphBucketWork work(prefix);
+  const auto& directory = work.directory();
+  const auto n = graph.vertices();
+  const auto k = graph.k();
+  const auto input_bytes = checked_product(graph.edges(), 8);
+  const auto width = (n + umap_bucket_count(graph, capacity) - 1) /
+    umap_bucket_count(graph, capacity);
+  const auto count = (n + width - 1) / width;
+  const bool consume = Rf_isFunction(release_input);
+  GraphDiskPeak disk;
+  disk.external(input_bytes);
+  const auto mean = umap_mean_scan(indices_path, values_path,
+    n, k, 0, "0", R_NilValue, 1);
+  std::vector<std::unique_ptr<GraphRunSorter<RowRecord, RowLess>>> incoming;
+  std::vector<std::uint64_t> incoming_counts(count, 0);
+  for (std::uint64_t i = 0; i < count; ++i) {
+    incoming.emplace_back(new GraphRunSorter<RowRecord, RowLess>(
+      directory, "incoming_" + std::to_string(i), capacity / count,
+      RowLess{}, {}, &disk));
+  }
+  const auto block_rows = std::max(1, 262144 / k);
+  workers = std::min({workers, block_rows, static_cast<int>(width)});
+  std::vector<float> distances(block_rows * k);
+  std::vector<UmapNeighbor> outgoing(distances.size());
+  const auto path_for = [&](std::uint64_t i) {
+    return directory + "/outgoing_" + std::to_string(i) + ".bin";
+  };
+  for (std::uint64_t part = 0; part < count; ++part) {
+    const auto i = consume ? count - part - 1 : part;
+    const auto begin = i * width + 1;
+    const auto end = std::min(n, (i + 1) * width);
+    const auto path = path_for(i);
+    std::ofstream sink(path, std::ios::binary);
+    if (!sink) Rcpp::stop("Cannot create UMAP outgoing block.");
+    disk.add(path);
+    auto remaining = end - begin + 1;
+    while (remaining) {
+      const auto rows = std::min<std::uint64_t>(block_rows, remaining);
+      const auto first = consume ? begin + remaining - rows :
+        end - remaining + 1;
+      umap_outgoing_block(graph, first, rows, mean, workers, distances,
+                          outgoing);
+      for (std::uint64_t local = 0; local < rows; ++local) {
+        for (int j = 0; j < k; ++j) {
+          const auto& edge = outgoing[local * k + j];
+          const auto bucket = (edge.target - 1) / width;
+          incoming[bucket]->push({edge.target,
+            static_cast<std::uint32_t>(first + local), edge.weight});
+          ++incoming_counts[bucket];
+        }
+      }
+      const auto offset = (first - begin) * k * sizeof(UmapNeighbor);
+      const auto bytes = rows * k * sizeof(UmapNeighbor);
+      if (consume) sink.seekp(static_cast<std::streamoff>(offset));
+      sink.write(reinterpret_cast<const char*>(outgoing.data()), bytes);
+      if (!sink) Rcpp::stop("Cannot write UMAP outgoing block.");
+      disk.written(path, bytes);
+      if (consume) {
+        const auto retained = checked_product((first - 1) * k, 4);
+        std::filesystem::resize_file(indices_path, retained);
+        std::filesystem::resize_file(values_path, retained);
+        disk.external(2 * retained);
+      }
+      remaining -= rows;
+      Rcpp::checkUserInterrupt();
+    }
+    sink.close();
+    if (!sink) Rcpp::stop("Cannot close UMAP outgoing block.");
+  }
+  graph.close();
+  const double released = consume ? Rcpp::as<double>(
+    Rcpp::Function(release_input)()) : 0;
+  if (consume && released != input_bytes)
+    Rcpp::stop("Consumed KNN byte count is invalid.");
+  std::vector<std::vector<std::string>> runs(count);
+  double extra = 0;
+  for (std::uint64_t i = 0; i < count; ++i) {
+    runs[i] = incoming[i]->finish();
+    const auto outgoing_count = k * std::min(width, n - i * width);
+    extra = std::max({extra, 12.0 * incoming_counts[i],
+      8.0 * (outgoing_count + incoming_counts[i])});
+  }
+  incoming.clear();
+  const double disk_budget = 20.0 * graph.edges() + extra + 8.0 * (n + 1);
+  check_graph_sort_space(directory, disk, disk_budget, false);
+  UmapRowMerge output(prefix, disk);
+  for (std::uint64_t i = 0; i < count; ++i) {
+    const auto path = path_for(i);
+    const auto rows = std::min(width, n - i * width);
+    const auto label = "incoming_" + std::to_string(i);
+    auto sources = reduce_graph_runs<RowRecord>(std::move(runs[i]),
+      directory, label, RowLess{}, &disk);
+    {
+      GraphFile forward(path, rows * k * sizeof(UmapNeighbor), "stream");
+      umap_merge_bucket(forward, sources, i * width + 1, rows, k, output);
+    }
+    disk.remove(path);
+    for (const auto& run : sources) disk.remove(run);
+    Rcpp::checkUserInterrupt();
+  }
+  output.finish();
+  if (disk.peak() > disk_budget || !std::filesystem::is_empty(directory))
+    Rcpp::stop("UMAP row merge exceeded its disk budget or left work files.");
+  for (const auto& suffix : {".offsets.u64", ".indices.u32", ".weights.f32"}) {
+    std::filesystem::rename(prefix + suffix + ".part", prefix + suffix);
+  }
+  std::filesystem::remove(directory);
+  work.finish();
+  return List::create(
+    Rcpp::Named("n_vertices") = static_cast<double>(n),
+    Rcpp::Named("n_edges") = static_cast<double>(output.edges),
+    Rcpp::Named("max_degree") = static_cast<double>(output.max_degree),
+    Rcpp::Named("disk_budget_bytes") = disk_budget,
+    Rcpp::Named("peak_sort_payload_bytes") = disk.peak(),
+    Rcpp::Named("peak_with_knn_bytes") = disk.peak_with_external(),
+    Rcpp::Named("released_input_bytes") = released,
+    Rcpp::Named("membership_workers") = workers,
+    Rcpp::Named("merge") = "outgoing_incoming_row_blocks");
+}
+
+List bucketed_tsne_affinities(KnnGraphSource& graph,
                                const std::string& output_prefix,
                                const std::string& indices_path,
                                const std::string& values_path,
-                               std::size_t capacity, bool tsne,
+                               std::size_t capacity,
                                double perplexity, int n_threads,
                                SEXP release_input) {
   GraphBucketWork work(output_prefix);
@@ -4785,12 +5059,11 @@ List bucketed_symmetrize_graph(KnnGraphSource& graph,
       PairLess{}, {}, &disk));
   }
   std::vector<std::uint64_t> reverse_edges(count, 0);
-  const auto mean = tsne ? 0.0 : umap_mean_scan(indices_path,
-    values_path, graph.vertices(), graph.k(), 0, "0", R_NilValue, 1);
-  const auto block_rows = std::max(1, 65536 / graph.k());
-  std::vector<float> distances(65536 + graph.k());
-  std::vector<std::uint32_t> targets(65536 + graph.k());
-  std::vector<float> probabilities(tsne ? distances.size() : 0);
+  constexpr int input_edges = 1048576;
+  const auto block_rows = std::max(1, input_edges / graph.k());
+  std::vector<float> distances(input_edges + graph.k());
+  std::vector<std::uint32_t> targets(input_edges + graph.k());
+  std::vector<float> probabilities(distances.size());
   const bool consume = Rf_isFunction(release_input);
   std::uint64_t remaining = graph.vertices();
   for (std::uint64_t first = 1; first <= graph.vertices();) {
@@ -4805,8 +5078,7 @@ List bucketed_symmetrize_graph(KnnGraphSource& graph,
         distances[pos] = distance;
         targets[pos] = target;
       });
-    if (tsne) {
-      parallel_rows(rows, n_threads,
+    parallel_rows(rows, n_threads,
         [&](std::uint64_t begin, std::uint64_t end, int) {
           for (auto row = begin; row < end; ++row) {
             const auto pos = row * graph.k();
@@ -4814,19 +5086,12 @@ List bucketed_symmetrize_graph(KnnGraphSource& graph,
               graph.k(), perplexity, probabilities.data() + pos);
           }
         });
-    }
     for (std::uint64_t row = 0; row < rows; ++row) {
       const auto source = first + row;
       const auto pos = row * graph.k();
-      UmapMembershipScale scale{};
-      if (!tsne) scale = umap_membership_scale(
-        distances.data() + pos, graph.k(), mean);
       for (int col = 0; col < graph.k(); ++col) {
         const auto target = targets[pos + col];
-        const auto distance = distances[pos + col];
-        const float weight = tsne ? probabilities[pos + col] :
-          (distance <= scale.rho ? 1.0f :
-            std::exp(-(distance - scale.rho) / scale.sigma));
+        const float weight = probabilities[pos + col];
         const auto low = static_cast<std::uint32_t>(
           std::min<std::uint64_t>(source, target));
         const auto high = static_cast<std::uint32_t>(
@@ -4911,8 +5176,7 @@ List bucketed_symmetrize_graph(KnnGraphSource& graph,
       std::uint32_t seen = 0;
       auto emit = [&]() {
         if (!seen) return;
-        const float weight = tsne ? forward + backward :
-          std::min(1.0f, forward + backward - forward * backward);
+        const float weight = forward + backward;
         if (weight <= 0.0f) return;
         rows.push({current.low, current.high, weight});
         if (bucket(current.high) == i) {
@@ -4921,7 +5185,7 @@ List bucketed_symmetrize_graph(KnnGraphSource& graph,
           row_buckets.push(bucket(current.high),
             {current.high, current.low, weight});
         }
-        if (tsne) total_mass += weight;
+        total_mass += weight;
       };
       merge_graph_runs<PairRecord>(runs, PairLess{},
         [&](const PairRecord& edge) {
@@ -4985,15 +5249,14 @@ List bucketed_symmetrize_graph(KnnGraphSource& graph,
     }
     Rcpp::checkUserInterrupt();
   }
-  if (tsne && (!std::isfinite(total_mass) || total_mass <= 0.0)) {
+  if (!std::isfinite(total_mass) || total_mass <= 0.0) {
     Rcpp::stop("t-SNE affinity normalization failed.");
   }
   row_buckets.flush_all();
   offsets.finish();
   indices.finish();
   weights.finish();
-  if (tsne) normalize_bucketed_affinity(weights_path + ".part",
-                                        edges, total_mass);
+  normalize_bucketed_affinity(weights_path + ".part", edges, total_mass);
   if (!std::filesystem::is_empty(directory)) {
     Rcpp::stop("Bucketed graph sort left work files.");
   }
@@ -5049,7 +5312,7 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
     Rcpp::stop("t-SNE perplexity must be positive and at most k.");
   }
   if (n_threads < 1 || n_threads > 256 ||
-      (!tsne && n_threads != 1)) {
+      (!tsne && !bucketed && n_threads != 1)) {
     Rcpp::stop("Invalid graph-sorting worker count.");
   }
   KnnGraphSource graph(indices_path, values_path, n_vertices,
@@ -5059,9 +5322,10 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
       memory_limit_bytes < 64.0 * 1024 * 1024) {
     Rcpp::stop("Fuzzy graph sorting needs at least 64 MB RAM budget.");
   }
+  const double sort_limit = tsne && bucketed
+    ? 4096.0 * 1024 * 1024 : 512.0 * 1024 * 1024;
   const auto capacity = static_cast<std::size_t>(
-    std::min(memory_limit_bytes * 0.25, 512.0 * 1024 * 1024) /
-    sizeof(PairRecord));
+    std::min(memory_limit_bytes * 0.25, sort_limit) / sizeof(PairRecord));
   if (bucketed) {
     if (resume || completed_rows != 0 || resume_runs.size() ||
         resume_phase != "pairs_input" || resume_mass != 0 ||
@@ -5075,8 +5339,15 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
         Rcpp::stop("Fuzzy graph output or partial file already exists.");
       }
     }
-    return bucketed_symmetrize_graph(graph, output_prefix,
-      indices_path, values_path, capacity, tsne, perplexity, n_threads,
+    if (!tsne) {
+      const auto row_capacity = static_cast<std::size_t>(
+        std::min(memory_limit_bytes * 0.375, 2048.0 * 1024 * 1024) /
+        sizeof(RowRecord));
+      return bucketed_umap_rows(graph, output_prefix, indices_path, values_path,
+        row_capacity, n_threads, release_input);
+    }
+    return bucketed_tsne_affinities(graph, output_prefix,
+      indices_path, values_path, capacity, perplexity, n_threads,
       release_input);
   }
   if (Rf_isFunction(release_input)) {
@@ -7302,6 +7573,103 @@ TsneRankProgress massive_tsne_rank_attraction(
 }
 #endif
 
+struct TsneSymmetricBatch {
+  int first, rows, edges;
+  std::size_t ends;
+  std::uint64_t edge, host;
+  bool cached;
+};
+
+class TsneSymmetricCsr {
+ public:
+  TsneSymmetricCsr(std::uint64_t host_edges, std::size_t end_count,
+                   std::uint64_t device_edges, int capacity)
+      : host_ids_(new std::uint32_t[host_edges]),
+        host_weights_(new float[host_edges]), host_limit_(host_edges),
+        device_limit_(device_edges), ids_(capacity), weights_(capacity) {
+    ends_.reserve(end_count);
+  }
+
+  void pack(int first, int rows, const int* ends, const void* indices,
+            const void* weights, void* context, float exaggeration) {
+    const auto* targets = static_cast<const unsigned char*>(indices);
+    const auto* values = static_cast<const unsigned char*>(weights);
+    const auto begin = ends_.size();
+    int active = 0;
+    for (int row = 0; row < rows; ++row) {
+      int lower = row == 0 ? 0 : ends[row - 1];
+      int upper = ends[row];
+      const auto source = static_cast<std::uint32_t>(first + row + 1);
+      while (lower < upper) {
+        const int mid = lower + (upper - lower) / 2;
+        if (read_u32(targets + 4 * mid) <= source) lower = mid + 1;
+        else upper = mid;
+      }
+      const int kept = ends[row] - lower;
+      const auto bytes = static_cast<std::size_t>(kept) * 4;
+      std::memcpy(ids_.data() + active, targets + 4 * lower, bytes);
+      std::memcpy(weights_.data() + active, values + 4 * lower, bytes);
+      active += kept;
+      ends_.push_back(active);
+    }
+    if (active == 0) {
+      ends_.resize(begin);
+      return;
+    }
+    const bool cached = umap_csr_cache_contains(device_limit_, edges_, active);
+    const TsneSymmetricBatch batch{
+      first, rows, active, begin, edges_, host_used_, cached};
+    if (cached) cached_edges_ += active;
+    else {
+      if (host_used_ + active > host_limit_)
+        Rcpp::stop("Symmetric t-SNE graph exceeds its host cache admission.");
+      std::copy_n(ids_.data(), active, host_ids_.get() + host_used_);
+      std::copy_n(weights_.data(), active, host_weights_.get() + host_used_);
+      host_used_ += active;
+    }
+    launch(batch, context, ids_.data(), weights_.data(), exaggeration, false);
+    edges_ += active;
+    batches_.push_back(batch);
+  }
+
+  void replay(void* context, float exaggeration) const {
+    for (const auto& batch : batches_) {
+      launch(batch, context,
+        batch.cached ? nullptr : host_ids_.get() + batch.host,
+        batch.cached ? nullptr : host_weights_.get() + batch.host,
+        exaggeration, true);
+      Rcpp::checkUserInterrupt();
+    }
+  }
+
+  std::uint64_t edges() const { return edges_; }
+  std::uint64_t cached_edges() const { return cached_edges_; }
+  double ram_bytes() const {
+    return 8.0 * (host_limit_ + ids_.size()) + 4.0 * ends_.capacity() +
+      batches_.capacity() * sizeof(TsneSymmetricBatch);
+  }
+  double upload_bytes(bool assembled) const {
+    return 4.0 * ends_.size() + 8.0 * (assembled ? edges_ : host_used_);
+  }
+
+ private:
+  void launch(const TsneSymmetricBatch& batch, void* context,
+              const void* ids, const void* weights, float exaggeration,
+              bool pipelined) const {
+    massive_tsne_cuda_check(fastembedr_massive_tsne_cuda_attract_rows(
+      context, batch.first, batch.rows, ends_.data() + batch.ends,
+      ids, weights, batch.edges, exaggeration, batch.edge, true, pipelined));
+  }
+  std::unique_ptr<std::uint32_t[]> host_ids_;
+  std::unique_ptr<float[]> host_weights_;
+  std::uint64_t host_limit_, device_limit_;
+  std::vector<std::uint32_t> ids_;
+  std::vector<float> weights_;
+  std::vector<int> ends_;
+  std::vector<TsneSymmetricBatch> batches_;
+  std::uint64_t edges_ = 0, cached_edges_ = 0, host_used_ = 0;
+};
+
 }  // namespace
 #endif
 
@@ -7317,7 +7685,8 @@ List massive_tsne_optimize_cuda_cpp(
     double min_gain, double max_step_norm, int start_iter,
     std::string state_path, int checkpoint_every,
     SEXP checkpoint_callback, int edge_capacity,
-    Rcpp::IntegerVector devices, double graph_cache_budget = -1) {
+    Rcpp::IntegerVector devices, double graph_cache_budget = -1,
+    double host_cache_budget = 0, int validation_workers = 1) {
 #ifndef FASTEMBEDR_HAS_CUDA
   Rcpp::stop("Native massive CUDA t-SNE is unavailable; no CPU fallback.");
 #else
@@ -7365,8 +7734,22 @@ List massive_tsne_optimize_cuda_cpp(
   if (multi) Rcpp::stop(
     "Multi-GPU t-SNE requires NCCL; no fallback was used.");
 #endif
-  CsrGraphSource graph(offsets_path, indices_path, weights_path,
-                       n, access);
+  const bool direct = offsets_path.empty() && weights_path.empty();
+  const auto compact_edges = checked_product(n, kTsneCompactDegree);
+  std::unique_ptr<CsrGraphSource> graph;
+  std::unique_ptr<GraphFile> compact;
+  if (direct) {
+    if (multi || dims != 2 || n <= kTsneCompactDegree ||
+        validation_workers < 1 ||
+        edge_capacity < kTsneCompactDegree ||
+        !std::isfinite(graph_cache_budget) || graph_cache_budget < 0)
+      Rcpp::stop("Invalid CUDA compact-ID t-SNE plan.");
+    compact = std::make_unique<GraphFile>(indices_path, 4 * compact_edges,
+      "mmap");
+  } else {
+    graph = std::make_unique<CsrGraphSource>(
+      offsets_path, indices_path, weights_path, n, access);
+  }
   FileMatrixSource init(init_path, "f32", "stream", n, dims);
   if (std::filesystem::exists(output_path) ||
       std::filesystem::exists(output_path + ".part")) {
@@ -7421,32 +7804,90 @@ List massive_tsne_optimize_cuda_cpp(
   }
 #endif
   const auto started = std::chrono::steady_clock::now();
-  const auto graph_edges = graph.edges();
+  const auto graph_edges = direct ? compact_edges : graph->edges();
+  int cached_rows = 0;
+  constexpr int validation_rows = 65536;
+  double compact_prepare_seconds = 0.0;
+  double graph_upload_bytes = 0.0;
+  if (direct) {
+    cached_rows = static_cast<int>(std::min<double>(n,
+      std::floor(graph_cache_budget / (4 * kTsneCompactDegree))));
+    massive_tsne_cuda_check(fastembedr_massive_tsne_cuda_ids_prepare(
+      context.get(), cached_rows));
+    for (int first = 0; first < n;) {
+      const auto end = first < cached_rows ? cached_rows : n;
+      const auto rows = std::min(validation_rows, end - first);
+      const auto pos = std::uint64_t(first) * kTsneCompactDegree;
+      const auto bytes = std::uint64_t(rows) * kTsneCompactDegree * 4;
+      const auto* ids = compact->read(4 * pos, bytes);
+      std::atomic<bool> valid{true};
+      parallel_rows(rows, validation_workers,
+        [&](std::uint64_t begin, std::uint64_t end, int) {
+        const auto* seed = reinterpret_cast<const std::uint32_t*>(ids);
+        if (!tsne_compact_ids_valid(seed + begin * kTsneCompactDegree,
+              first + begin, end - begin, n)) valid = false;
+      });
+      if (!valid) Rcpp::stop("Invalid or repeated compact t-SNE neighbor ID.");
+      if (first < cached_rows) {
+        massive_tsne_cuda_check(fastembedr_massive_tsne_cuda_ids_upload(
+          context.get(), first, rows, ids));
+        graph_upload_bytes += bytes;
+      }
+      first += rows;
+      Rcpp::checkUserInterrupt();
+    }
+    compact_prepare_seconds = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - started).count();
+  }
   constexpr double cache_bytes_per_edge = 12;
   const bool cache_fits_budget = graph_cache_budget < 0 ||
     graph_edges <= graph_cache_budget / cache_bytes_per_edge;
   const auto csr_option = Rf_GetOption1(
     Rf_install("fastEmbedR.cuda_tsne_csr_device_cache"));
   const bool default_csr = Rf_isNull(csr_option);
-  const bool explicit_csr = !multi && (default_csr ||
+  const bool explicit_csr = !direct && !multi && (default_csr ||
     (TYPEOF(csr_option) == LGLSXP && Rf_xlength(csr_option) == 1 &&
      LOGICAL(csr_option)[0] != NA_LOGICAL));
   const bool want_csr_cache = explicit_csr &&
     (default_csr || LOGICAL(csr_option)[0] == TRUE);
+  const bool try_symmetric = !direct && !multi && dims == 2 &&
+    access == "stream" &&
+    host_cache_budget > 0 && graph_edges % 2 == 0 &&
+    total - start_iter > 1;
+  const double upload_device_bytes = 12.0 * edge_capacity;
+  const auto csr_budget = try_symmetric && graph_cache_budget >= 0
+    ? std::max(0.0, graph_cache_budget - upload_device_bytes) :
+      graph_cache_budget;
   std::uint64_t csr_capacity = 0, csr_uploaded = 0;
-  const int cache = !multi && total - start_iter > 1 &&
+  const int cache = !direct && !multi && total - start_iter > 1 &&
       (want_csr_cache || (!explicit_csr && cache_fits_budget)) ?
     fastembedr_massive_tsne_cuda_cache_begin(context.get(), graph_edges,
-      graph_cache_budget, want_csr_cache ? &csr_capacity : nullptr) : 0;
+      csr_budget, want_csr_cache ? &csr_capacity : nullptr) : 0;
   if (cache < 0) massive_tsne_cuda_check(1);
   const bool coo_cache = cache == 1 && !csr_capacity;
+  std::unique_ptr<TsneSymmetricCsr> symmetric;
+  if (try_symmetric && !coo_cache &&
+      (graph_cache_budget < 0 || graph_cache_budget >= upload_device_bytes)) {
+    const auto half = graph_edges / 2;
+    const auto cached = std::min(half, csr_capacity);
+    const auto slack = std::min(cached, static_cast<std::uint64_t>(
+      edge_capacity));
+    const auto host_edges = half - cached + slack;
+    const auto ends = graph->vertices() + graph_edges / edge_capacity;
+    const auto bytes = 8.0 * host_edges + 32.0 * edge_capacity + 4.0 * ends;
+    if (bytes + 16 * 1024 * 1024 <= host_cache_budget) {
+      symmetric = std::make_unique<TsneSymmetricCsr>(
+        host_edges, ends, csr_capacity, edge_capacity);
+      massive_tsne_cuda_check(fastembedr_massive_tsne_cuda_pipeline_begin(
+        context.get()));
+    }
+  }
   std::vector<int> heads(coo_cache ? edge_capacity : 0);
   std::vector<int> tails(coo_cache ? edge_capacity : 0);
   std::vector<float> weights(coo_cache ? edge_capacity : 0);
-  const auto row_capacity = std::min(edge_capacity, 32768);
-  std::vector<int> row_ends(!multi && !coo_cache ? row_capacity : 0);
-  double graph_upload_bytes = 0;
-  if (!row_ends.empty()) graph.prepare_cuda_rows(row_capacity, edge_capacity);
+  const auto row_capacity = std::min(edge_capacity, symmetric ? 131072 : 32768);
+  std::vector<int> row_ends(!direct && !multi && !coo_cache ? row_capacity : 0);
+  if (!row_ends.empty()) graph->prepare_cuda_rows(row_capacity, edge_capacity);
   for (int iter = start_iter; iter < total; ++iter) {
     const bool early = iter < early_iter;
     const float phase_exag = static_cast<float>(early ?
@@ -7494,7 +7935,56 @@ List massive_tsne_optimize_cuda_cpp(
       Rcpp::checkUserInterrupt();
     } else
 #endif
-    if (coo_cache && iter > start_iter) {
+    if (direct) {
+      const auto began = std::chrono::steady_clock::now();
+      const auto streamed_rows = edge_capacity / kTsneCompactDegree;
+      for (int first = 0; first < n;) {
+        const bool cached = first < cached_rows;
+        const int rows = cached ? std::min(1048576, cached_rows - first) :
+          std::min(streamed_rows, n - first);
+        const auto bytes = std::uint64_t(rows) * kTsneCompactDegree * 4;
+        const auto* ids = cached ? nullptr : compact->read(
+          std::uint64_t(first) * kTsneCompactDegree * 4, bytes);
+        massive_tsne_cuda_check(fastembedr_massive_tsne_cuda_ids_attract(
+          context.get(), first, rows, ids, phase_exag));
+        if (!cached) graph_upload_bytes += bytes;
+        attraction_edges[0] += static_cast<double>(rows) * kTsneCompactDegree;
+        first += rows;
+        Rcpp::checkUserInterrupt();
+      }
+      attraction_sync_seconds += std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - began).count();
+    } else if (symmetric) {
+      const auto begin = std::chrono::steady_clock::now();
+      const bool assemble = iter == start_iter;
+      if (assemble) {
+        for (std::uint64_t first = 1; first <= graph->vertices();) {
+          const auto rows = graph->bounded_rows(first, row_capacity,
+            edge_capacity, true);
+          graph->visit_cuda_rows<false, false>(first, rows, edge_capacity,
+            row_ends.data(), 0.0f,
+            [&](const void* ids, const void* values, int, int,
+                std::uint64_t) {
+              symmetric->pack(static_cast<int>(first - 1),
+                static_cast<int>(rows), row_ends.data(), ids, values,
+                context.get(), phase_exag);
+            });
+          first += rows;
+          Rcpp::checkUserInterrupt();
+        }
+        if (symmetric->edges() != graph_edges / 2)
+          Rcpp::stop("CUDA t-SNE affinity graph is missing reciprocal edges.");
+        csr_uploaded = symmetric->cached_edges();
+        graph_visit_seconds += std::chrono::duration<double>(
+          std::chrono::steady_clock::now() - begin).count();
+      } else {
+        symmetric->replay(context.get(), phase_exag);
+        attraction_sync_seconds += std::chrono::duration<double>(
+          std::chrono::steady_clock::now() - begin).count();
+      }
+      graph_upload_bytes += symmetric->upload_bytes(assemble);
+      attraction_edges[0] += 2.0 * symmetric->edges();
+    } else if (coo_cache && iter > start_iter) {
       const auto begin = std::chrono::steady_clock::now();
       massive_tsne_cuda_check(fastembedr_massive_tsne_cuda_cache_replay(
         context.get(), phase_exag));
@@ -7504,12 +7994,12 @@ List massive_tsne_optimize_cuda_cpp(
       Rcpp::checkUserInterrupt();
     } else if (!coo_cache) {
       const auto skip = iter > start_iter ? csr_uploaded : 0;
-      for (std::uint64_t first = 1; first <= graph.vertices();) {
+      for (std::uint64_t first = 1; first <= graph->vertices();) {
         const auto read_started = std::chrono::steady_clock::now();
-        const auto rows = graph.bounded_rows(first, row_capacity,
+        const auto rows = graph->bounded_rows(first, row_capacity,
           edge_capacity, true);
         const auto before = attraction_sync_seconds;
-        graph.visit_cuda_rows<false, false>(
+        graph->visit_cuda_rows<false, false>(
           first, rows, edge_capacity, row_ends.data(),
           0.0f, [&](const void* ids, const void* values, int edges, int,
                     std::uint64_t edge_offset) {
@@ -7547,12 +8037,12 @@ List massive_tsne_optimize_cuda_cpp(
           std::chrono::steady_clock::now() - started).count();
         active = 0;
       };
-      for (std::uint64_t first = 1; first <= graph.vertices();) {
+      for (std::uint64_t first = 1; first <= graph->vertices();) {
         const auto read_started = std::chrono::steady_clock::now();
-        const auto rows = graph.bounded_rows(first, 8192,
+        const auto rows = graph->bounded_rows(first, 8192,
           edge_capacity, true);
         const auto before_attraction = attraction_sync_seconds;
-        graph.visit(first, rows,
+        graph->visit(first, rows,
           [&](std::uint64_t source, std::uint32_t target,
               float weight, std::uint64_t) {
             heads[active] = static_cast<int>(source - 1);
@@ -7627,7 +8117,7 @@ List massive_tsne_optimize_cuda_cpp(
     const auto first = static_cast<std::uint64_t>(rank) * owner_rows;
     const auto last = std::min<std::uint64_t>(n, first + owner_rows);
     expected_edges[rank] = static_cast<double>(
-      graph.offset(last) - graph.offset(first)) *
+      graph->offset(last) - graph->offset(first)) *
       (total - start_iter);
     if (attraction_edges[rank] != expected_edges[rank]) Rcpp::stop(
       "Coordinated CUDA t-SNE missed owner attraction edges.");
@@ -7643,6 +8133,7 @@ List massive_tsne_optimize_cuda_cpp(
   return List::create(
     Rcpp::Named("backend_used") = multi ?
       "native_cuda_fft_graph_coordinated_nccl" :
+      direct ? "native_cuda_fft_compact_knn_ids" :
       "native_cuda_fft_graph_stream",
     Rcpp::Named("repulsion") = "fft_grid_cuda_cufft",
     Rcpp::Named("fft_grid_size") =
@@ -7656,10 +8147,19 @@ List massive_tsne_optimize_cuda_cpp(
     Rcpp::Named("per_device_expected_edges") = expected_edges,
     Rcpp::Named("owner_wall_seconds") = owner_wall_seconds,
     Rcpp::Named("device_graph_cache_bytes") =
+      direct ? 4.0 * cached_rows * kTsneCompactDegree :
       coo_cache ? 12.0 * graph_edges : 8.0 * csr_capacity,
+    Rcpp::Named("compact_ids") = direct,
+    Rcpp::Named("compact_cached_rows") = cached_rows,
+    Rcpp::Named("compact_prepare_seconds") = compact_prepare_seconds,
     Rcpp::Named("cached_csr_edges") = static_cast<double>(csr_uploaded),
+    Rcpp::Named("symmetric_csr") = symmetric != nullptr,
+    Rcpp::Named("host_graph_cache_bytes") =
+      symmetric == nullptr ? 0.0 : symmetric->ram_bytes(),
+    Rcpp::Named("symmetric_upload_device_bytes") =
+      symmetric == nullptr ? 0.0 : upload_device_bytes,
     Rcpp::Named("graph_upload_payload_bytes") = graph_upload_bytes,
-    Rcpp::Named("csr_row_stream") = !multi && !coo_cache,
+    Rcpp::Named("csr_row_stream") = !direct && !multi && !coo_cache,
     Rcpp::Named("repulsion_gpu_seconds") = repulsion_gpu_seconds,
     Rcpp::Named("stage_seconds") = List::create(
       Rcpp::Named("repulsion_enqueue") = repulsion_enqueue_seconds,
@@ -7780,24 +8280,30 @@ struct SpectralCudaCache {
   std::uint64_t rows, edges, tile;
 };
 
+double spectral_cuda_fixed(std::uint64_t n, int block) {
+  return (8.0 * block + 16.0) * n + kSpectralBlasWorkspace + 4096;
+}
+
 SpectralCudaCache spectral_cuda_cache(CsrGraphSource& graph, int block,
-    std::uint64_t max_degree, double available) {
+    std::uint64_t max_degree, double available, double host, bool stream) {
   const auto n = graph.vertices();
   const auto edges = graph.edges();
-  // Reserve room for the CUDA context and aligned workspace segments.
-  const double fixed = (8.0 * block + 12) * n + 256 * 1024.0 * 1024 + 4096;
-  if (!(available >= fixed + 8.0 * max_degree)) {
-    Rcpp::stop("CUDA spectral budget cannot hold one complete graph row.");
-  }
+  const double fixed = spectral_cuda_fixed(n, block);
+  if (!(available >= fixed))
+    Rcpp::stop("CUDA spectral budget cannot hold the device basis.");
   const auto capacity = static_cast<std::uint64_t>(
     std::min<double>(edges, (available - fixed) / 8.0));
   if (capacity == edges) return {n, edges, 0};
-  const auto tile = std::max(max_degree,
-    std::min<std::uint64_t>(1024 * 1024, capacity / 8));
+  if (!stream || capacity / 2 < max_degree || host / 16.0 < max_degree)
+    Rcpp::stop("CUDA spectral budget cannot hold the requested graph blocks.");
+  const auto host_cap = static_cast<std::uint64_t>(std::min(host / 16.0,
+    static_cast<double>(std::max<std::uint64_t>(1024u * 1024u, max_degree))));
+  const auto tile = std::min(host_cap,
+    std::max(max_degree, std::min<std::uint64_t>(1024u * 1024u, capacity / 8)));
   std::uint64_t lo = 0, hi = n;
   while (lo < hi) {
     const auto mid = lo + (hi - lo + 1) / 2;
-    if (graph.offset(mid) <= capacity - tile) lo = mid;
+    if (graph.offset(mid) <= capacity - 2 * tile) lo = mid;
     else hi = mid - 1;
   }
   return {lo, graph.offset(lo), tile};
@@ -7933,6 +8439,63 @@ std::vector<int> spectral_stream_ritz(std::vector<double>& projected,
   return order;
 }
 
+#ifdef FASTEMBEDR_HAS_CUDA
+int spectral_basis_load(const std::string& path, const std::string& signature,
+    int maximum, std::uint64_t count, std::vector<double>& buffer,
+    std::mt19937& rng, void* cuda) {
+  std::ifstream input(path, std::ios::binary);
+  std::string format, source, state;
+  std::getline(input, format);
+  std::getline(input, source);
+  std::getline(input, state);
+  int completed = 0;
+  unsigned int repairs = 0;
+  std::istringstream tokens(state);
+  const auto head = input.tellg();
+  if (format != "cuda-device-basis-1" || source != signature ||
+      !(tokens >> completed >> repairs >> rng) ||
+      completed < 1 || completed > maximum || head < 0 ||
+      std::filesystem::file_size(path) !=
+        static_cast<std::uint64_t>(head) + checked_product(count, 8)) {
+    Rcpp::stop("Invalid or mismatched CUDA spectral checkpoint.");
+  }
+  fastembedr_massive_spectral_cuda_repairs(cuda, &repairs);
+  for (std::uint64_t first = 0; first < count;) {
+    const auto values = std::min<std::uint64_t>(buffer.size(), count - first);
+    input.read(reinterpret_cast<char*>(buffer.data()), values * sizeof(double));
+    if (!input) Rcpp::stop("Cannot read CUDA spectral checkpoint.");
+    massive_umap_cuda_check(fastembedr_massive_spectral_cuda_basis(
+      cuda, first, values, buffer.data(), true));
+    first += values;
+    Rcpp::checkUserInterrupt();
+  }
+  return completed;
+}
+
+void spectral_basis_save(const std::string& path, const std::string& signature,
+    int completed, std::uint64_t count, std::vector<double>& buffer,
+    const std::mt19937& rng, void* cuda) {
+  const auto temporary = path + ".tmp";
+  std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+  output << "cuda-device-basis-1" << '\n' << signature << '\n'
+         << completed << ' ' << fastembedr_massive_spectral_cuda_repairs(cuda)
+         << ' ' << rng << '\n';
+  for (std::uint64_t first = 0; first < count;) {
+    const auto values = std::min<std::uint64_t>(buffer.size(), count - first);
+    massive_umap_cuda_check(fastembedr_massive_spectral_cuda_basis(
+      cuda, first, values, buffer.data(), false));
+    output.write(reinterpret_cast<const char*>(buffer.data()),
+                 values * sizeof(double));
+    if (!output) Rcpp::stop("Cannot write CUDA spectral checkpoint.");
+    first += values;
+    Rcpp::checkUserInterrupt();
+  }
+  output.close();
+  if (!output) Rcpp::stop("Cannot close CUDA spectral checkpoint.");
+  std::filesystem::rename(temporary, path);
+}
+#endif
+
 }  // namespace
 
 // [[Rcpp::export]]
@@ -7942,7 +8505,7 @@ List massive_spectral_init_stream_cpp(std::string offsets_path,
     int spectral_n_iter, int seed, int chunk_rows,
     double memory_limit, bool use_metal = false, bool use_cuda = false,
     double device_memory_limit = 0, int cpu_workers = 1,
-    bool stream_cuda = false) {
+    bool stream_cuda = false, std::string checkpoint_signature = "") {
 #ifndef HAVE_METAL
   if (use_metal) Rcpp::stop("Metal UMAP spectral initialization needs Metal.");
 #endif
@@ -7954,6 +8517,9 @@ List massive_spectral_init_stream_cpp(std::string offsets_path,
   }
   if (stream_cuda && !use_cuda) {
     Rcpp::stop("Streamed CUDA spectral initialization needs CUDA.");
+  }
+  if (!checkpoint_signature.empty() && !use_cuda) {
+    Rcpp::stop("Spectral checkpoints require CUDA.");
   }
   constexpr std::size_t upload_tile = 4 * 1024 * 1024;
   CsrGraphSource graph(offsets_path, indices_path, weights_path,
@@ -7968,27 +8534,30 @@ List massive_spectral_init_stream_cpp(std::string offsets_path,
     Rcpp::stop("Invalid streamed spectral initialization controls.");
   }
   const auto values = checked_product(n, block);
-  const auto cpu_bytes = checked_product(values, 16) +
-    checked_product(n, 8) +
+  const auto basis_tile = checked_product(
+    std::min<std::uint64_t>(n, chunk_rows), block);
+  const auto cpu_bytes = (use_cuda ? checked_product(basis_tile, 8) :
+    checked_product(values, 16)) + checked_product(n, 8) +
     checked_product(chunk_rows, n_components * 4) + 16 * 1024 * 1024;
   const double metal_bytes = use_metal ? 8.0 * graph.edges() +
     8.0 * (n + 1) + 4.0 * n + 8.0 * values + 6.0 * 65536 : 0.0;
   const double transfer_bytes =
     4.0 * std::min<std::uint64_t>(values, kSpectralTransferValues);
   const double cuda_host_bytes = use_cuda ? transfer_bytes + upload_tile : 0.0;
-  double cuda_device_bytes = use_cuda ? 8.0 * graph.edges() +
-    8.0 * (n + 1) + 4.0 * n + 8.0 * values : 0.0;
+  double cuda_device_bytes = 0.0;
   double estimated = cpu_bytes + metal_bytes + cuda_host_bytes;
   const double device_limit = device_memory_limit == 0 ?
     memory_limit : device_memory_limit;
-  if (estimated > memory_limit ||
-      (!stream_cuda && cuda_device_bytes > device_limit) ||
-      values > std::numeric_limits<std::size_t>::max() /
-        sizeof(double)) {
+  if (estimated > memory_limit || (use_cuda &&
+      (!std::isfinite(device_limit) || device_limit <= 0)) ||
+      values > std::numeric_limits<std::size_t>::max() / sizeof(double)) {
     Rcpp::stop("Streamed spectral initialization exceeds RAM budget.");
   }
-  if (std::filesystem::exists(output) ||
-      std::filesystem::exists(output + ".part")) {
+  const auto checkpoint_path = output + ".basis.chk";
+  const bool has_checkpoint = !checkpoint_signature.empty() &&
+    std::filesystem::exists(checkpoint_path);
+  if (!has_checkpoint && (std::filesystem::exists(output) ||
+      std::filesystem::exists(output + ".part"))) {
     Rcpp::stop("Spectral initialization output already exists.");
   }
   using Clock = std::chrono::steady_clock;
@@ -8000,7 +8569,7 @@ List massive_spectral_init_stream_cpp(std::string offsets_path,
   const double reader_bytes = (static_cast<double>(chunk_rows) + 1) * 8 +
     2.0 * 65536 * 4 + 128 * 1024;
   const auto rows_per_scan = (n - 1) / chunk_rows + 1;
-  const int workers = use_metal || use_cuda ? 1 :
+  const int workers = use_metal ? 1 :
     static_cast<int>(std::min({static_cast<double>(cpu_workers),
       static_cast<double>(rows_per_scan),
       1 + std::floor((memory_limit - estimated) / reader_bytes)}));
@@ -8028,8 +8597,11 @@ List massive_spectral_init_stream_cpp(std::string offsets_path,
   const double degree_seconds = seconds_since(degree_started);
   std::mt19937 rng(static_cast<std::uint32_t>(seed));
   std::normal_distribution<double> normal(0.0, 1.0);
-  std::vector<double> q(values), z(values);
+  std::vector<double> q(use_cuda ? 0 : values), z(q.size());
+  std::vector<double> basis_buffer(use_cuda ? basis_tile : 0);
   for (double& value : q) value = normal(rng);
+  int resumed = 0;
+  double checkpoint_seconds = 0.0;
   const double inv_sqrt_volume = 1.0 / std::sqrt(volume);
   double project_seconds = 0.0;
   const auto orthogonalize = [&](std::vector<double>& basis) {
@@ -8038,7 +8610,7 @@ List massive_spectral_init_stream_cpp(std::string offsets_path,
                                    inv_sqrt_volume, rng);
     project_seconds += seconds_since(started);
   };
-  orthogonalize(q);
+  if (!use_cuda) orthogonalize(q);
   double multiply_seconds = 0.0;
   double metal_owned_bytes = 0.0;
   double metal_prepare_seconds = 0.0;
@@ -8064,24 +8636,27 @@ List massive_spectral_init_stream_cpp(std::string offsets_path,
     cuda(nullptr, fastembedr_massive_spectral_cuda_destroy);
   if (use_cuda) {
     const auto started = Clock::now();
-    if (stream_cuda) {
-      const auto free = Rcpp::as<double>(
-        massive_cuda_memory_cpp()["free_bytes"]);
-      cache = spectral_cuda_cache(graph, block, max_degree,
-        std::min(device_limit, free));
-      const double tail_host_bytes = 8.0 * cache.tile + 8.0 * (tile_rows + 1.0);
-      estimated += std::max(0.0, tail_host_bytes - upload_tile);
-      if (estimated > memory_limit) {
-        Rcpp::stop("Streamed CUDA spectral tile exceeds RAM budget.");
-      }
-      cuda_device_bytes = 8.0 * (cache.edges + cache.tile) +
-        8.0 * (n + 1) + 4.0 * n + 8.0 * values;
-    }
+    const auto free = Rcpp::as<double>(
+      massive_cuda_memory_cpp()["free_bytes"]);
+    // The working arrays share the caller's cap with the CUDA runtime.
+    constexpr double context_bytes = 256.0 * 1024 * 1024;
+    const auto context_reserve = std::min(context_bytes, device_limit / 2);
+    const auto available = std::min(device_limit - context_reserve,
+      free - context_bytes);
+    const auto host = memory_limit - estimated - (workers - 1) * reader_bytes -
+      8.0 * (tile_rows + 1.0);
+    cache = spectral_cuda_cache(graph, block, max_degree,
+      available, host, stream_cuda);
+    estimated += 16.0 * cache.tile +
+      (cache.tile ? 8.0 * (tile_rows + 1.0) : 0.0);
     cached_edges = cache.edges;
     streamed_edges = graph.edges() - cache.edges;
+    cuda_device_bytes = spectral_cuda_fixed(n, block) +
+      8.0 * (cache.edges + 2 * cache.tile);
     cuda.reset(fastembedr_massive_spectral_cuda_create(
       static_cast<int>(n), block, static_cast<int>(cache.rows),
-      cache.edges, cache.tile, inv_degree.data()));
+      cache.edges, cache.tile, inv_degree.data(), inv_sqrt_volume,
+      static_cast<unsigned int>(seed)));
     massive_umap_cuda_check(cuda ? 0 : 1);
     const std::array<std::string, 3> paths{
       offsets_path, indices_path, weights_path};
@@ -8103,8 +8678,31 @@ List massive_spectral_init_stream_cpp(std::string offsets_path,
     if (streamed_edges) {
       tail_ids = std::make_unique<GraphFile>(paths[1], sizes[1], "stream");
       tail_weights = std::make_unique<GraphFile>(paths[2], sizes[2], "stream");
-      tail_ids->reserve_stream_bytes(4 * cache.tile);
-      tail_weights->reserve_stream_bytes(4 * cache.tile);
+    }
+    if (has_checkpoint) {
+      resumed = spectral_basis_load(checkpoint_path, checkpoint_signature,
+        spectral_n_iter, values, basis_buffer, rng, cuda.get());
+      if (std::filesystem::exists(output) ||
+          std::filesystem::exists(output + ".part")) {
+        if (resumed != spectral_n_iter)
+          Rcpp::stop("Spectral output does not match its basis checkpoint.");
+        std::filesystem::remove(output);
+        std::filesystem::remove(output + ".part");
+      }
+    } else {
+      for (std::uint64_t first = 0; first < values;) {
+        const auto count = std::min<std::uint64_t>(basis_buffer.size(),
+          values - first);
+        for (std::uint64_t i = 0; i < count; ++i) basis_buffer[i] = normal(rng);
+        massive_umap_cuda_check(fastembedr_massive_spectral_cuda_basis(
+          cuda.get(), first, count, basis_buffer.data(), true));
+        first += count;
+        Rcpp::checkUserInterrupt();
+      }
+      const auto normalize = Clock::now();
+      massive_umap_cuda_check(fastembedr_massive_spectral_cuda_orthogonalize(
+        cuda.get(), false));
+      project_seconds += seconds_since(normalize);
     }
     cuda_prepare_seconds = seconds_since(started);
   }
@@ -8125,22 +8723,26 @@ List massive_spectral_init_stream_cpp(std::string offsets_path,
 #ifdef FASTEMBEDR_HAS_CUDA
     if (cuda) {
       massive_umap_cuda_check(fastembedr_massive_spectral_cuda_begin(
-        cuda.get(), input.data()));
+        cuda.get()));
       auto origin = cache.edges;
       for (auto first = cache.rows; first < n;) {
         const auto rows = graph.bounded_rows(first + 1, tile_rows, cache.tile);
         const auto end = graph.offset(first + rows);
         const auto bytes = checked_product(end - origin, 4);
+        void* ids = nullptr;
+        void* weights = nullptr;
+        massive_umap_cuda_check(fastembedr_massive_spectral_cuda_tile_buffers(
+          cuda.get(), &ids, &weights));
+        tail_ids->read_into(4 * origin, bytes, ids);
+        tail_weights->read_into(4 * origin, bytes, weights);
         massive_umap_cuda_check(fastembedr_massive_spectral_cuda_tile(
           cuda.get(), static_cast<int>(first), static_cast<int>(rows),
-          origin, end - origin, tail_ids->read(4 * origin, bytes),
-          tail_weights->read(4 * origin, bytes)));
+          origin, end - origin));
         first += rows;
         origin = end;
         Rcpp::checkUserInterrupt();
       }
-      massive_umap_cuda_check(fastembedr_massive_spectral_cuda_end(
-        cuda.get(), result.data()));
+      massive_umap_cuda_check(fastembedr_massive_spectral_cuda_end(cuda.get()));
       multiply_seconds += seconds_since(started);
       Rcpp::checkUserInterrupt();
       return;
@@ -8161,21 +8763,45 @@ List massive_spectral_init_stream_cpp(std::string offsets_path,
       });
     multiply_seconds += seconds_since(started);
   };
-  for (int iter = 0; iter < spectral_n_iter; ++iter) {
+  for (int iter = resumed; iter < spectral_n_iter; ++iter) {
     multiply(q, z);
+#ifdef FASTEMBEDR_HAS_CUDA
+    if (cuda) {
+      const auto started = Clock::now();
+      massive_umap_cuda_check(fastembedr_massive_spectral_cuda_orthogonalize(
+        cuda.get(), true));
+      project_seconds += seconds_since(started);
+      const int completed = iter + 1;
+      if (!checkpoint_signature.empty() &&
+          (completed % 5 == 0 || completed == spectral_n_iter)) {
+        const auto saving = Clock::now();
+        spectral_basis_save(checkpoint_path, checkpoint_signature, completed,
+                            values, basis_buffer, rng, cuda.get());
+        checkpoint_seconds += seconds_since(saving);
+      }
+      continue;
+    }
+#endif
     orthogonalize(z);
     q.swap(z);
   }
   multiply(q, z);
   const auto ritz_started = Clock::now();
   std::vector<double> projected(block * block, 0.0);
-  for (std::uint64_t row = 0; row < n; ++row) {
-    for (int a = 0; a < block; ++a) {
-      for (int b = a; b < block; ++b) {
-        projected[a * block + b] +=
-          q[row * block + a] * z[row * block + b];
-      }
-    }
+#ifdef FASTEMBEDR_HAS_CUDA
+  if (cuda) {
+    std::array<float, 81> matrix;
+    massive_umap_cuda_check(fastembedr_massive_spectral_cuda_ritz(
+      cuda.get(), matrix.data()));
+    std::copy_n(matrix.begin(), projected.size(), projected.begin());
+  } else
+#endif
+  {
+    for (std::uint64_t row = 0; row < n; ++row)
+      for (int a = 0; a < block; ++a)
+        for (int b = a; b < block; ++b)
+          projected[a * block + b] +=
+            q[row * block + a] * z[row * block + b];
   }
   for (int a = 0; a < block; ++a) {
     for (int b = a + 1; b < block; ++b) {
@@ -8184,28 +8810,49 @@ List massive_spectral_init_stream_cpp(std::string offsets_path,
   }
   std::vector<double> rotation;
   const auto order = spectral_stream_ritz(projected, rotation, block);
-  auto coordinate = [&](std::uint64_t row, int component) {
+  const auto basis_rows = [&](std::uint64_t first, std::uint64_t rows) {
+#ifdef FASTEMBEDR_HAS_CUDA
+    if (cuda) {
+      massive_umap_cuda_check(fastembedr_massive_spectral_cuda_basis(
+        cuda.get(), first * block, rows * block, basis_buffer.data(), false));
+      return static_cast<const double*>(basis_buffer.data());
+    }
+#else
+    (void)rows;
+#endif
+    return static_cast<const double*>(q.data() + first * block);
+  };
+  const auto coordinate = [&](const double* row, int component) {
     double value = 0.0;
     const int eigen_col = order[component];
-    for (int basis = 0; basis < block; ++basis) {
-      value += q[row * block + basis] *
-        rotation[basis * block + eigen_col];
-    }
+    for (int basis = 0; basis < block; ++basis)
+      value += row[basis] * rotation[basis * block + eigen_col];
     return value;
   };
   std::vector<double> mean(n_components, 0.0);
-  for (std::uint64_t row = 0; row < n; ++row) {
-    for (int col = 0; col < n_components; ++col) {
-      mean[col] += coordinate(row, col);
+  std::vector<double> minimum(n_components, std::numeric_limits<double>::max());
+  std::vector<double> maximum(n_components,
+    -std::numeric_limits<double>::max());
+  for (std::uint64_t first = 0; first < n;) {
+    const auto rows = std::min<std::uint64_t>(chunk_rows, n - first);
+    const auto* basis = basis_rows(first, rows);
+    for (std::uint64_t row = 0; row < rows; ++row) {
+      for (int col = 0; col < n_components; ++col) {
+        const auto value = coordinate(basis + row * block, col);
+        if (!std::isfinite(value)) Rcpp::stop("Spectral basis is nonfinite.");
+        mean[col] += value;
+        minimum[col] = std::min(minimum[col], value);
+        maximum[col] = std::max(maximum[col], value);
+      }
     }
+    first += rows;
+    Rcpp::checkUserInterrupt();
   }
-  for (double& value : mean) value /= static_cast<double>(n);
   double max_abs = 0.0;
-  for (std::uint64_t row = 0; row < n; ++row) {
-    for (int col = 0; col < n_components; ++col) {
-      max_abs = std::max(max_abs,
-        std::abs(coordinate(row, col) - mean[col]));
-    }
+  for (int col = 0; col < n_components; ++col) {
+    mean[col] /= static_cast<double>(n);
+    max_abs = std::max({max_abs, maximum[col] - mean[col],
+      mean[col] - minimum[col]});
   }
   if (!std::isfinite(max_abs) || max_abs <= 0.0) {
     Rcpp::stop("Streamed spectral initialization collapsed.");
@@ -8218,9 +8865,10 @@ List massive_spectral_init_stream_cpp(std::string offsets_path,
   const double scale = 10.0 / max_abs;
   for (std::uint64_t first = 0; first < n;) {
     const auto rows = std::min<std::uint64_t>(chunk_rows, n - first);
+    const auto* basis = basis_rows(first, rows);
     for (std::uint64_t local = 0; local < rows; ++local) {
       for (int col = 0; col < n_components; ++col) {
-        const double value = (coordinate(first + local, col) -
+        const double value = (coordinate(basis + local * block, col) -
           mean[col]) * scale + jitter(rng);
         if (!std::isfinite(value) ||
             std::abs(value) > std::numeric_limits<float>::max()) {
@@ -8243,6 +8891,9 @@ List massive_spectral_init_stream_cpp(std::string offsets_path,
     Rcpp::Named("ritz_projection") = ritz_seconds,
     Rcpp::Named("layout_write") = seconds_since(write_started));
   if (use_cuda) stage_seconds.push_back(cuda_prepare_seconds, "cuda_prepare");
+  if (!checkpoint_signature.empty())
+    stage_seconds.push_back(checkpoint_seconds, "checkpoint_write");
+  const auto graph_passes = spectral_n_iter - resumed + 2;
   return List::create(
     Rcpp::Named("backend_used") = (use_metal ? "native_metal_mapped_spectral" :
       streamed_edges ? "native_cuda_partially_cached_spectral" :
@@ -8250,13 +8901,16 @@ List massive_spectral_init_stream_cpp(std::string offsets_path,
     Rcpp::Named("n_vertices") = static_cast<double>(n),
     Rcpp::Named("dimensions") = n_components,
     Rcpp::Named("iterations") = spectral_n_iter,
-    Rcpp::Named("graph_passes") = spectral_n_iter + 2,
+    Rcpp::Named("resumed_iterations") = resumed,
+    Rcpp::Named("graph_passes") = graph_passes,
     Rcpp::Named("cpu_graph_passes") = use_metal ? 1 :
-      streamed_edges ? 1 : use_cuda ? 2 : spectral_n_iter + 2,
+      streamed_edges ? 1 : use_cuda ? 2 : graph_passes,
     Rcpp::Named("cpu_graph_workers") = workers,
     Rcpp::Named("graph_access") = use_metal ? "read_only_mmap" :
       streamed_edges ? "device_cached_and_streamed" :
       use_cuda ? "device_cached" : "stream",
+    Rcpp::Named("basis_residency") = use_cuda ? "cuda" : "host",
+    Rcpp::Named("cuda_streaming_slots") = streamed_edges ? 2 : 0,
     Rcpp::Named("multiply_precision") = use_metal || use_cuda ?
       "float32" : "float64",
     Rcpp::Named("cuda_workspace_estimate_bytes") = cuda_device_bytes,

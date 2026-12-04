@@ -5,21 +5,32 @@
 #include <cstdint>
 
 constexpr std::size_t kSpectralTransferValues = 1024 * 1024;
+constexpr std::size_t kSpectralBlasWorkspace = 4 * 1024 * 1024;
 
 extern "C" void fastembedr_massive_spectral_cuda_destroy(void* context);
 extern "C" void* fastembedr_massive_spectral_cuda_create(
     int vertices, int block, int cached_rows, std::uint64_t cached_edges,
-    std::uint64_t tile_edges, const double* inv_degree);
+    std::uint64_t tile_edges, const double* inv_degree, double inv_sqrt_volume,
+    unsigned int seed);
 extern "C" int fastembedr_massive_spectral_cuda_upload(
     void* context, int field, std::size_t offset, std::size_t bytes,
     const void* values);
-extern "C" int fastembedr_massive_spectral_cuda_begin(
-    void* context, const double* input);
+extern "C" int fastembedr_massive_spectral_cuda_basis(
+    void* context, std::size_t first, std::size_t count, double* values,
+    bool upload);
+extern "C" unsigned int fastembedr_massive_spectral_cuda_repairs(
+    void* context, const unsigned int* restore = nullptr);
+extern "C" int fastembedr_massive_spectral_cuda_begin(void* context);
+extern "C" int fastembedr_massive_spectral_cuda_tile_buffers(
+    void* context, void** neighbors, void** weights);
 extern "C" int fastembedr_massive_spectral_cuda_tile(
     void* context, int first, int rows, std::uint64_t edge_origin,
-    std::uint64_t edges, const void* neighbors, const void* weights);
-extern "C" int fastembedr_massive_spectral_cuda_end(
-    void* context, double* output);
+    std::uint64_t edges);
+extern "C" int fastembedr_massive_spectral_cuda_end(void* context);
+extern "C" int fastembedr_massive_spectral_cuda_orthogonalize(
+    void* context, bool advance);
+extern "C" int fastembedr_massive_spectral_cuda_ritz(
+    void* context, float* matrix);
 
 extern "C" void* fastembedr_massive_umap_cuda_create(
     int vertices, int dimensions, int edge_capacity,

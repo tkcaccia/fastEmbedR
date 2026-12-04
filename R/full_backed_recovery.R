@@ -94,7 +94,8 @@ full_backed_umap_graph_stage <- function(neighbors, paths,
     if (is.null(state)) return(list(
         object = massive_umap_fuzzy_graph(neighbors,
             output = paths$graph, memory_limit = memory_limit,
-            sort_method = "bucketed", consume_knn = !keep_knn),
+            sort_method = "bucketed", consume_knn = !keep_knn,
+            n.cores = workers),
         seconds = proc.time()[[3L]] - started, state = NULL))
     membership_files <- c(neighbors$indices_path,
         paste0(paths$knn, ".weights.f32"))
@@ -174,11 +175,17 @@ full_backed_init_stage <- function(data, init, paths, dimensions,
         paths$spectral
     } else c(paths$pca, paste0(paths$pca, ".manifest.rds"),
         sub("\\.f32$", ".init.f32", paths$pca))
+    basis <- if (is.null(init) && !tsne && backend == "cuda" &&
+        !is.null(state)) paste0(paths$spectral, ".basis.chk") else character()
     saved <- full_backed_checkpoint_get(state, "init", files)
-    if (!is.null(saved)) return(list(object = saved$object,
-        seconds = saved$seconds, state = state))
+    if (!is.null(saved)) {
+        if (length(basis)) unlink(c(basis, paste0(basis, ".tmp")))
+        return(list(object = saved$object,
+            seconds = saved$seconds, state = state))
+    }
     generated <- if (tsne) paths$pca else paths$spectral
-    if (is.null(init) && file.exists(generated)) stop(
+    if (is.null(init) && file.exists(generated) &&
+        !any(file.exists(basis))) stop(
         "Completed one-call initialization lacks a stage checkpoint.",
         call. = FALSE)
     if (is.null(init) && !tsne &&
@@ -197,6 +204,7 @@ full_backed_init_stage <- function(data, init, paths, dimensions,
     seconds <- proc.time()[[3L]] - started
     state <- full_backed_checkpoint_stage(state, "init",
         prepared, files, seconds)
+    if (length(basis)) unlink(c(basis, paste0(basis, ".tmp")))
     list(object = prepared, seconds = seconds, state = state)
 }
 

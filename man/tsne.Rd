@@ -170,7 +170,11 @@ large fixed-reference transforms.}
 \item{massive}{\code{"off"} (default), experimental \code{"landmark"}, or
 \code{"out_of_core_graph"} for a prepared t-SNE affinity graph. When
 omitted, a prepared file-backed graph selects full-graph mode; a
-file-backed matrix selects a full fit unless landmarks are supplied.}
+file-backed matrix selects a full fit unless landmarks are supplied.
+A saved KNN graph with 30 neighbors per row can also be supplied directly
+with \code{perplexity = 30} and file-backed \code{Y_init} for a fresh 2D fit on
+one CUDA or Metal device. In that case, the optimizer uses only the
+neighbor IDs because the conditional weights are uniform.}
 
 \item{output}{New \code{.f32} path for experimental file-backed coordinates.
 A one-call full fit also writes KNN, affinity, and PCA initialization

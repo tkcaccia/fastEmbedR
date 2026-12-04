@@ -13,7 +13,8 @@ massive_umap_fuzzy_graph(
   resume = FALSE,
   checkpoint_every = 100L,
   sort_method = c("global", "bucketed"),
-  consume_knn = FALSE
+  consume_knn = FALSE,
+  n.cores = NULL
 )
 }
 \arguments{
@@ -40,6 +41,9 @@ omitted, uses \code{options(memory_limit = ...)}, or detected available RAM.}
 \item{consume_knn}{Explicitly delete package-built KNN files after
 bucket staging. The KNN graph cannot then be reused or resumed;
 rebuilding it is required if later graph construction fails.}
+
+\item{n.cores}{CPU worker limit for bucketed membership calculation.
+Defaults to \code{options(n.cores = ...)}, then one worker.}
 }
 \value{
 An experimental symmetric \code{fastEmbedR_massive_graph} descriptor.
@@ -48,9 +52,10 @@ An experimental symmetric \code{fastEmbedR_massive_graph} descriptor.
 Externally sorts directed membership pairs in bounded native buffers,
 applies fuzzy union, and writes a symmetric weighted CSR graph and a
 content-hashed manifest. With \code{sort_method = "bucketed"}, distances
-from a KNN graph are converted to memberships while routing pairs into
-bounded vertex buckets; no directed weight file is written. The bucketed
-path does not yet support checkpoints. Both sorts are CPU-only.
+from a KNN graph are converted to memberships in parallel. The bucketed
+path merges outgoing and incoming neighbors in bounded row blocks and
+uses temporary files. Only the global sort supports checkpoints.
+Both sorts are CPU-only.
 Use \code{\link[=massive_fuzzy_graph]{massive_fuzzy_graph()}} after a restart.
 }
 \keyword{internal}

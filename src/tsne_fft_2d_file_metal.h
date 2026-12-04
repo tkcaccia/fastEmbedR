@@ -157,8 +157,8 @@ struct MetalTsne2dFileWorkspace {
                      id<MTLBuffer> row_ptr, id<MTLBuffer> col,
                      id<MTLBuffer> prob, std::uint32_t first,
                      std::uint32_t count, std::uint64_t edge_base,
-                     const OpenTsneMetalParams& params) {
-    const std::uint32_t index_base = 1u;
+                     const OpenTsneMetalParams& params,
+                     std::uint32_t index_base = 1u) {
     id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
     [encoder setComputePipelineState:state.opentsne_fft_epoch_pipeline];
     NSUInteger slot = 0u;
@@ -262,7 +262,7 @@ List run_metal_tsne_2d_file(
     const std::string& output_path, int start_iter,
     const std::string& state_path, int checkpoint_every,
     SEXP checkpoint_callback, std::uint64_t resident_buffer_cap,
-    std::uint64_t working_set_cap) {
+    std::uint64_t working_set_cap, bool direct = false) {
   MetalTsne2dFileWorkspace work(state, initial, n,
                                 resident_buffer_cap);
   const auto layout_bytes = initial.size() * sizeof(float);
@@ -282,6 +282,17 @@ List run_metal_tsne_2d_file(
   std::unique_ptr<MetalTsne2dFileTiles> tiles;
   if (stream != nullptr) tiles.reset(new MetalTsne2dFileTiles(
     work.owned, *stream, static_cast<std::uint32_t>(n)));
+  MetalTsne3dBuffers compact_owned(state.device, resident_buffer_cap);
+  id<MTLBuffer> compact_force = nil;
+  id<MTLComputePipelineState> compact_pipeline = nil;
+  if (direct) {
+    compact_force = compact_owned.make(layout_bytes);
+    compact_pipeline = [make_pipeline(state, "opentsne_compact_attraction")
+      autorelease];
+    if (compact_pipeline.threadExecutionWidth != 32 ||
+        compact_pipeline.maxTotalThreadsPerThreadgroup < 256)
+      Rcpp::stop("Compact Metal attraction requires 32-lane SIMD groups.");
+  }
   const auto started = std::chrono::steady_clock::now();
   for (int iter = start_iter; iter < early_iter + normal_iter; ++iter) {
     id<MTLCommandBuffer> command = [state.queue commandBuffer];
@@ -300,7 +311,26 @@ List run_metal_tsne_2d_file(
       static_cast<float>(std::isfinite(max_step_norm) ?
                          max_step_norm : FLT_MAX), 1.0f
     };
-    if (stream == nullptr) {
+    if (direct) {
+      id<MTLBlitCommandEncoder> clear = [command blitCommandEncoder];
+      [clear fillBuffer:compact_force range:NSMakeRange(0, layout_bytes) value:0];
+      [clear endEncoding];
+      id<MTLComputeCommandEncoder> scatter = [command computeCommandEncoder];
+      [scatter setComputePipelineState:compact_pipeline];
+      [scatter setBuffer:col offset:0 atIndex:0];
+      [scatter setBuffer:work.current offset:0 atIndex:1];
+      [scatter setBuffer:compact_force offset:0 atIndex:2];
+      const auto rows = static_cast<std::uint32_t>(n);
+      const auto mass = static_cast<float>(phase_exag /
+        (2.0 * n * kTsneCompactDegree));
+      [scatter setBytes:&rows length:sizeof(rows) atIndex:3];
+      [scatter setBytes:&mass length:sizeof(mass) atIndex:4];
+      [scatter dispatchThreadgroups:MTLSizeMake((rows + 7u) / 8u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [scatter endEncoding];
+      work.encode_update(command, compact_force, col, col, 0u, n, 0u,
+        params, 2u);
+    } else if (stream == nullptr) {
       work.encode_update(command, row_ptr, col, prob, 0u,
                          n, 0u, params);
     } else {
@@ -349,12 +379,13 @@ List run_metal_tsne_2d_file(
   // All explicitly allocated buffers coexist through the last iteration.
   // Mapped graph buffers belong to the caller; streamed tiles are in owned.
   const auto owned_peak = work.owned.allocated_bytes() +
-    row_ptr.allocatedSize + col.allocatedSize + prob.allocatedSize;
+    row_ptr.allocatedSize + col.allocatedSize + prob.allocatedSize +
+    compact_owned.allocated_bytes();
   const double elapsed = std::chrono::duration<double>(
     std::chrono::steady_clock::now() - started).count();
   return List::create(
-    Rcpp::Named("backend_used") = stream == nullptr ?
-      "native_metal_fft_graph_mmap" :
+    Rcpp::Named("backend_used") = direct ? "native_metal_fft_compact_resident_ids" :
+      stream == nullptr ? "native_metal_fft_graph_mmap" :
       "native_metal_fft_graph_stream",
     Rcpp::Named("repulsion") = "fft_grid_2d_metal",
     Rcpp::Named("metal_allocated_bytes_observed") =

@@ -9,6 +9,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cfloat>
 #include <climits>
@@ -28,6 +29,7 @@
 #include <vector>
 
 #include <cuda_runtime.h>
+#include <cublas_v2.h>
 #include <cufft.h>
 #include <math_constants.h>
 #ifdef FASTEMBEDR_HAS_NCCL
@@ -44,6 +46,7 @@
 
 #include "pca_cuda_rsvd.cuh"
 #include "massive_umap_cuda.h"
+#include "tsne_compact_ids.h"
 #include "umap_csr_cache.h"
 
 #ifdef FASTEMBEDR_HAS_RAFT
@@ -2618,7 +2621,7 @@ __global__ void massive_tsne_attractive_3d_kernel(
   }
 }
 
-template <int dimensions>
+template <int dimensions, bool symmetric = false>
 __global__ void massive_tsne_attractive_rows_kernel(
     const int* row_ends, const int* indices, const float* weights,
     const float* current, float* gradient, int first, int rows,
@@ -2644,6 +2647,7 @@ __global__ void massive_tsne_attractive_rows_kernel(
     const auto bits = __float_as_uint(weight);
     const bool bad_weight = bits > 0x3f800000u && bits != 0x80000000u;
     if (target < 1 || target > vertices || target == first + row + 1 ||
+        (symmetric && target < first + row + 1) ||
         (edge > begin && target <= indices[edge - 1]) || bad_weight) {
       atomicOr(invalid, 1u);
       continue;
@@ -2661,6 +2665,12 @@ __global__ void massive_tsne_attractive_rows_kernel(
     total[0] += factor * dx;
     total[1] += factor * dy;
     if constexpr (dimensions == 3) total[2] += factor * dz;
+    if constexpr (symmetric) {
+      atomicAdd(gradient + to, -factor * dx);
+      atomicAdd(gradient + to + 1, -factor * dy);
+      if constexpr (dimensions == 3)
+        atomicAdd(gradient + to + 2, -factor * dz);
+    }
   }
   for (int step = lanes / 2; step > 0; step /= 2) {
     for (int axis = 0; axis < dimensions; ++axis) {
@@ -2669,7 +2679,8 @@ __global__ void massive_tsne_attractive_rows_kernel(
   }
   if (lane == 0 && begin != end) {
     for (int axis = 0; axis < dimensions; ++axis) {
-      gradient[from + axis] += total[axis];
+      if constexpr (symmetric) atomicAdd(gradient + from + axis, total[axis]);
+      else gradient[from + axis] += total[axis];
     }
   }
 }
@@ -6313,25 +6324,53 @@ extern "C" int fastembedr_cuda_umap_optimize_coo(const int* heads,
   return 0;
 }
 
-// Keep whole cached rows and reuse a single slot for the streamed rows.
-// Both regions apply the same weighted operator to the same basis.
+// Keep the basis on the device and double-buffer complete streamed CSR rows.
 struct MassiveSpectralCudaContext {
-  // Release all initializer VRAM before admitting the optimizer cache.
   CudaWorkspace workspace{false};
-  int vertices = 0;
-  int block = 0;
-  int cached_rows = 0;
-  int next_row = 0;
-  std::uint64_t cached_edges = 0;
-  std::uint64_t tile_edges = 0;
+  int vertices = 0, block = 0, cached_rows = 0, next_row = 0;
+  unsigned int seed = 0, repairs = 0;
+  std::uint64_t cached_edges = 0, tile_edges = 0, next_edge = 0;
   std::uint64_t* offsets = nullptr;
   std::uint32_t* neighbors = nullptr;
   float* weights = nullptr;
   float* inv_degree = nullptr;
+  float* trivial = nullptr;
   float* input = nullptr;
   float* output = nullptr;
+  float* small = nullptr;
+  cudaStream_t compute = nullptr, transfer = nullptr;
+  cublasHandle_t blas = nullptr;
+  struct Tile {
+    void* neighbors = nullptr;
+    void* weights = nullptr;
+    cudaEvent_t copied = nullptr, done = nullptr;
+    bool used = false;
+  };
+  Tile tiles[2];
+  int slot = 0;
   std::vector<float> staging;
+
+  ~MassiveSpectralCudaContext() {
+    if (transfer) cudaStreamSynchronize(transfer);
+    if (compute) cudaStreamSynchronize(compute);
+    for (auto& tile : tiles) {
+      if (tile.done) cudaEventDestroy(tile.done);
+      if (tile.copied) cudaEventDestroy(tile.copied);
+      if (tile.weights) cudaFreeHost(tile.weights);
+      if (tile.neighbors) cudaFreeHost(tile.neighbors);
+    }
+    if (blas) cublasDestroy(blas);
+    if (transfer) cudaStreamDestroy(transfer);
+    if (compute) cudaStreamDestroy(compute);
+  }
 };
+
+static int spectral_blas(cublasStatus_t status, const char* where) {
+  if (status == CUBLAS_STATUS_SUCCESS) return 0;
+  set_embedding_error(std::string(where) + ": cuBLAS status " +
+    std::to_string(static_cast<int>(status)));
+  return 1;
+}
 
 __global__ void massive_spectral_cuda_multiply_kernel(
     int vertices, int block, int first, int rows, std::uint64_t edge_origin,
@@ -6356,28 +6395,73 @@ __global__ void massive_spectral_cuda_multiply_kernel(
     }
     const auto neighbor = static_cast<std::size_t>(target - 1);
     const float scaled = weights[index] * inv_degree[neighbor];
-    for (int col = 0; col < block; ++col) {
+    for (int col = 0; col < block; ++col)
       sums[col] += scaled * input[neighbor * block + col];
-    }
   }
-  for (int col = 0; col < block; ++col) {
+  for (int col = 0; col < block; ++col)
     output[row * block + col] = valid ?
       inv_degree[row] * sums[col] : CUDART_NAN_F;
+}
+
+__global__ void spectral_cuda_trivial(float* output, const float* inverse,
+                                      int rows, float scale) {
+  const auto row = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+    threadIdx.x;
+  if (row < static_cast<std::size_t>(rows))
+    output[row] = inverse[row] > 0.0f ? scale / inverse[row] : 0.0f;
+}
+
+__global__ void spectral_cuda_project(float* basis, const float* trivial,
+    const float* dots, int rows, int block) {
+  const auto row = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+    threadIdx.x;
+  if (row >= static_cast<std::size_t>(rows)) return;
+  for (int col = 0; col < block; ++col)
+    basis[row * block + col] -= trivial[row] * dots[col];
+}
+
+__global__ void spectral_cuda_basis_transform(float* basis,
+    const float* inverse, int rows, int block) {
+  const auto row = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+    threadIdx.x;
+  if (row >= static_cast<std::size_t>(rows)) return;
+  float values[9];
+  for (int col = 0; col < block; ++col) values[col] = basis[row * block + col];
+  for (int col = 0; col < block; ++col) {
+    float value = 0.0f;
+    for (int i = 0; i <= col; ++i)
+      value += values[i] * inverse[i * block + col];
+    basis[row * block + col] = value;
   }
+}
+
+__global__ void spectral_cuda_repair(float* basis, int rows, int block,
+                                     int col, unsigned int seed) {
+  const auto row = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+    threadIdx.x;
+  if (row >= static_cast<std::size_t>(rows)) return;
+  const float u = (static_cast<float>(mix_uint(
+    static_cast<unsigned int>(row) ^ seed) >> 8) + 0.5f) * 0x1p-24f;
+  const float v = (static_cast<float>(mix_uint(
+    static_cast<unsigned int>(row) ^ (seed + 0x9e3779b9u)) >> 8) + 0.5f) *
+    0x1p-24f;
+  basis[row * block + col] = sqrtf(-2.0f * logf(u)) * cosf(6.28318531f * v);
 }
 
 extern "C" void fastembedr_massive_spectral_cuda_destroy(void* raw) {
   delete static_cast<MassiveSpectralCudaContext*>(raw);
 }
 
-static int spectral_upload_values(MassiveSpectralCudaContext& ctx,
+static int spectral_cuda_copy_to(MassiveSpectralCudaContext& ctx,
     float* device, const double* source, std::size_t values) {
   for (std::size_t first = 0; first < values;) {
     const auto count = std::min(ctx.staging.size(), values - first);
     std::copy_n(source + first, count, ctx.staging.begin());
-    if (check_cuda(cudaMemcpy(device + first, ctx.staging.data(),
-          count * sizeof(float), cudaMemcpyHostToDevice),
-        "cudaMemcpy(spectral upload)")) return 1;
+    if (check_cuda(cudaMemcpyAsync(device + first, ctx.staging.data(),
+          count * sizeof(float), cudaMemcpyHostToDevice, ctx.compute),
+        "CUDA spectral basis upload") ||
+        check_cuda(cudaStreamSynchronize(ctx.compute),
+          "CUDA spectral upload completion")) return 1;
     first += count;
   }
   return 0;
@@ -6385,41 +6469,82 @@ static int spectral_upload_values(MassiveSpectralCudaContext& ctx,
 
 extern "C" void* fastembedr_massive_spectral_cuda_create(
     int vertices, int block, int cached_rows, std::uint64_t cached_edges,
-    std::uint64_t tile_edges, const double* inv_degree) {
+    std::uint64_t tile_edges, const double* inv_degree, double inv_sqrt_volume,
+    unsigned int seed) {
   embedding_last_error.clear();
-  const auto edges = cached_edges + tile_edges;
-  if (vertices < 2 || block < 2 || block > 9 || edges == 0 ||
-      edges < cached_edges || edges > SIZE_MAX / 16u ||
-      cached_rows < 0 || cached_rows > vertices ||
-      (cached_rows < vertices && tile_edges == 0) || inv_degree == nullptr) {
+  if (vertices < 2 || block < 2 || block > 9 || cached_rows < 0 ||
+      cached_rows > vertices || (cached_rows < vertices && tile_edges == 0) ||
+      cached_edges > SIZE_MAX / 8 || tile_edges > SIZE_MAX / 16 ||
+      cached_edges + 2 * tile_edges > SIZE_MAX / 16 || inv_degree == nullptr) {
     set_embedding_error("invalid file-backed CUDA spectral dimensions");
     return nullptr;
   }
+  const auto edges = cached_edges + 2 * tile_edges;
+  if (!edges) return nullptr;
   auto ctx = std::make_unique<MassiveSpectralCudaContext>();
   ctx->vertices = vertices;
   ctx->block = block;
   ctx->cached_rows = cached_rows;
   ctx->cached_edges = cached_edges;
   ctx->tile_edges = tile_edges;
+  ctx->seed = seed;
   const auto rows = static_cast<std::size_t>(vertices);
   const auto values = rows * block;
   const auto bytes = align_bytes((rows + 1) * sizeof(std::uint64_t)) +
     align_bytes(edges * sizeof(std::uint32_t)) +
-    align_bytes(edges * sizeof(float)) + align_bytes(rows * sizeof(float)) +
-    2 * align_bytes(values * sizeof(float));
+    align_bytes(edges * sizeof(float)) +
+    2 * align_bytes(rows * sizeof(float)) +
+    2 * align_bytes(values * sizeof(float)) +
+    align_bytes(81 * sizeof(float)) + kSpectralBlasWorkspace;
   if (check_embedding_memory_available(bytes, "CUDA spectral graph cache",
         64u * 1024u * 1024u) ||
-      ctx->workspace.init(bytes, "file-backed spectral")) return nullptr;
+      ctx->workspace.init(bytes, "file-backed spectral") ||
+      check_cuda(cudaStreamCreateWithFlags(&ctx->compute,
+        cudaStreamNonBlocking), "CUDA spectral compute stream") ||
+      spectral_blas(cublasCreate(&ctx->blas), "CUDA spectral cuBLAS") ||
+      spectral_blas(cublasSetStream(ctx->blas, ctx->compute),
+        "CUDA spectral cuBLAS stream") ||
+      spectral_blas(cublasSetMathMode(ctx->blas, CUBLAS_PEDANTIC_MATH),
+        "CUDA spectral cuBLAS precision")) return nullptr;
+
   ctx->offsets = ctx->workspace.alloc<std::uint64_t>(rows + 1, "CSR offsets");
   ctx->neighbors = ctx->workspace.alloc<std::uint32_t>(edges, "CSR neighbors");
   ctx->weights = ctx->workspace.alloc<float>(edges, "CSR weights");
   ctx->inv_degree = ctx->workspace.alloc<float>(rows, "inverse degrees");
+  ctx->trivial = ctx->workspace.alloc<float>(rows, "spectral trivial vector");
   ctx->input = ctx->workspace.alloc<float>(values, "spectral input");
   ctx->output = ctx->workspace.alloc<float>(values, "spectral output");
-  if (!ctx->offsets || !ctx->neighbors || !ctx->weights ||
-      !ctx->inv_degree || !ctx->input || !ctx->output) return nullptr;
+  ctx->small = ctx->workspace.alloc<float>(81, "spectral small matrix");
+  auto* blas_workspace = ctx->workspace.alloc<char>(
+    kSpectralBlasWorkspace, "spectral cuBLAS workspace");
+  if (!ctx->offsets || !ctx->neighbors || !ctx->weights || !ctx->inv_degree ||
+      !ctx->trivial || !ctx->input || !ctx->output || !ctx->small ||
+      !blas_workspace || spectral_blas(cublasSetWorkspace(ctx->blas,
+        blas_workspace, kSpectralBlasWorkspace), "CUDA spectral workspace"))
+    return nullptr;
+  if (tile_edges) {
+    if (check_cuda(cudaStreamCreateWithFlags(&ctx->transfer,
+          cudaStreamNonBlocking), "CUDA spectral transfer stream"))
+      return nullptr;
+    for (auto& tile : ctx->tiles) {
+      if (check_cuda(cudaHostAlloc(&tile.neighbors, 4 * tile_edges,
+            cudaHostAllocDefault), "CUDA spectral pinned indices") ||
+          check_cuda(cudaHostAlloc(&tile.weights, 4 * tile_edges,
+            cudaHostAllocDefault), "CUDA spectral pinned weights") ||
+          check_cuda(cudaEventCreateWithFlags(&tile.copied,
+            cudaEventDisableTiming), "CUDA spectral transfer event") ||
+          check_cuda(cudaEventCreateWithFlags(&tile.done,
+            cudaEventDisableTiming), "CUDA spectral row completion"))
+        return nullptr;
+    }
+  }
   ctx->staging.resize(std::min(values, kSpectralTransferValues));
-  if (spectral_upload_values(*ctx, ctx->inv_degree, inv_degree, rows))
+  if (spectral_cuda_copy_to(*ctx, ctx->inv_degree, inv_degree, rows))
+    return nullptr;
+  spectral_cuda_trivial<<<(vertices - 1) / 256 + 1, 256, 0, ctx->compute>>>(
+    ctx->trivial, ctx->inv_degree, vertices,
+    static_cast<float>(inv_sqrt_volume));
+  if (check_cuda(cudaGetLastError(), "CUDA spectral trivial vector"))
     return nullptr;
   return ctx.release();
 }
@@ -6427,82 +6552,213 @@ extern "C" void* fastembedr_massive_spectral_cuda_create(
 extern "C" int fastembedr_massive_spectral_cuda_upload(
     void* raw, int field, std::size_t offset, std::size_t bytes,
     const void* values) {
-  auto* ctx = static_cast<MassiveSpectralCudaContext*>(raw);
-  if (ctx == nullptr || field < 0 || field > 2 || values == nullptr) {
-    set_embedding_error("invalid file-backed CUDA spectral upload");
-    return 1;
-  }
-  void* arrays[] = {ctx->offsets, ctx->neighbors, ctx->weights};
+  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+  void* arrays[] = {ctx.offsets, ctx.neighbors, ctx.weights};
   const std::size_t sizes[] = {
-    (static_cast<std::size_t>(ctx->vertices) + 1) * sizeof(std::uint64_t),
-    ctx->cached_edges * sizeof(std::uint32_t),
-    ctx->cached_edges * sizeof(float)};
-  if (offset > sizes[field] || bytes > sizes[field] - offset) {
+    (static_cast<std::size_t>(ctx.vertices) + 1) * sizeof(std::uint64_t),
+    ctx.cached_edges * sizeof(std::uint32_t),
+    ctx.cached_edges * sizeof(float)};
+  if (field < 0 || field > 2 || !values ||
+      offset > sizes[field] || bytes > sizes[field] - offset) {
     set_embedding_error("CUDA spectral graph upload exceeds its extent");
     return 1;
   }
-  return check_cuda(cudaMemcpy(static_cast<char*>(arrays[field]) + offset,
-    values, bytes, cudaMemcpyHostToDevice), "cudaMemcpy(spectral CSR upload)");
+  return check_cuda(cudaMemcpyAsync(static_cast<char*>(arrays[field]) + offset,
+    values, bytes, cudaMemcpyHostToDevice, ctx.compute),
+    "CUDA spectral cached CSR upload") ||
+    check_cuda(cudaStreamSynchronize(ctx.compute),
+      "CUDA spectral cached CSR upload completion");
+}
+
+extern "C" int fastembedr_massive_spectral_cuda_basis(
+    void* raw, std::size_t first, std::size_t count, double* values,
+    bool upload) {
+  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+  const auto size = static_cast<std::size_t>(ctx.vertices) * ctx.block;
+  if (first > size || count > size - first || !values) {
+    set_embedding_error("CUDA spectral basis block exceeds its extent");
+    return 1;
+  }
+  if (upload)
+    return spectral_cuda_copy_to(ctx, ctx.input + first, values, count);
+  for (std::size_t pos = 0; pos < count;) {
+    const auto n = std::min(ctx.staging.size(), count - pos);
+    if (check_cuda(cudaMemcpyAsync(ctx.staging.data(), ctx.input + first + pos,
+          n * sizeof(float), cudaMemcpyDeviceToHost, ctx.compute),
+        "CUDA spectral final basis block") ||
+        check_cuda(cudaStreamSynchronize(ctx.compute),
+          "CUDA spectral final basis completion")) return 1;
+    std::copy_n(ctx.staging.data(), n, values + pos);
+    pos += n;
+  }
+  return 0;
 }
 
 static int spectral_cuda_rows(const MassiveSpectralCudaContext& ctx,
     int first, int rows, std::uint64_t origin, std::uint64_t edges,
     std::uint64_t slot) {
-  massive_spectral_cuda_multiply_kernel<<<(rows - 1) / 256 + 1, 256>>>(
+  massive_spectral_cuda_multiply_kernel<<<
+    (rows - 1) / 256 + 1, 256, 0, ctx.compute>>>(
     ctx.vertices, ctx.block, first, rows, origin, edges, ctx.offsets,
     ctx.neighbors + slot, ctx.weights + slot, ctx.inv_degree,
     ctx.input, ctx.output);
   return check_cuda(cudaGetLastError(), "CUDA spectral multiply launch");
 }
 
-extern "C" int fastembedr_massive_spectral_cuda_begin(
-    void* raw, const double* input) {
+extern "C" int fastembedr_massive_spectral_cuda_begin(void* raw) {
   auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
-  const auto values = static_cast<std::size_t>(ctx.vertices) * ctx.block;
-  if (spectral_upload_values(ctx, ctx.input, input, values)) return 1;
   ctx.next_row = ctx.cached_rows;
+  ctx.next_edge = ctx.cached_edges;
   return ctx.cached_rows ? spectral_cuda_rows(ctx, 0, ctx.cached_rows,
     0, ctx.cached_edges, 0) : 0;
 }
 
-extern "C" int fastembedr_massive_spectral_cuda_tile(
-    void* raw, int first, int rows, std::uint64_t origin,
-    std::uint64_t edges, const void* neighbors, const void* weights) {
+extern "C" int fastembedr_massive_spectral_cuda_tile_buffers(
+    void* raw, void** neighbors, void** weights) {
   auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
-  if (first != ctx.next_row || rows < 1 || first > ctx.vertices - rows ||
-      edges > ctx.tile_edges || origin < ctx.cached_edges ||
-      !neighbors || !weights) {
-    set_embedding_error("invalid CUDA spectral tile");
-    return 1;
-  }
-  const auto start = ctx.cached_edges;
-  if (edges && (check_cuda(cudaMemcpy(ctx.neighbors + start, neighbors,
-        edges * sizeof(std::uint32_t), cudaMemcpyHostToDevice),
-      "cudaMemcpy(spectral tile neighbors)") ||
-      check_cuda(cudaMemcpy(ctx.weights + start, weights,
-        edges * sizeof(float), cudaMemcpyHostToDevice),
-      "cudaMemcpy(spectral tile weights)"))) return 1;
-  if (spectral_cuda_rows(ctx, first, rows, origin, edges, start)) return 1;
-  ctx.next_row = first + rows;
+  auto& tile = ctx.tiles[ctx.slot];
+  if (tile.used && check_cuda(cudaEventSynchronize(tile.done),
+        "CUDA spectral tile reuse")) return 1;
+  *neighbors = tile.neighbors;
+  *weights = tile.weights;
   return 0;
 }
 
-extern "C" int fastembedr_massive_spectral_cuda_end(void* raw, double* output) {
+extern "C" int fastembedr_massive_spectral_cuda_tile(
+    void* raw, int first, int rows, std::uint64_t origin,
+    std::uint64_t edges) {
+  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+  auto& tile = ctx.tiles[ctx.slot];
+  if (first != ctx.next_row || rows < 1 || first > ctx.vertices - rows ||
+      edges > ctx.tile_edges || origin != ctx.next_edge || !tile.neighbors) {
+    set_embedding_error("invalid CUDA spectral tile");
+    return 1;
+  }
+  const auto start = ctx.cached_edges + ctx.slot * ctx.tile_edges;
+  if (check_cuda(cudaMemcpyAsync(ctx.neighbors + start, tile.neighbors,
+        edges * sizeof(std::uint32_t), cudaMemcpyHostToDevice, ctx.transfer),
+      "CUDA spectral tile neighbors") ||
+      check_cuda(cudaMemcpyAsync(ctx.weights + start, tile.weights,
+        edges * sizeof(float), cudaMemcpyHostToDevice, ctx.transfer),
+      "CUDA spectral tile weights") ||
+      check_cuda(cudaEventRecord(tile.copied, ctx.transfer),
+        "CUDA spectral tile copy event") ||
+      check_cuda(cudaStreamWaitEvent(ctx.compute, tile.copied, 0),
+        "CUDA spectral wait for tile copy") ||
+      spectral_cuda_rows(ctx, first, rows, origin, edges, start) ||
+      check_cuda(cudaEventRecord(tile.done, ctx.compute),
+        "CUDA spectral completed tile event")) return 1;
+  tile.used = true;
+  ctx.slot ^= 1;
+  ctx.next_row = first + rows;
+  ctx.next_edge = origin + edges;
+  return 0;
+}
+
+extern "C" int fastembedr_massive_spectral_cuda_end(void* raw) {
   auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
   if (ctx.next_row != ctx.vertices) {
     set_embedding_error("CUDA spectral multiply did not cover every row");
     return 1;
   }
-  const auto values = static_cast<std::size_t>(ctx.vertices) * ctx.block;
-  for (std::size_t first = 0; first < values;) {
-    const auto count = std::min(ctx.staging.size(), values - first);
-    if (check_cuda(cudaMemcpy(ctx.staging.data(), ctx.output + first,
-          count * sizeof(float), cudaMemcpyDeviceToHost),
-        "cudaMemcpy(spectral basis download)")) return 1;
-    std::copy_n(ctx.staging.begin(), count, output + first);
-    first += count;
+  return check_cuda(cudaStreamSynchronize(ctx.compute),
+    "CUDA spectral multiply completion");
+}
+
+// cuBLAS treats the row-major basis as a transposed, column-major matrix.
+static int spectral_cuda_gram(MassiveSpectralCudaContext& ctx,
+    const float* left, const float* right, float* gram) {
+  const auto b = ctx.block;
+  const float one = 1.0f, zero = 0.0f;
+  return spectral_blas(cublasSgemm(ctx.blas, CUBLAS_OP_N, CUBLAS_OP_T, b, b,
+    ctx.vertices, &one, right, b, left, b, &zero, ctx.small, b),
+    "CUDA spectral Gram product") ||
+    check_cuda(cudaMemcpyAsync(gram, ctx.small, b * b * sizeof(float),
+      cudaMemcpyDeviceToHost, ctx.compute), "CUDA spectral Gram download") ||
+    check_cuda(cudaStreamSynchronize(ctx.compute),
+      "CUDA spectral Gram completion");
+}
+
+static int spectral_cholesky(const float* gram, int block, float* inverse) {
+  double upper[81]{};
+  double max_diagonal = 0.0;
+  for (int col = 0; col < block; ++col)
+    max_diagonal = std::max(max_diagonal, double(gram[col * block + col]));
+  for (int col = 0; col < block; ++col) {
+    for (int row = 0; row <= col; ++row) {
+      double value = gram[row * block + col];
+      for (int k = 0; k < row; ++k)
+        value -= upper[k * block + row] * upper[k * block + col];
+      if (row == col) {
+        if (!std::isfinite(value) ||
+            value <= std::max(1e-20, 1e-7 * max_diagonal)) return col;
+        upper[row * block + col] = std::sqrt(value);
+      } else {
+        upper[row * block + col] = value / upper[row * block + row];
+      }
+    }
   }
-  return 0;
+  for (int col = 0; col < block; ++col) {
+    for (int row = col; row >= 0; --row) {
+      double value = row == col ? 1.0 : 0.0;
+      for (int k = row + 1; k <= col; ++k)
+        value -= upper[row * block + k] * inverse[k * block + col];
+      inverse[row * block + col] = value / upper[row * block + row];
+    }
+  }
+  return -1;
+}
+
+extern "C" int fastembedr_massive_spectral_cuda_orthogonalize(
+    void* raw, bool advance) {
+  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+  auto* basis = advance ? ctx.output : ctx.input;
+  const auto rows = ctx.vertices, block = ctx.block;
+  const auto blocks = (rows - 1) / 256 + 1;
+  const float one = 1.0f, zero = 0.0f;
+  for (int attempt = 0; attempt <= block; ++attempt) {
+    if (spectral_blas(cublasSgemv(ctx.blas, CUBLAS_OP_N, block, rows,
+          &one, basis, block, ctx.trivial, 1, &zero, ctx.small, 1),
+        "CUDA spectral trivial projection")) return 1;
+    spectral_cuda_project<<<blocks, 256, 0, ctx.compute>>>(
+      basis, ctx.trivial, ctx.small, rows, block);
+    if (check_cuda(cudaGetLastError(), "CUDA spectral subtract trivial axis"))
+      return 1;
+    float gram[81], inverse[81]{};
+    if (spectral_cuda_gram(ctx, basis, basis, gram)) return 1;
+    const auto failed = spectral_cholesky(gram, block, inverse);
+    if (failed < 0) {
+      if (check_cuda(cudaMemcpyAsync(ctx.small, inverse, block * block * 4,
+          cudaMemcpyHostToDevice, ctx.compute),
+          "CUDA spectral QR coefficients"))
+        return 1;
+      spectral_cuda_basis_transform<<<blocks, 256, 0, ctx.compute>>>(
+        basis, ctx.small, rows, block);
+      if (check_cuda(cudaGetLastError(), "CUDA spectral normalize basis") ||
+          check_cuda(cudaStreamSynchronize(ctx.compute),
+            "CUDA spectral normalize completion")) return 1;
+      if (advance) std::swap(ctx.input, ctx.output);
+      return 0;
+    }
+    const auto seed = ctx.seed + ++ctx.repairs * 0x85ebca6bu;
+    spectral_cuda_repair<<<blocks, 256, 0, ctx.compute>>>(
+      basis, rows, block, failed, seed);
+    if (check_cuda(cudaGetLastError(), "CUDA spectral rank repair")) return 1;
+  }
+  set_embedding_error("CUDA spectral basis lost rank");
+  return 1;
+}
+
+extern "C" int fastembedr_massive_spectral_cuda_ritz(void* raw, float* matrix) {
+  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+  return spectral_cuda_gram(ctx, ctx.input, ctx.output, matrix);
+}
+
+extern "C" unsigned int fastembedr_massive_spectral_cuda_repairs(
+    void* raw, const unsigned int* restore) {
+  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+  if (restore) ctx.repairs = *restore;
+  return ctx.repairs;
 }
 
 struct MassiveUmapCudaContext {
@@ -7481,13 +7737,61 @@ struct TsneFft2dIteration {
   }
 };
 
+struct TsneCsrUpload {
+  void* host = nullptr;
+  int* extra_device = nullptr;
+  cudaEvent_t ready = nullptr, done = nullptr;
+  bool active = false;
+};
+
+struct CompactTsneCudaUpload {
+  void* host = nullptr;
+  cudaEvent_t ready = nullptr, done = nullptr;
+  bool used = false;
+};
+
+__global__ void massive_tsne_compact_attraction(const int* ids,
+    const float* current, float* gradient, int first, int rows, float mass) {
+  const int lane = threadIdx.x & 31;
+  const auto local = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  if (local >= static_cast<unsigned int>(rows)) return;
+  const auto from = 2 * (static_cast<std::size_t>(first) + local);
+  float dx = 0.0f, dy = 0.0f;
+  if (lane < kTsneCompactDegree) {
+    const auto to = 2 * std::size_t(
+      ids[std::size_t(local) * kTsneCompactDegree + lane] - 1);
+    dx = current[from] - current[to];
+    dy = current[from + 1] - current[to + 1];
+    const float weight = mass / (1.0f + dx * dx + dy * dy);
+    dx *= weight;
+    dy *= weight;
+    atomicAdd(gradient + to, -dx);
+    atomicAdd(gradient + to + 1, -dy);
+  }
+  for (int step = 16; step > 0; step >>= 1) {
+    dx += __shfl_down_sync(0xffffffffu, dx, step);
+    dy += __shfl_down_sync(0xffffffffu, dy, step);
+  }
+  if (lane == 0) {
+    atomicAdd(gradient + from, dx);
+    atomicAdd(gradient + from + 1, dy);
+  }
+}
+
 struct MassiveTsneCudaContext {
   CudaWorkspace workspace;
   cudaStream_t stream = nullptr;
   cudaEvent_t repulsion_start = nullptr;
   cudaEvent_t repulsion_end = nullptr;
   bool owns_stream = false;
+  cudaStream_t compact_transfer = nullptr;
+  std::array<CompactTsneCudaUpload, 2> compact_uploads;
+  std::size_t compact_slot = 0;
+  std::uint64_t compact_rows = 0;
   bool csr_validation_pending = false;
+  cudaStream_t csr_transfer = nullptr;
+  std::array<TsneCsrUpload, 2> csr_uploads{};
+  unsigned int csr_slot = 0;
   cufftHandle forward = 0;
   cufftHandle inverse = 0;
   cufftHandle fft3d = 0;
@@ -7535,6 +7839,27 @@ struct MassiveTsneCudaContext {
   }
 
   ~MassiveTsneCudaContext() {
+    if (csr_transfer != nullptr) {
+      cudaStreamSynchronize(csr_transfer);
+      cudaStreamSynchronize(stream);
+      for (auto& slot : csr_uploads) {
+        if (slot.host) cudaFreeHost(slot.host);
+        if (slot.extra_device) cudaFree(slot.extra_device);
+        if (slot.ready) cudaEventDestroy(slot.ready);
+        if (slot.done) cudaEventDestroy(slot.done);
+      }
+      cudaStreamDestroy(csr_transfer);
+    }
+    if (compact_transfer) {
+      cudaStreamSynchronize(compact_transfer);
+      cudaStreamSynchronize(stream);
+    }
+    for (auto& slot : compact_uploads) {
+      if (slot.ready) cudaEventDestroy(slot.ready);
+      if (slot.done) cudaEventDestroy(slot.done);
+      if (slot.host) cudaFreeHost(slot.host);
+    }
+    if (compact_transfer) cudaStreamDestroy(compact_transfer);
     if (fft3d != 0) cufftDestroy(fft3d);
     if (repulsion_start != nullptr) cudaEventDestroy(repulsion_start);
     if (repulsion_end != nullptr) cudaEventDestroy(repulsion_end);
@@ -7755,6 +8080,90 @@ extern "C" void* fastembedr_massive_tsne_cuda_create(
     int vertices, int dimensions, int edge_capacity) {
   return massive_tsne_cuda_create_impl(vertices, dimensions,
     edge_capacity, true, false, vertices);
+}
+
+extern "C" int fastembedr_massive_tsne_cuda_ids_prepare(
+    void* raw, std::uint64_t cached_rows) {
+  auto& ctx = *static_cast<MassiveTsneCudaContext*>(raw);
+  if (cached_rows > static_cast<std::uint64_t>(ctx.n) || ctx.dimensions != 2 ||
+      ctx.capacity < kTsneCompactDegree || ctx.graph_cache != nullptr) {
+    set_embedding_error("invalid CUDA compact t-SNE cache request");
+    return 1;
+  }
+  ctx.compact_rows = cached_rows;
+  if (cached_rows && check_cuda(cudaMalloc(&ctx.graph_cache,
+        cached_rows * kTsneCompactDegree * sizeof(std::uint32_t)),
+      "CUDA compact t-SNE cached IDs")) return 1;
+  if (cached_rows == static_cast<std::uint64_t>(ctx.n)) return 0;
+  if (check_cuda(cudaStreamCreateWithFlags(&ctx.compact_transfer,
+        cudaStreamNonBlocking), "CUDA compact t-SNE transfer stream")) return 1;
+  for (auto& slot : ctx.compact_uploads) {
+    if (check_cuda(cudaMallocHost(&slot.host,
+          ctx.capacity * sizeof(std::uint32_t)), "CUDA pinned t-SNE IDs") ||
+        check_cuda(cudaEventCreateWithFlags(&slot.ready, cudaEventDisableTiming),
+          "CUDA compact t-SNE ready event") ||
+        check_cuda(cudaEventCreateWithFlags(&slot.done, cudaEventDisableTiming),
+          "CUDA compact t-SNE done event")) return 1;
+  }
+  return 0;
+}
+
+extern "C" int fastembedr_massive_tsne_cuda_ids_upload(
+    void* raw, int first, int rows, const void* ids) {
+  auto& ctx = *static_cast<MassiveTsneCudaContext*>(raw);
+  if (first < 0 || rows < 1 ||
+      std::uint64_t(first) + rows > ctx.compact_rows || !ids) {
+    set_embedding_error("CUDA compact t-SNE upload exceeds cached rows");
+    return 1;
+  }
+  return check_cuda(cudaMemcpyAsync(ctx.graph_cache +
+    std::size_t(first) * kTsneCompactDegree, ids,
+    std::size_t(rows) * kTsneCompactDegree * sizeof(std::uint32_t),
+    cudaMemcpyHostToDevice, ctx.stream), "CUDA compact t-SNE cache upload") ||
+    check_cuda(cudaStreamSynchronize(ctx.stream), "CUDA compact cache ready");
+}
+
+extern "C" int fastembedr_massive_tsne_cuda_ids_attract(
+    void* raw, int first, int rows, const void* ids, float exaggeration) {
+  auto& ctx = *static_cast<MassiveTsneCudaContext*>(raw);
+  if (first < 0 || first >= ctx.n || rows < 1 || rows > ctx.n - first ||
+      (!ids && std::uint64_t(first) + rows > ctx.compact_rows) ||
+      (ids && (std::uint64_t(first) < ctx.compact_rows ||
+        rows > ctx.capacity / kTsneCompactDegree || !ctx.compact_transfer))) {
+    set_embedding_error("invalid CUDA compact t-SNE row batch");
+    return 1;
+  }
+  int* targets = nullptr;
+  CompactTsneCudaUpload* slot = nullptr;
+  if (ids) {
+    const auto index = ctx.compact_slot++ % ctx.compact_uploads.size();
+    slot = &ctx.compact_uploads[index];
+    targets = index ? ctx.heads : ctx.tails;
+    if (slot->used && check_cuda(cudaEventSynchronize(slot->done),
+          "CUDA compact t-SNE reuse slot")) return 1;
+    const auto bytes = std::size_t(rows) * kTsneCompactDegree * sizeof(int);
+    std::memcpy(slot->host, ids, bytes);
+    if (check_cuda(cudaMemcpyAsync(targets, slot->host, bytes,
+          cudaMemcpyHostToDevice, ctx.compact_transfer), "CUDA compact IDs") ||
+        check_cuda(cudaEventRecord(slot->ready, ctx.compact_transfer),
+          "CUDA compact t-SNE mark ready") ||
+        check_cuda(cudaStreamWaitEvent(ctx.stream, slot->ready, 0),
+          "CUDA compact t-SNE wait for IDs")) return 1;
+  } else {
+    targets = ctx.graph_cache + std::size_t(first) * kTsneCompactDegree;
+  }
+  const float mass = static_cast<float>(exaggeration /
+    (2.0 * ctx.n * kTsneCompactDegree));
+  constexpr int threads = 256, warp_rows = threads / 32;
+  massive_tsne_compact_attraction<<<
+    (rows - 1) / warp_rows + 1, threads, 0, ctx.stream>>>(
+      targets, ctx.current, ctx.gradient, first, rows, mass);
+  if (check_cuda(cudaGetLastError(), "CUDA compact attraction launch"))
+    return 1;
+  if (!slot) return 0;
+  slot->used = true;
+  return check_cuda(cudaEventRecord(slot->done, ctx.stream),
+                    "CUDA compact t-SNE done");
 }
 
 extern "C" int fastembedr_massive_tsne_cuda_upload(
@@ -7978,17 +8387,39 @@ extern "C" int fastembedr_massive_tsne_cuda_attract(
   return 0;
 }
 
+extern "C" int fastembedr_massive_tsne_cuda_pipeline_begin(void* raw) {
+  auto* ctx = static_cast<MassiveTsneCudaContext*>(raw);
+  if (ctx == nullptr || ctx->csr_transfer != nullptr) {
+    set_embedding_error("invalid CUDA t-SNE CSR pipeline request");
+    return 1;
+  }
+  const auto bytes = static_cast<std::size_t>(ctx->capacity) * 12;
+  if (check_cuda(cudaStreamCreateWithFlags(&ctx->csr_transfer,
+        cudaStreamNonBlocking), "CUDA t-SNE CSR transfer stream")) return 1;
+  for (auto& slot : ctx->csr_uploads) {
+    if (check_cuda(cudaHostAlloc(&slot.host, bytes, cudaHostAllocDefault),
+          "CUDA t-SNE pinned CSR buffer") ||
+        check_cuda(cudaEventCreateWithFlags(&slot.ready, cudaEventDisableTiming),
+          "CUDA t-SNE CSR upload event") ||
+        check_cuda(cudaEventCreateWithFlags(&slot.done, cudaEventDisableTiming),
+          "CUDA t-SNE CSR completion event")) return 1;
+  }
+  return check_cuda(cudaMalloc(&ctx->csr_uploads[1].extra_device, bytes),
+                    "CUDA t-SNE second CSR device buffer");
+}
+
 extern "C" int fastembedr_massive_tsne_cuda_attract_rows(
     void* raw, int first_row, int rows, const int* row_ends,
     const void* indices, const void* weights, int edges, float exaggeration,
-    std::uint64_t graph_offset) {
+    std::uint64_t graph_offset, bool symmetric, bool pipelined) {
   auto* ctx = static_cast<MassiveTsneCudaContext*>(raw);
   if (ctx == nullptr || (ctx->graph_cache != nullptr && !ctx->csr_cache) ||
       row_ends == nullptr || ((indices == nullptr) != (weights == nullptr)) ||
       first_row < 0 || first_row >= ctx->n ||
       rows < 1 || rows > ctx->n - first_row || rows > ctx->capacity ||
       edges < 1 || edges > ctx->capacity ||
-      !std::isfinite(exaggeration) || exaggeration <= 0.0f) {
+      !std::isfinite(exaggeration) || exaggeration <= 0.0f ||
+      (pipelined && (!symmetric || ctx->csr_transfer == nullptr))) {
     set_embedding_error("invalid massive CUDA t-SNE CSR batch");
     return 1;
   }
@@ -8003,6 +8434,20 @@ extern "C" int fastembedr_massive_tsne_cuda_attract_rows(
   }
   auto* d_tails = ctx->tails;
   auto* d_weights = ctx->weights;
+  auto* d_heads = ctx->heads;
+  auto transfer = ctx->stream;
+  TsneCsrUpload* slot = nullptr;
+  if (pipelined) {
+    slot = &ctx->csr_uploads[ctx->csr_slot++ % ctx->csr_uploads.size()];
+    if (slot->active && check_cuda(cudaEventSynchronize(slot->done),
+        "CUDA t-SNE CSR recycling")) return 1;
+    transfer = ctx->csr_transfer;
+    if (slot->extra_device != nullptr) {
+      d_heads = slot->extra_device;
+      d_tails = d_heads + ctx->capacity;
+      d_weights = reinterpret_cast<float*>(d_tails + ctx->capacity);
+    }
+  }
   if (cached) {
     d_tails = ctx->graph_cache + graph_offset;
     d_weights = reinterpret_cast<float*>(d_tails + ctx->edge_count);
@@ -8014,17 +8459,37 @@ extern "C" int fastembedr_massive_tsne_cuda_attract_rows(
   }
   const auto edge_bytes = static_cast<std::size_t>(edges) * sizeof(float);
   const auto row_bytes = static_cast<std::size_t>(rows) * sizeof(int);
-  if (check_cuda(cudaMemcpyAsync(ctx->heads, row_ends, row_bytes,
-        cudaMemcpyHostToDevice, ctx->stream), "CUDA t-SNE CSR offsets") ||
+  if (slot != nullptr) {
+    auto* staging = static_cast<unsigned char*>(slot->host);
+    std::memcpy(staging, row_ends, row_bytes);
+    row_ends = reinterpret_cast<const int*>(staging);
+    if (indices) {
+      std::memcpy(staging + row_bytes, indices, edge_bytes);
+      std::memcpy(staging + row_bytes + edge_bytes, weights, edge_bytes);
+      indices = staging + row_bytes;
+      weights = staging + row_bytes + edge_bytes;
+    }
+  }
+  if (check_cuda(cudaMemcpyAsync(d_heads, row_ends, row_bytes,
+        cudaMemcpyHostToDevice, transfer), "CUDA t-SNE CSR offsets") ||
       (indices && (check_cuda(cudaMemcpyAsync(d_tails, indices, edge_bytes,
-        cudaMemcpyHostToDevice, ctx->stream), "CUDA t-SNE CSR indices") ||
+        cudaMemcpyHostToDevice, transfer), "CUDA t-SNE CSR indices") ||
       check_cuda(cudaMemcpyAsync(d_weights, weights, edge_bytes,
-        cudaMemcpyHostToDevice, ctx->stream), "CUDA t-SNE CSR weights"))))
+        cudaMemcpyHostToDevice, transfer), "CUDA t-SNE CSR weights"))))
     return 1;
+  if (slot && (check_cuda(cudaEventRecord(slot->ready, transfer),
+         "CUDA t-SNE CSR uploaded event") ||
+      check_cuda(cudaStreamWaitEvent(ctx->stream, slot->ready, 0),
+         "CUDA t-SNE CSR upload dependency"))) return 1;
   constexpr int threads = 256;
   constexpr int rows_per_block = threads / 32;
   const int blocks = (rows - 1) / rows_per_block + 1;
-  if (ctx->dimensions == 3) {
+  if (symmetric) {
+    massive_tsne_attractive_rows_kernel<2, true>
+      <<<blocks, threads, 0, ctx->stream>>>(d_heads, d_tails, d_weights,
+        ctx->current, ctx->gradient, first_row, rows, edges, ctx->n,
+        ctx->csr_invalid(), exaggeration);
+  } else if (ctx->dimensions == 3) {
     massive_tsne_attractive_rows_kernel<3><<<blocks, threads, 0, ctx->stream>>>(
       ctx->heads, d_tails, d_weights, ctx->current, ctx->gradient,
       first_row, rows, edges, ctx->n, ctx->csr_invalid(), exaggeration);
@@ -8033,8 +8498,13 @@ extern "C" int fastembedr_massive_tsne_cuda_attract_rows(
       ctx->heads, d_tails, d_weights, ctx->current, ctx->gradient,
       first_row, rows, edges, ctx->n, ctx->csr_invalid(), exaggeration);
   }
-  if (check_cuda(cudaGetLastError(), "massive CUDA t-SNE CSR launch") ||
-      check_cuda(cudaStreamSynchronize(ctx->stream), "CUDA t-SNE CSR batch"))
+  if (check_cuda(cudaGetLastError(), "massive CUDA t-SNE CSR launch")) return 1;
+  if (slot) {
+    slot->active = true;
+    return check_cuda(cudaEventRecord(slot->done, ctx->stream),
+                      "CUDA t-SNE CSR done event");
+  }
+  if (check_cuda(cudaStreamSynchronize(ctx->stream), "CUDA t-SNE CSR batch"))
     return 1;
   if (cached && indices) ctx->edges_uploaded += edges;
   return 0;

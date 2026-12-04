@@ -30,11 +30,11 @@ full_backed_pipeline_paths <- function(data, output, dimensions,
     pca_files <- if (is.null(init)) c(paths$pca,
         paste0(paths$pca, ".manifest.rds"),
         paste0(paths$pca, ".checkpoint.rds"),
-        sub("\\.f32$", ".init.f32", paths$pca))
-        else character()
+        sub("\\.f32$", ".init.f32", paths$pca)) else character()
     created <- c(knn_files, graph_files, pca_files,
         if (is.null(init)) paths$spectral)
     occupied <- c(created, paths$checkpoint, paste0(created, ".part"),
+        paste0(paths$spectral, c(".basis.chk", ".basis.chk.tmp")),
         paste0(paths$knn, c(".checkpoint.rds",
             ".checkpoint.rds.part", ".weights.f32",
             ".weights.f32.part", ".weights.f32.checkpoint.rds",
@@ -75,7 +75,7 @@ full_backed_umap_spectral_backend <- function(backend) {
 }
 
 full_backed_umap_init <- function(data, paths, dimensions, backend,
-        n.cores, seed, memory_limit, devices, graph) {
+        n.cores, seed, memory_limit, devices, graph, checkpoint) {
     if (is.null(graph)) stop("UMAP initialization needs its graph.",
         call. = FALSE)
     source <- c(graph$offsets_path, graph$indices_path,
@@ -84,6 +84,12 @@ full_backed_umap_init <- function(data, paths, dimensions, backend,
     limit <- massive_memory_bytes(memory_limit)
     device_limit <- fastembedr_device_memory_limit(memory_limit)
     initializer <- full_backed_umap_spectral_backend(backend)
+    signature <- if (checkpoint && initializer == "cuda") {
+        massive_checkpoint_signature(list(
+            implementation = massive_checkpoint_implementation_identity(),
+            graph = identity, output = paths$spectral, dimensions = dimensions,
+            seed = seed, devices = devices))
+    } else ""
     if (initializer == "cuda" && length(devices)) {
         previous <- massive_cuda_memory_cpp()$device
         on.exit(massive_cuda_select_cpp(previous), add = TRUE)
@@ -96,7 +102,8 @@ full_backed_umap_init <- function(data, paths, dimensions, backend,
         use_cuda = initializer == "cuda",
         device_memory_limit = device_limit,
         cpu_workers = resolve_n_cores(n.cores),
-        stream_cuda = initializer == "cuda")
+        stream_cuda = initializer == "cuda",
+        checkpoint_signature = signature)
     if (!identical(identity,
             massive_checkpoint_input_files_identity(source))) stop(
         "UMAP graph changed during spectral initialization.",
@@ -120,7 +127,7 @@ full_backed_pipeline_init <- function(data, init, paths,
             backend = "external", method = "supplied"))
     }
     if (!tsne) return(full_backed_umap_init(data, paths, dimensions,
-        backend, n.cores, seed, memory_limit, devices, graph))
+        backend, n.cores, seed, memory_limit, devices, graph, checkpoint))
     workers <- if (identical(backend, "metal")) 1L else n.cores
     fit <- pca(data, ncomp = dimensions, backend = backend,
         n.cores = workers, seed = seed, output = paths$pca,

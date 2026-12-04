@@ -4076,6 +4076,36 @@ kernel void opentsne_fft_finalize_layout_stats(
   center_out[0] = float2(sum_x * inv_n, sum_y * inv_n);
 }
 
+// In compact mode every input ID contributes the same force at both ends.
+kernel void opentsne_compact_attraction(
+    device const uint* ids [[buffer(0)]],
+    device const float2* current [[buffer(1)]],
+    device atomic_float* attraction [[buffer(2)]],
+    constant uint& n [[buffer(3)]],
+    constant float& mass [[buffer(4)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint row = group * 8u + sg;
+  if (row >= n) return;
+  float2 force = float2(0.0f);
+  if (lane < 30u) {
+    const uint peer = ids[ulong(row) * 30u + lane] - 1u;
+    const float2 delta = current[row] - current[peer];
+    force = (mass / (1.0f + dot(delta, delta))) * delta;
+    atomic_fetch_add_explicit(attraction + 2ul * peer,
+      -force.x, memory_order_relaxed);
+    atomic_fetch_add_explicit(attraction + 2ul * peer + 1u,
+      -force.y, memory_order_relaxed);
+  }
+  const float fx = simd_sum(force.x), fy = simd_sum(force.y);
+  if (lane == 0u) {
+    atomic_fetch_add_explicit(attraction + 2ul * row, fx, memory_order_relaxed);
+    atomic_fetch_add_explicit(attraction + 2ul * row + 1u, fy,
+      memory_order_relaxed);
+  }
+}
+
 kernel void opentsne_epoch_fft_grid(
   device const ulong* row_ptr [[buffer(0)]],
   device const int* col_idx [[buffer(1)]],
@@ -4110,15 +4140,20 @@ kernel void opentsne_epoch_fft_grid(
     -(yi.y * q2_value - yq2_value) * inv_sum_q
   );
 
-  ulong begin = row_ptr[local_row] - edge_base;
-  ulong end = row_ptr[local_row + 1u] - edge_base;
-  for (ulong pos = begin; pos < end; ++pos) {
-    int j = col_idx[pos] - int(index_base);
-    if (j < 0 || uint(j) >= p.n || uint(j) == row) continue;
-    float2 diff = yi - current[uint(j)];
-    float d2 = dot(diff, diff);
-    float q = 1.0f / (1.0f + d2);
-    grad += (p.exaggeration * p_val[pos] * q) * diff;
+  if (index_base == 2u) {
+    // Compact mode binds the already accumulated attraction in this slot.
+    grad += reinterpret_cast<device const float2*>(row_ptr)[row];
+  } else {
+    ulong begin = row_ptr[local_row] - edge_base;
+    ulong end = row_ptr[local_row + 1u] - edge_base;
+    for (ulong pos = begin; pos < end; ++pos) {
+      int j = col_idx[pos] - int(index_base);
+      if (j < 0 || uint(j) >= p.n || uint(j) == row) continue;
+      float2 diff = yi - current[uint(j)];
+      float d2 = dot(diff, diff);
+      float q = 1.0f / (1.0f + d2);
+      grad += (p.exaggeration * p_val[pos] * q) * diff;
+    }
   }
 
   float2 gain = gains[row];
@@ -10117,6 +10152,7 @@ void fastembedr_umap_spectral_metal_destroy(void* context) {
   delete static_cast<MetalUmapSpectralCsr*>(context);
 }
 
+#include "tsne_compact_ids.h"
 #include "tsne_fft_2d_file_metal.h"
 
 bool massive_tsne_mmap_fits_impl(int rows, int dims, double edges,
@@ -10168,7 +10204,8 @@ List massive_tsne_optimize_metal_impl(
         checkpoint_every == 0)) ||
       (start_iter == 0 && !state_path.empty()) ||
       (checkpoint_every > 0 && checkpoint_callback == R_NilValue) ||
-      (graph_access != "mmap" && graph_access != "stream") ||
+      (graph_access != "mmap" && graph_access != "stream" &&
+       graph_access != "resident_ids") ||
       edge_chunk_capacity < 1) {
     Rcpp::stop("Invalid file-backed Metal t-SNE controls.");
   }
@@ -10180,10 +10217,20 @@ List massive_tsne_optimize_metal_impl(
     MetalEmbeddingState& state = metal_embedding_state();
     const auto edges = metal_tsne_graph_edges(indices_path);
     const bool stream = graph_access == "stream";
-    const auto budget = metal_tsne_state_budget(
+    const bool direct = graph_access == "resident_ids";
+    if (direct && (dims != 2 || !offsets_path.empty() || !weights_path.empty() ||
+        n <= kTsneCompactDegree ||
+        edges != std::uint64_t(n) * kTsneCompactDegree))
+      Rcpp::stop("Invalid Metal compact-ID t-SNE input.");
+    auto budget = metal_tsne_state_budget(
       static_cast<std::uint64_t>(n),
       static_cast<std::uint32_t>(dims), edges,
       static_cast<std::uint32_t>(edge_chunk_capacity), stream);
+    if (direct) {
+      budget.total_bytes -= budget.graph_upload_bytes;
+      budget.graph_upload_bytes = 4 * edges;
+      budget.total_bytes += budget.graph_upload_bytes + 8 * std::uint64_t(n);
+    }
     const auto recommended = static_cast<std::uint64_t>(
       state.device.recommendedMaxWorkingSetSize);
     const auto allocated = static_cast<std::uint64_t>(
@@ -10195,6 +10242,35 @@ List massive_tsne_optimize_metal_impl(
     const auto working_set_cap = recommended / 10 * 7;
     const auto resident_buffer_cap =
       working_set_cap - budget.fft_reserve_bytes;
+    if (direct) {
+      const auto started = std::chrono::steady_clock::now();
+      MetalTsne3dBuffers graph_buffers(state.device, resident_buffer_cap);
+      const auto ids = graph_buffers.make(edges * sizeof(std::uint32_t));
+      auto* values = static_cast<std::uint32_t*>([ids contents]);
+      std::ifstream source(indices_path, std::ios::binary);
+      for (int first = 0; first < n;) {
+        const auto rows = std::min(n - first, 65536);
+        auto* block = values + std::size_t(first) * kTsneCompactDegree;
+        const auto bytes = std::size_t(rows) * kTsneCompactDegree * 4;
+        source.read(reinterpret_cast<char*>(block), bytes);
+        if (!source || !tsne_compact_ids_valid(block, first, rows, n))
+          Rcpp::stop("Invalid or repeated compact Metal t-SNE neighbor ID.");
+        first += rows;
+        Rcpp::checkUserInterrupt();
+      }
+      auto initial = metal_tsne_read_initial(init_path, n, dims);
+      const auto prep = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - started).count();
+      auto fit = run_metal_tsne_2d_file(state, initial, n, early_iter, normal_iter,
+        early_exaggeration, exaggeration, learning_rate, learning_rate_auto,
+        initial_momentum, final_momentum, min_gain, max_step_norm, nil, ids, nil,
+        nullptr, output_path, start_iter, state_path, checkpoint_every,
+        checkpoint_callback, resident_buffer_cap, working_set_cap, true);
+      fit["compact_prepare_seconds"] = prep;
+      fit["metal_state_admission_bytes"] = static_cast<double>(budget.total_bytes);
+      fit["metal_working_set_cap_bytes"] = static_cast<double>(working_set_cap);
+      return fit;
+    }
     MetalMappedGraphFile offsets(offsets_path,
       (static_cast<std::size_t>(n) + 1) * sizeof(std::uint64_t),
       state.device, !stream);
