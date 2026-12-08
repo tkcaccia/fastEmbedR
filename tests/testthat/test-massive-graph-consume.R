@@ -121,30 +121,30 @@ test_that("bucketed sorting releases processed KNN blocks exactly", {
     }
 })
 
-test_that("failed streamed staging removes its partial KNN pair", {
+test_that("failed streamed staging removes only truncated KNN inputs", {
     root <- tempfile("knn_partial_failure_")
     dir.create(root)
     on.exit(unlink(root, recursive = TRUE), add = TRUE)
-    n <- 3000L
     k <- 30L
-    paths <- file.path(root, c("knn.indices.u32",
-        "knn.distances.f32"))
-    ids <- outer(seq_len(n), seq_len(k), function(row, col)
-        (row + col - 1L) %% n + 1L)
-    indices <- as.integer(as.vector(t(ids)))
-    indices[[1L]] <- 1L
-    writeBin(indices, paths[[1L]], size = 4L,
-        endian = "little")
-    writeBin(rep(0.5, n * k), paths[[2L]], size = 4L,
-        endian = "little")
-    graph <- list(indices_path = paths[[1L]],
-        values_path = paths[[2L]], n_vertices = n, k = k,
-        file_bytes_each = 4 * n * k)
-    plan <- list(prefix = file.path(root, "affinity"),
-        limit = 64 * 1024^2)
-    expect_error(fastEmbedR:::massive_graph_sort_run(graph, plan,
-        "tsne_bucketed", 20, 1L, FALSE, FALSE, 100L,
-        function() stop("release should not run")),
-        "invalid or self edges")
-    expect_false(any(file.exists(paths)))
+    # Consumption starts at the end in blocks of at most 2^20 edges.
+    # A bad edge at row one fails before or after the first truncation.
+    for (n in c(3000L, 40000L)) {
+        prefix <- file.path(root, paste0("graph-", n))
+        paths <- paste0(prefix, c(".indices.u32", ".distances.f32"))
+        ids <- outer(seq_len(n), seq_len(k), function(row, col)
+            (row + col - 1L) %% n + 1L)
+        indices <- as.integer(as.vector(t(ids)))
+        indices[[1L]] <- 1L
+        writeBin(indices, paths[[1L]], size = 4L, endian = "little")
+        writeBin(rep(0.5, n * k), paths[[2L]], size = 4L, endian = "little")
+        graph <- list(indices_path = paths[[1L]],
+            values_path = paths[[2L]], n_vertices = n, k = k,
+            file_bytes_each = 4 * n * k)
+        plan <- list(prefix = paste0(prefix, ".affinity"), limit = 64 * 1024^2)
+        expect_error(fastEmbedR:::massive_graph_sort_run(graph, plan,
+            "tsne_bucketed", 20, 1L, FALSE, FALSE, 100L,
+            function() stop("release should not run")), "invalid or self edges")
+        if (n * k > 2^20) expect_false(any(file.exists(paths)))
+        else expect_equal(file.size(paths), rep(graph$file_bytes_each, 2L))
+    }
 })
