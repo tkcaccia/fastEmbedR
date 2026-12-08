@@ -51,9 +51,11 @@ massive_tsne_optimize <- function(graph, init, output,
         backend = "cpu", n.cores = 1L, checkpoint = FALSE,
         resume = FALSE, checkpoint_every = 100L, devices = NULL,
         graph_access = "auto", edge_chunk_capacity = NULL) {
-    if (massive_tsne_is_direct(graph) &&
-        (checkpoint || resume || length(devices) > 1L))
-        stop("Compact t-SNE needs one device and a fresh fit.", call. = FALSE)
+    if (massive_tsne_is_direct(graph) && length(devices) > 1L)
+        stop("Compact t-SNE needs one device.", call. = FALSE)
+    if (massive_tsne_is_direct(graph) && backend == "metal" &&
+        (checkpoint || resume))
+        stop("Compact Metal t-SNE requires a fresh fit.", call. = FALSE)
     plan <- massive_tsne_optimize_plan(graph, init, output,
         early_exaggeration_iter, n_iter, early_exaggeration,
         exaggeration, learning_rate, initial_momentum,

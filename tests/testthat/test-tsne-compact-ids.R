@@ -90,3 +90,60 @@ test_that("resident Metal IDs match weighted t-SNE for full entropy", {
     skip_if_not(embedding_metal_available_cpp())
     check_compact_tsne_ids("metal")
 })
+
+test_that("CUDA compact t-SNE resumes a committed streamed checkpoint", {
+    skip_if_not(embedding_cuda_available_cpp())
+    work <- tempfile("tsne-compact-checkpoint-")
+    dir.create(work)
+    on.exit(unlink(work, recursive = TRUE))
+    n <- 96L
+    k <- 30L
+    ids <- file.path(work, "ids.u32")
+    near <- outer(seq_len(k), seq_len(n) - 1L, "+") %% n + 1L
+    writeBin(as.integer(near), ids, size = 4L, endian = "little")
+    initial <- file.path(work, "init.f32")
+    set.seed(831L)
+    writeBin(rnorm(2L * n, sd = .01), initial, size = 4L, endian = "little")
+    init <- massive_matrix(initial, n, 2L)
+    graph <- massive_tsne_direct_ids(ids, n, k, k)
+    buffers <- massive_tsne_cuda_buffers
+    testthat::local_mocked_bindings(
+        massive_tsne_direct_access = function(...) list(mode = "stream"),
+        massive_tsne_cuda_buffers = function(...) {
+            plan <- buffers(...)
+            plan$cache_budget <- 0
+            plan$edge_capacity <- 8L * k
+            plan
+        },
+        .package = "fastEmbedR")
+    fit <- function(name, checkpoint = FALSE, resume = FALSE) {
+        output <- file.path(work, paste0(name, ".f32"))
+        massive_tsne_optimize(graph, init, output,
+            early_exaggeration_iter = 3L, n_iter = 3L, learning_rate = 50,
+            max_step_norm = 5, memory_limit = list(ram = "2GB", vram = "1GB"),
+            backend = "cuda", checkpoint = checkpoint, resume = resume,
+            checkpoint_every = 2L)
+    }
+    continuous <- fit("continuous")
+    commit <- massive_tsne_checkpoint_commit
+    interrupt <- function(...) {
+        commit(...)
+        stop("interruption after snapshot commit", call. = FALSE)
+    }
+    expect_error(testthat::with_mocked_bindings(
+        fit("resumed", checkpoint = TRUE),
+        massive_tsne_checkpoint_commit = interrupt, .package = "fastEmbedR"),
+        "interruption after snapshot commit")
+    prefix <- file.path(work, "resumed.f32")
+    saved <- readRDS(paste0(prefix, ".checkpoint.rds"))
+    expect_equal(saved$iteration, 2L)
+    expect_equal(file.size(saved$state_path), 24 * n)
+    output <- fit("resumed", checkpoint = TRUE, resume = TRUE)
+    expect_match(output$backend, "compact.*ids")
+    expect_equal(output$parameters$resumed_from_iteration, 2L)
+    expect_equal(output$resources$compact_cached_rows, 0)
+    expect_identical(output$resources$graph_access, "stream")
+    expect_equal(massive_read_rows(continuous, 1L, n),
+        massive_read_rows(output, 1L, n), tolerance = 2e-5)
+    expect_length(Sys.glob(paste0(prefix, ".*")), 0L)
+})
