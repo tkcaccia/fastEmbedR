@@ -133,6 +133,57 @@ test_that("CPU t-SNE fits the same 2D and 3D layouts with wide CSR IDs", {
     }
 })
 
+test_that("public CPU UMAP preserves narrow fits with uint64 graph IDs", {
+    work <- tempfile("umap-csr-width-")
+    dir.create(work)
+    on.exit(unlink(work, recursive = TRUE), add = TRUE)
+    n <- 12L
+    ids <- vapply(seq_len(n), function(row)
+        sort(c((row - 2L) %% n + 1L, row %% n + 1L)), integer(2))
+    make_graph <- function(width) {
+        prefix <- file.path(work, paste0("fuzzy-", width))
+        paths <- paste0(prefix, c(".offsets.u64", paste0(".indices.u", width),
+            ".weights.f32"))
+        write_fixed_graph_ids(paths[[1L]], (0:n) * 2, 8L)
+        write_fixed_graph_ids(paths[[2L]], c(ids), width / 8L)
+        writeBin(rep(1, 2L * n), paths[[3L]], size = 4L, endian = "little")
+        graph <- massive_csr_graph(prefix, n)
+        manifest <- list(version = 1L, method = "umap_fuzzy_union",
+            n_vertices = graph$n_vertices, n_edges = graph$n_edges,
+            max_degree = graph$max_degree, source_k = 2L,
+            hashes = massive_graph_hash(graph$file_identity))
+        saveRDS(manifest, paste0(prefix, ".fuzzy.rds"))
+        massive_fuzzy_graph(prefix, n)
+    }
+    narrow <- make_graph(32L)
+    wide <- make_graph(64L)
+    for (dims in 2:3) {
+        path <- file.path(work, paste0("init-", dims, ".f32"))
+        writeBin(sin(seq_len(n * dims)), path, size = 4L, endian = "little")
+        init <- massive_matrix(path, n, dims)
+        expect_error(massive_umap_validate_inputs(wide, init, "cuda", 1L),
+            "Wide file-backed UMAP CSR currently requires the CPU backend")
+        for (update in c("sgd", "synchronized")) {
+            fit <- function(graph, name) umap(graph, n_components = dims,
+                init = init, output = file.path(work,
+                    paste0(name, "-", update, "-", dims, ".f32")),
+                backend = "cpu", cpu_update = update, chunk_rows = 3L,
+                n.cores = if (update == "sgd") 1L else 2L, seed = 3L,
+                memory_limit = "1GB", storage = "file_backed")
+            old <- suppressMessages(fit(narrow, "narrow"))
+            new <- suppressMessages(fit(wide, "wide"))
+            expect_identical(old$resources$optimizer_row_bits, 32L)
+            expect_identical(new$resources$optimizer_row_bits, 64L)
+            expect_identical(new$graph_index$row_id_dtype, "uint64")
+            expect_equal(new$resources$graph_bytes - old$resources$graph_bytes,
+                8 * n)
+            expect_identical(new$updates, old$updates)
+            expect_identical(massive_read_rows(new, 1L, n),
+                massive_read_rows(old, 1L, n))
+        }
+    }
+})
+
 test_that("bounded CSR reads preserve wide sources and edge offsets together", {
     skip_if_not(Sys.info()[["sysname"]] == "Linux")
     work <- tempfile("csr-high-")
@@ -144,12 +195,13 @@ test_that("bounded CSR reads preserve wide sources and edge offsets together", {
         seek(con, where = at, rw = "write")
         write(con)
     }
-    for (width in c(4L, 8L)) {
-        row <- if (width == 4L) 2^31 + 3 else 2^32 + 3
+    prefix <- file.path(work, "fuzzy")
+    for (row in c(2^31 + 3, 2^32 - 2, 2^32 + 3)) {
+        width <- if (row + 1 <= 2^32 - 1) 4L else 8L
         start <- 2^32 + 7
-        offsets <- file.path(work, "offsets.u64")
-        indices <- file.path(work, if (width == 4L) "ids.u32" else "ids.u64")
-        weights <- file.path(work, "weights.f32")
+        offsets <- paste0(prefix, ".offsets.u64")
+        indices <- paste0(prefix, ".indices.u", 8L * width)
+        weights <- paste0(prefix, ".weights.f32")
         ids <- c(row - 1, row + 1, row)
         write_tail(offsets, (row - 1)*8, function(con) {
             write_fixed_graph_ids(con, start + c(0, 2, 3), 8L)
@@ -160,6 +212,8 @@ test_that("bounded CSR reads preserve wide sources and edge offsets together", {
         write_tail(weights, start*4, function(con) {
             writeBin(c(.25, .5, .75), con, size = 4L, endian = "little")
         })
+        expect_identical(massive_external_graph_paths(prefix, row + 1,
+            "weight", csr = TRUE), c(offsets, indices, weights))
         for (access in c("stream", "mmap")) {
             got <- massive_read_csr_graph_edges_cpp(offsets, indices,
                 weights, row + 1, access, row, 2L, 72)

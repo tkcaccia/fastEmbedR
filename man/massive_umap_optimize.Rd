@@ -99,7 +99,8 @@ streams them otherwise. The result records the graph feeder and cache
 size. CUDA layouts use device memory by default. Explicit managed
 storage allows CUDA paging from host RAM.
 Sampling times are derived from edge weights instead of storing a
-per-edge schedule. CPU supports file-backed 2D or 3D initialization;
+per-edge schedule. CPU supports file-backed 2D or 3D initialization
+and validated fuzzy graphs with wide row counts or uint64 IDs.
 Completed CPU, Metal, or CUDA epochs can be checkpointed and resumed without
 rescanning earlier epochs.
 }

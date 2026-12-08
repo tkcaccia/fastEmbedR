@@ -594,7 +594,7 @@ float deterministic_unit(const int seed,
 int deterministic_vertex(const int n,
                          const int seed,
                          const int epoch,
-                         const std::size_t edge,
+                         const std::uint64_t edge,
                          const int sample) {
   std::uint32_t x = static_cast<std::uint32_t>(seed);
   x ^= static_cast<std::uint32_t>(epoch * 0x9e3779b9u);
@@ -629,7 +629,7 @@ std::uint64_t clean_umap_rng_key(const int seed,
                                  const int epoch,
                                  const int head,
                                  const int tail,
-                                 const std::size_t edge,
+                                 const std::uint64_t edge,
                                  const int sample,
                                  const std::uint64_t stream) {
   std::uint64_t x = static_cast<std::uint64_t>(static_cast<std::uint32_t>(seed));
@@ -4074,9 +4074,12 @@ double fastembedr_umap_pow(double value, double exponent) {
   return umap_pow(value, exponent);
 }
 
-int fastembedr_umap_negative_vertex(int n, int seed, int epoch,
-                                   std::size_t edge, int sample) {
-  return deterministic_vertex(n, seed, epoch, edge, sample);
+std::uint64_t fastembedr_umap_negative_vertex(std::uint64_t n, int seed,
+    int epoch, std::uint64_t edge, int sample) {
+  if (n <= static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+    return deterministic_vertex(static_cast<int>(n), seed, epoch, edge, sample);
+  }
+  return clean_umap_rng_key(seed, epoch, 0, 0, edge, sample, 0) % n;
 }
 
 // [[Rcpp::export]]

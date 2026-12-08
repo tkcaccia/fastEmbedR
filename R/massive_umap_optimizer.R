@@ -7,7 +7,8 @@
 #' size. CUDA layouts use device memory by default. Explicit managed
 #' storage allows CUDA paging from host RAM.
 #' Sampling times are derived from edge weights instead of storing a
-#' per-edge schedule. CPU supports file-backed 2D or 3D initialization;
+#' per-edge schedule. CPU supports file-backed 2D or 3D initialization
+#' and validated fuzzy graphs with wide row counts or uint64 IDs.
 #' Completed CPU, Metal, or CUDA epochs can be checkpointed and resumed without
 #' rescanning earlier epochs.
 #'
@@ -216,10 +217,13 @@ massive_umap_result <- function(plan, graph, init, built, saved,
     result$parameters$checkpoint_every <- saved$every
     result$parameters$resumed_from_epoch <- saved$epoch
     layout_ram <- massive_umap_layout_ram(plan, init, layout_storage)
+    edge_bytes <- if (identical(graph$index_dtype, "uint64")) 12 else 8
     result$resources <- list(layout_ram_bytes = layout_ram,
         estimated_peak_ram_bytes = plan$peak_ram_estimate,
         layout_mmap_bytes = plan$layout_bytes * (layout_storage == "mmap"),
-        graph_bytes = graph$n_edges * 8 + (graph$n_vertices + 1) * 8,
+        graph_bytes = graph$n_edges * edge_bytes + (graph$n_vertices + 1) * 8,
+        optimizer_row_bits = if (plan$backend == "cpu")
+            built$optimizer_row_bits else NULL,
         effective_cpu_workers = if (plan$backend == "cpu") plan$n.cores
             else if (plan$backend == "metal") 1L else NULL,
         delta_ram_bytes = plan$delta_bytes,
@@ -634,12 +638,15 @@ massive_umap_validate_inputs <- function(graph, init, backend,
         "cpu_update='synchronized'; no fallback was used.",
         call. = FALSE)
     if (!inherits(graph, "fastEmbedR_massive_graph") ||
-        !identical(graph$storage, "csr") ||
+        !isTRUE(graph$storage %in% c("csr", "wide_csr")) ||
         !isTRUE(graph$symmetrized) ||
         !identical(graph$weight_method, "umap_fuzzy_union")) {
         stop("`graph` must be a symmetric fuzzy massive UMAP CSR graph.",
             call. = FALSE)
     }
+    if (identical(graph$storage, "wide_csr") && backend != "cpu") stop(
+        "Wide file-backed UMAP CSR currently requires the CPU backend.",
+        call. = FALSE)
     if (!inherits(init, "fastEmbedR_massive_matrix") ||
         !init$format %in% c("f32", "fbin") ||
         init$nrow != graph$n_vertices ||

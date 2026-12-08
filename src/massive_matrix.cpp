@@ -6168,8 +6168,8 @@ void massive_umap_repulse(float* layout,
   }
 }
 
-template <typename Function>
-void massive_umap_scan(CsrGraphSource& graph, int chunk_rows,
+template <typename Graph, typename Function>
+void massive_umap_scan(Graph& graph, int chunk_rows,
                        std::uint64_t max_edges, Function consume);
 
 void massive_umap_delta_add(std::atomic<std::int64_t>* delta,
@@ -6213,9 +6213,8 @@ int massive_umap_synchronized_edge(const float* layout,
   int sampled = 0;
   for (int sample = 0; sample < negatives; ++sample) {
     const auto negative = fastembedr_umap_negative_vertex(
-      static_cast<int>(vertices), seed, epoch,
-      static_cast<std::size_t>(sample_edge), sample);
-    if (negative == static_cast<int>(head)) continue;
+      vertices, seed, epoch, sample_edge, sample);
+    if (negative == head) continue;
     ++sampled;
     double negative_distance = 0.0;
     for (int axis = 0; axis < dimensions; ++axis) {
@@ -6236,8 +6235,9 @@ int massive_umap_synchronized_edge(const float* layout,
   return sampled;
 }
 
+template <typename Graph>
 std::vector<std::uint64_t> massive_umap_worker_offsets(
-    CsrGraphSource& graph, int workers, int chunk_rows,
+    Graph& graph, int workers, int chunk_rows,
     std::uint64_t max_edges, double min_weight) {
   std::vector<std::uint64_t> offsets(workers + 1, 0);
   int worker = 0;
@@ -6254,8 +6254,9 @@ std::vector<std::uint64_t> massive_umap_worker_offsets(
   return offsets;
 }
 
+template <typename Graph>
 std::pair<std::uint64_t, std::uint64_t>
-massive_umap_synchronized_epoch(CsrGraphSource& graph,
+massive_umap_synchronized_epoch(Graph& graph,
     const std::string& offsets_path, const std::string& indices_path,
     const std::string& weights_path, float* layout,
     std::atomic<std::int64_t>* delta, std::uint64_t elements,
@@ -6278,14 +6279,14 @@ massive_umap_synchronized_epoch(CsrGraphSource& graph,
   parallel_rows(graph.vertices(), workers,
     [&](std::uint64_t begin, std::uint64_t end, int worker) {
       try {
-        CsrGraphSource source(offsets_path, indices_path,
-                              weights_path, graph.vertices(), "stream");
+        Graph source(offsets_path, indices_path, weights_path,
+                     graph.vertices(), "stream");
         auto active_edge = worker_offsets[worker];
         for (auto first = begin + 1; first <= end;) {
           const auto rows = std::min(source.bounded_rows(first,
             chunk_rows, max_edges, true), end - first + 1);
           source.visit(first, rows,
-            [&](std::uint64_t head, std::uint32_t tail,
+            [&](std::uint64_t head, std::uint64_t tail,
                 float weight, std::uint64_t) {
               if (weight < threshold) return;
               const auto sample_edge = active_edge++;
@@ -6328,15 +6329,15 @@ massive_umap_synchronized_epoch(CsrGraphSource& graph,
   return total;
 }
 
-template <typename Function>
-void massive_umap_scan(CsrGraphSource& graph, int chunk_rows,
+template <typename Graph, typename Function>
+void massive_umap_scan(Graph& graph, int chunk_rows,
                        std::uint64_t max_edges, Function consume) {
   for (std::uint64_t first = 1; first <= graph.vertices();) {
     const auto count = graph.bounded_rows(first, chunk_rows,
                                           max_edges, true);
     const auto edge_start = graph.offset(first - 1);
     graph.visit(first, count,
-      [&](std::uint64_t source, std::uint32_t target,
+      [&](std::uint64_t source, std::uint64_t target,
           float weight, std::uint64_t position) {
       consume(source - 1, target - 1, weight,
               edge_start + position);
@@ -6346,8 +6347,9 @@ void massive_umap_scan(CsrGraphSource& graph, int chunk_rows,
   }
 }
 
+template <typename Graph>
 std::pair<std::uint64_t, std::uint64_t> massive_umap_ordered_tail(
-    CsrGraphSource& graph, float* layout, int dimensions,
+    Graph& graph, float* layout, int dimensions,
     int chunk_rows, std::uint64_t max_edges, int start_epoch,
     int end_epoch, int total_epochs,
     int negative_rate, double learning_rate, double a, double b,
@@ -6373,9 +6375,8 @@ std::pair<std::uint64_t, std::uint64_t> massive_umap_ordered_tail(
           epoch, period, negative_rate);
         for (int sample = 0; sample < samples; ++sample) {
           const auto negative = fastembedr_umap_negative_vertex(
-            static_cast<int>(graph.vertices()), seed, epoch,
-            static_cast<std::size_t>(sample_edge), sample);
-          if (negative == static_cast<int>(head)) continue;
+            graph.vertices(), seed, epoch, sample_edge, sample);
+          if (negative == head) continue;
           massive_umap_repulse(layout, head, negative, dimensions,
                                 a, b, gamma, alpha);
           ++counts.second;
@@ -6406,7 +6407,8 @@ class MappedUmapLayout {
                    int chunk_rows, std::uint64_t bytes, bool resume)
       : partial_(output + ".part"), mapped_(nullptr), bytes_(bytes) {
 #if defined(__unix__) || defined(__APPLE__)
-    if (bytes > std::numeric_limits<std::size_t>::max()) {
+    if (bytes > std::numeric_limits<std::size_t>::max() ||
+        bytes > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max())) {
       Rcpp::stop("UMAP layout exceeds the mmap address range.");
     }
     const int flags = resume ? O_WRONLY | O_NOFOLLOW :
@@ -6499,55 +6501,19 @@ class MappedUmapLayout {
   std::uint64_t bytes_;
 };
 
-}  // namespace
-
-// [[Rcpp::export]]
-List massive_umap_optimize_cpp(std::string offsets_path,
-                               std::string indices_path,
-                               std::string weights_path,
-                               double n_vertices,
-                               std::string init_path,
-                               std::string init_format,
-                               int dimensions, std::string output,
-                               int n_epochs, int negative_sample_rate,
-                               double learning_rate, double min_dist,
-                               double repulsion_strength, int seed,
-                               int chunk_rows, double memory_limit_bytes,
-                               int start_epoch = 0,
-                               double positive_done = 0,
-                               double negative_done = 0,
-                               int checkpoint_every = 0,
-                               SEXP checkpoint_callback = R_NilValue,
-                               std::string layout_storage = "memory",
-                               int n_threads = 1,
-                               std::string cpu_update = "sgd") {
-  require_little_endian();
-  if (dimensions < 2 || dimensions > 3 || n_epochs < 2 ||
-      negative_sample_rate < 0 || negative_sample_rate > 1000 ||
-      !std::isfinite(learning_rate) || learning_rate <= 0.0 ||
-      !std::isfinite(min_dist) || min_dist < 0.0 || min_dist > 1.0 ||
-      !std::isfinite(repulsion_strength) || repulsion_strength <= 0.0 ||
-      chunk_rows < 1 || start_epoch < 0 || start_epoch > n_epochs ||
-      checkpoint_every < 0 ||
-      (start_epoch > 0 && checkpoint_every == 0) ||
-      (checkpoint_every > 0 && checkpoint_callback == R_NilValue) ||
-      (checkpoint_every == 0 && checkpoint_callback != R_NilValue) ||
-      (layout_storage != "memory" && layout_storage != "mmap") ||
-      n_threads < 1 || n_threads > 128 ||
-      (cpu_update != "sgd" && cpu_update != "synchronized") ||
-      (cpu_update == "sgd" && n_threads != 1)) {
-    Rcpp::stop("Invalid experimental UMAP optimizer settings.");
-  }
-  const auto initial_positive = whole_number(positive_done,
-                                             "positive updates");
-  const auto initial_negative = whole_number(negative_done,
-                                             "negative updates");
-  if (layout_storage == "mmap" &&
-      init_path == output + ".part") {
-    Rcpp::stop("UMAP mapped input cannot be its output .part file.");
-  }
-  CsrGraphSource graph(offsets_path, indices_path, weights_path,
-                       n_vertices, "stream");
+template <typename Graph>
+List massive_umap_cpu_fit(Graph& graph, int row_bits,
+    const std::string& offsets_path, const std::string& indices_path,
+    const std::string& weights_path, const std::string& init_path,
+    const std::string& init_format, const std::string& output, int dimensions,
+    int n_epochs, int negative_sample_rate, double learning_rate,
+    double min_dist, double repulsion_strength, int seed, int chunk_rows,
+    double memory_limit_bytes, int start_epoch, std::uint64_t initial_positive,
+    std::uint64_t initial_negative, int checkpoint_every,
+    SEXP checkpoint_callback,
+    const std::string& layout_storage, int n_threads,
+    const std::string& cpu_update) {
+  const double n_vertices = static_cast<double>(graph.vertices());
   FileMatrixSource init(init_path, init_format, "stream", n_vertices,
                         dimensions);
   const auto elements = checked_product(graph.vertices(), dimensions);
@@ -6624,27 +6590,32 @@ List massive_umap_optimize_cpp(std::string offsets_path,
   }
   std::uint64_t positive_updates = initial_positive;
   std::uint64_t negative_updates = initial_negative;
-  int next_percent = (start_epoch * 100 / n_epochs / 10 + 1) * 10;
+  int next_percent = (static_cast<std::int64_t>(start_epoch) * 10 / n_epochs +
+    1) * 10;
   for (int epoch = start_epoch; epoch < n_epochs; ++epoch) {
+    std::pair<std::uint64_t, std::uint64_t> counts;
     if (cpu_update == "synchronized") {
-      const auto counts = massive_umap_synchronized_epoch(graph,
+      counts = massive_umap_synchronized_epoch(graph,
         offsets_path, indices_path, weights_path, layout,
         delta.get(), elements, dimensions, chunk_rows,
         max_edges, n_threads, epoch, n_epochs,
         negative_sample_rate, learning_rate, curve.first,
         curve.second, repulsion_strength, seed, max_weight,
         delta_scale, worker_offsets);
-      positive_updates += counts.first;
-      negative_updates += counts.second;
     } else {
-      const auto counts = massive_umap_ordered_tail(graph, layout,
+      counts = massive_umap_ordered_tail(graph, layout,
         dimensions, chunk_rows, max_edges, epoch, epoch + 1,
         n_epochs, negative_sample_rate, learning_rate,
         curve.first, curve.second, repulsion_strength, seed,
         max_weight);
-      positive_updates += counts.first;
-      negative_updates += counts.second;
     }
+    constexpr std::uint64_t exact_limit = 9007199254740991ULL;
+    if (counts.first > exact_limit - positive_updates ||
+        counts.second > exact_limit - negative_updates) {
+      Rcpp::stop("UMAP update counts exceed exact R numeric range.");
+    }
+    positive_updates += counts.first;
+    negative_updates += counts.second;
     for (std::uint64_t element = 0; element < elements; ++element) {
       if (!std::isfinite(layout[element])) {
         Rcpp::stop("Experimental UMAP layout became non-finite.");
@@ -6670,10 +6641,70 @@ List massive_umap_optimize_cpp(std::string offsets_path,
   return List::create(
     Rcpp::Named("n_vertices") = static_cast<double>(graph.vertices()),
     Rcpp::Named("n_edges") = static_cast<double>(graph.edges()),
+    Rcpp::Named("optimizer_row_bits") = row_bits,
     Rcpp::Named("positive_updates") =
       static_cast<double>(positive_updates),
     Rcpp::Named("negative_updates") =
       static_cast<double>(negative_updates));
+}
+
+}  // namespace
+
+// [[Rcpp::export]]
+List massive_umap_optimize_cpp(std::string offsets_path,
+                               std::string indices_path,
+                               std::string weights_path,
+                               double n_vertices,
+                               std::string init_path,
+                               std::string init_format,
+                               int dimensions, std::string output,
+                               int n_epochs, int negative_sample_rate,
+                               double learning_rate, double min_dist,
+                               double repulsion_strength, int seed,
+                               int chunk_rows, double memory_limit_bytes,
+                               int start_epoch = 0,
+                               double positive_done = 0,
+                               double negative_done = 0,
+                               int checkpoint_every = 0,
+                               SEXP checkpoint_callback = R_NilValue,
+                               std::string layout_storage = "memory",
+                               int n_threads = 1,
+                               std::string cpu_update = "sgd") {
+  require_little_endian();
+  if (dimensions < 2 || dimensions > 3 || n_epochs < 2 ||
+      negative_sample_rate < 0 || negative_sample_rate > 1000 ||
+      !std::isfinite(learning_rate) || learning_rate <= 0.0 ||
+      !std::isfinite(min_dist) || min_dist < 0.0 || min_dist > 1.0 ||
+      !std::isfinite(repulsion_strength) || repulsion_strength <= 0.0 ||
+      chunk_rows < 1 || start_epoch < 0 || start_epoch > n_epochs ||
+      checkpoint_every < 0 ||
+      (start_epoch > 0 && checkpoint_every == 0) ||
+      (checkpoint_every > 0 && checkpoint_callback == R_NilValue) ||
+      (checkpoint_every == 0 && checkpoint_callback != R_NilValue) ||
+      (layout_storage != "memory" && layout_storage != "mmap") ||
+      n_threads < 1 || n_threads > 128 ||
+      (cpu_update != "sgd" && cpu_update != "synchronized") ||
+      (cpu_update == "sgd" && n_threads != 1)) {
+    Rcpp::stop("Invalid experimental UMAP optimizer settings.");
+  }
+  const auto initial_positive = whole_number(positive_done,
+                                             "positive updates");
+  const auto initial_negative = whole_number(negative_done,
+                                             "negative updates");
+  if (layout_storage == "mmap" &&
+      init_path == output + ".part") {
+    Rcpp::stop("UMAP mapped input cannot be its output .part file.");
+  }
+  return with_csr_source(offsets_path, indices_path, weights_path,
+    n_vertices, "stream", [&](auto& graph, auto wide) {
+      const int row_bits = decltype(wide)::value ? 64 : 32;
+      return massive_umap_cpu_fit(graph, row_bits, offsets_path, indices_path,
+        weights_path, init_path, init_format, output, dimensions, n_epochs,
+        negative_sample_rate, learning_rate, min_dist, repulsion_strength,
+        seed, chunk_rows, memory_limit_bytes, start_epoch, initial_positive,
+        initial_negative, checkpoint_every, checkpoint_callback,
+        layout_storage, n_threads, cpu_update);
+    });
 }
 
 // [[Rcpp::export]]

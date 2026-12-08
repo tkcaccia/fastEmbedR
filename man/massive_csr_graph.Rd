@@ -24,7 +24,7 @@ edge positions and target IDs are one-based. Neighbor IDs must be
 strictly increasing within each row and weights must lie between zero
 and one. A bounded sequential scan validates every row and edge.
 The file must contain at least one edge. Graphs with uint64 IDs or more
-than 2^31 - 1 vertices support inspection. The optimizers and graph
-transformations use the standard 32-bit route.
+than 2^31 - 1 vertices support inspection and file-backed CPU
+embedding. A UMAP fit also requires a validated fuzzy graph manifest.
 }
 \keyword{internal}
