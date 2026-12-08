@@ -660,7 +660,8 @@ massive_tsne_cuda_buffers <- function(graph, dimensions, grid, access,
     fixed_ram <- 64 * 1024^2 + mapped
     fft_bytes <- if (dimensions == 3L)
         2 * (2 * grid)^3 * 8 else 9 * (2 * grid)^2 * 8
-    fixed_vram <- n * (dimensions * 16 + 8) + fft_bytes + 256 * 1024^2
+    row_bytes <- dimensions * 16 + if (dimensions == 3L) 8 else 0
+    fixed_vram <- n * row_bytes + fft_bytes + 256 * 1024^2
     free <- 0.8 * massive_auto_cuda_free(devices, n)
     requested <- if (is.list(memory_limit))
         fastembedr_device_memory_limit(memory_limit) else Inf

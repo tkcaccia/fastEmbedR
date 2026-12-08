@@ -2376,11 +2376,19 @@ __global__ void opentsne_fft_clear_kernel(cufftComplex* mass,
   }
 }
 
+__device__ __forceinline__ float2 tsne_fft_grid_point(float x, float y,
+    const double* stats, int grid_size) {
+  const float scale = static_cast<float>(stats[3]);
+  const float last = static_cast<float>(grid_size - 1);
+  return make_float2(
+    fminf(last, fmaxf(0.0f, (x - static_cast<float>(stats[0])) * scale)),
+    fminf(last, fmaxf(0.0f, (y - static_cast<float>(stats[1])) * scale)));
+}
+
 __global__ void opentsne_fft_scatter_kernel(const float* current,
                                             cufftComplex* mass,
                                             cufftComplex* mass_x,
                                             cufftComplex* mass_y,
-                                            float2* grid_pos,
                                             const double* stats,
                                             int n,
                                             int grid_size,
@@ -2390,10 +2398,9 @@ __global__ void opentsne_fft_scatter_kernel(const float* current,
   const std::size_t base = static_cast<std::size_t>(row) * 2u;
   const float x = current[base];
   const float y = current[base + 1u];
-  const float gx_raw = (x - static_cast<float>(stats[0])) * static_cast<float>(stats[3]);
-  const float gy_raw = (y - static_cast<float>(stats[1])) * static_cast<float>(stats[3]);
-  const float gx = fminf(static_cast<float>(grid_size - 1), fmaxf(0.0f, gx_raw));
-  const float gy = fminf(static_cast<float>(grid_size - 1), fmaxf(0.0f, gy_raw));
+  const auto point = tsne_fft_grid_point(x, y, stats, grid_size);
+  const float gx = point.x;
+  const float gy = point.y;
   const int x0 = min(grid_size - 2, max(0, static_cast<int>(floorf(gx))));
   const int y0 = min(grid_size - 2, max(0, static_cast<int>(floorf(gy))));
   const int x1 = x0 + 1;
@@ -2420,7 +2427,6 @@ __global__ void opentsne_fft_scatter_kernel(const float* current,
   atomicAdd(&mass_y[p10].x, w10 * y);
   atomicAdd(&mass_y[p01].x, w01 * y);
   atomicAdd(&mass_y[p11].x, w11 * y);
-  grid_pos[row] = make_float2(gx, gy);
 }
 
 __global__ void opentsne_fft_multiply_all_kernel(const cufftComplex* mass,
@@ -2475,7 +2481,8 @@ static __device__ __forceinline__ float bilinear_grid_complex_real(
 }
 
 __global__ void opentsne_fft_sum_q_kernel(const cufftComplex* q_grid,
-                                          const float2* grid_pos,
+                                          const float* current,
+                                          const double* stats,
                                           double* partial,
                                           int n,
                                           int fft_size,
@@ -2487,7 +2494,8 @@ __global__ void opentsne_fft_sum_q_kernel(const cufftComplex* q_grid,
   for (auto row = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
          threadIdx.x; row < static_cast<std::size_t>(n);
        row += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
-    const float2 gp = grid_pos[row];
+    const auto gp = tsne_fft_grid_point(
+      current[2 * row], current[2 * row + 1], stats, grid_size);
     local += static_cast<double>(
       fft_scale * bilinear_grid_complex_real(q_grid, fft_size, grid_size, gp.x, gp.y)
     );
@@ -2516,7 +2524,8 @@ __global__ void opentsne_fft_finalize_sum_q_kernel(const double* partial,
     if (tid < stride) shared[tid] += shared[tid + stride];
     __syncthreads();
   }
-  if (tid == 0) stats[0] = shared[0];
+  // The FFT has consumed the spacing, while interpolation needs both origins.
+  if (tid == 0) stats[2] = shared[0];
 }
 
 __global__ void opentsne_fft_repulsive_gradient_kernel(const float* current,
@@ -2524,7 +2533,6 @@ __global__ void opentsne_fft_repulsive_gradient_kernel(const float* current,
                                                        const cufftComplex* q2_grid,
                                                        const cufftComplex* xq2_grid,
                                                        const cufftComplex* yq2_grid,
-                                                       const float2* grid_pos,
                                                        const double* stats,
                                                        int n,
                                                        int fft_size,
@@ -2533,14 +2541,15 @@ __global__ void opentsne_fft_repulsive_gradient_kernel(const float* current,
   const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (row >= n) return;
   const std::size_t base = static_cast<std::size_t>(row) * 2u;
-  const float2 gp = grid_pos[row];
-  const double sum_q = fmax(stats[0] - static_cast<double>(n), 1.0e-12);
+  const float x = current[base], y = current[base + 1u];
+  const auto gp = tsne_fft_grid_point(x, y, stats, grid_size);
+  const double sum_q = fmax(stats[2] - static_cast<double>(n), 1.0e-12);
   const float inv_sum_q = static_cast<float>(1.0 / sum_q);
   const float q2 = fft_scale * bilinear_grid_complex_real(q2_grid, fft_size, grid_size, gp.x, gp.y);
   const float xq2 = fft_scale * bilinear_grid_complex_real(xq2_grid, fft_size, grid_size, gp.x, gp.y);
   const float yq2 = fft_scale * bilinear_grid_complex_real(yq2_grid, fft_size, grid_size, gp.x, gp.y);
-  grad[base] = -(current[base] * q2 - xq2) * inv_sum_q;
-  grad[base + 1u] = -(current[base + 1u] * q2 - yq2) * inv_sum_q;
+  grad[base] = -(x * q2 - xq2) * inv_sum_q;
+  grad[base + 1u] = -(y * q2 - yq2) * inv_sum_q;
 }
 
 __global__ void opentsne_sparse_attractive_kernel(const int* indices,
@@ -7659,7 +7668,6 @@ extern "C" int fastembedr_cuda_opentsne_fft_grid_size(const int n) {
 struct TsneFft2dIteration {
   const float* current;
   float* gradient;
-  float2* grid_position;
   cufftComplex* slab;
   double* partial;
   double* stats;
@@ -7704,8 +7712,7 @@ struct TsneFft2dIteration {
     if (check_launches && check_cuda(cudaGetLastError(),
         "opentsne_fft_clear_kernel launch")) return 1;
     opentsne_fft_scatter_kernel<<<point_blocks, threads, 0, stream>>>(
-      current, mass, mass_x, mass_y, grid_position,
-      stats, n, grid_size, fft_size);
+      current, mass, mass_x, mass_y, stats, n, grid_size, fft_size);
     if (check_launches && check_cuda(cudaGetLastError(),
         "opentsne_fft_scatter_kernel launch")) return 1;
     if (check_cufft(cufftExecC2C(forward, slab, slab,
@@ -7719,7 +7726,7 @@ struct TsneFft2dIteration {
         CUFFT_INVERSE), "cufftExecC2C(opentsne inverse batch)")) return 1;
     opentsne_fft_sum_q_kernel<<<point_blocks, threads,
       threads * sizeof(double), stream>>>(
-      q, grid_position, partial, n, fft_size, grid_size, scale);
+      q, current, stats, partial, n, fft_size, grid_size, scale);
     if (check_launches && check_cuda(cudaGetLastError(),
         "opentsne_fft_sum_q_kernel launch")) return 1;
     opentsne_fft_finalize_sum_q_kernel<<<1, threads,
@@ -7729,8 +7736,7 @@ struct TsneFft2dIteration {
         "opentsne_fft_finalize_sum_q_kernel launch")) return 1;
     opentsne_fft_repulsive_gradient_kernel<<<point_blocks,
       threads, 0, stream>>>(
-      current, gradient, q2, xq2, yq2, grid_position,
-      stats, n, fft_size, grid_size, scale);
+      current, gradient, q2, xq2, yq2, stats, n, fft_size, grid_size, scale);
     if (check_launches && check_cuda(cudaGetLastError(),
         "opentsne_fft_repulsive_gradient_kernel launch")) return 1;
     return 0;
@@ -7799,7 +7805,6 @@ struct MassiveTsneCudaContext {
   float* gradient = nullptr;
   float* gains = nullptr;
   float* update = nullptr;
-  float2* grid_position = nullptr;
   cufftComplex* slab = nullptr;
   cufftComplex* mass3d = nullptr;
   cufftComplex* kernel3d = nullptr;
@@ -7960,7 +7965,6 @@ MassiveTsneCudaContext* massive_tsne_cuda_create_impl(
   const std::size_t partial = static_cast<std::size_t>(
     std::max(ctx->layout_blocks * 4, ctx->point_blocks * 2));
   const std::size_t fft_2d_bytes = fft_enabled && dimensions == 2 ?
-    n * sizeof(float2) +
     grid * 9u * sizeof(cufftComplex) : 0u;
   const std::size_t fft_3d_bytes = fft_enabled && dimensions == 3 ?
     2u * grid * sizeof(cufftComplex) +
@@ -8000,8 +8004,6 @@ MassiveTsneCudaContext* massive_tsne_cuda_create_impl(
   ctx->gains = ctx->workspace.alloc<float>(layout, "t-SNE gains");
   ctx->update = ctx->workspace.alloc<float>(layout, "t-SNE update");
   if (fft_enabled && dimensions == 2) {
-    ctx->grid_position = ctx->workspace.alloc<float2>(n,
-      "t-SNE grid");
     ctx->slab = ctx->workspace.alloc<cufftComplex>(9u * grid,
       "t-SNE FFT slab");
   }
@@ -8039,8 +8041,7 @@ MassiveTsneCudaContext* massive_tsne_cuda_create_impl(
     "t-SNE weights");
   if (ctx->current == nullptr || ctx->gradient == nullptr ||
       ctx->gains == nullptr || ctx->update == nullptr ||
-      (fft_enabled && dimensions == 2 &&
-        (ctx->grid_position == nullptr || ctx->slab == nullptr)) ||
+      (fft_enabled && dimensions == 2 && ctx->slab == nullptr) ||
       (dimensions == 3 && (ctx->bounds3d == nullptr ||
         ctx->params3d == nullptr || ctx->center3d == nullptr)) ||
       (fft_enabled && dimensions == 3 &&
@@ -8247,7 +8248,7 @@ extern "C" int fastembedr_massive_tsne_cuda_begin(void* raw) {
     status = massive_tsne_cuda_repulsion_3d(ctx);
   } else {
     const TsneFft2dIteration repulsion = {
-      ctx->current, ctx->gradient, ctx->grid_position, ctx->slab,
+      ctx->current, ctx->gradient, ctx->slab,
       ctx->partial, ctx->stats, ctx->forward, ctx->inverse,
       ctx->stream, ctx->n, ctx->grid_size, ctx->fft_size,
       ctx->layout_blocks, ctx->point_blocks, ctx->fft_blocks, 256
@@ -9395,7 +9396,6 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
   const std::size_t required_bytes =
     input_items * sizeof(float) +
     embed_items * 4u * sizeof(float) +
-    static_cast<std::size_t>(n) * sizeof(float2) +
     complex_items * 9u * sizeof(cufftComplex) +
     partial_items * sizeof(double) +
     4u * sizeof(double);
@@ -9407,7 +9407,6 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
   float* d_grad = nullptr;
   float* d_gains = nullptr;
   float* d_update = nullptr;
-  float2* d_grid_pos = nullptr;
   cufftComplex* d_fft_slab = nullptr;
   cufftComplex* d_mass = nullptr;
   cufftComplex* d_mass_x = nullptr;
@@ -9494,7 +9493,6 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
   d_grad = workspace.alloc<float>(embed_items, "opentsne gradient");
   d_gains = workspace.alloc<float>(embed_items, "opentsne gains");
   d_update = workspace.alloc<float>(embed_items, "opentsne update");
-  d_grid_pos = workspace.alloc<float2>(static_cast<std::size_t>(n), "opentsne grid_pos");
   d_fft_slab = workspace.alloc<cufftComplex>(complex_items * 9u, "opentsne batched fft slab");
   if (d_fft_slab != nullptr) {
     d_mass = d_fft_slab;
@@ -9510,7 +9508,7 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
   d_partial = workspace.alloc<double>(partial_items, "opentsne partial");
   d_stats = workspace.alloc<double>(4u, "opentsne stats");
   if (d_probabilities == nullptr || d_current == nullptr || d_grad == nullptr ||
-      d_gains == nullptr || d_update == nullptr || d_grid_pos == nullptr ||
+      d_gains == nullptr || d_update == nullptr ||
       d_fft_slab == nullptr || d_mass == nullptr || d_mass_x == nullptr || d_mass_y == nullptr ||
       d_kernel_q == nullptr || d_kernel_q2 == nullptr || d_q == nullptr ||
       d_q2 == nullptr || d_xq2 == nullptr || d_yq2 == nullptr ||
@@ -9605,7 +9603,7 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
 
   const int total_iter = early_exaggeration_iter + n_iter;
   const TsneFft2dIteration repulsion = {
-    d_current, d_grad, d_grid_pos, d_fft_slab,
+    d_current, d_grad, d_fft_slab,
     d_partial, d_stats, plan_forward, plan_inverse,
     stream, n, grid_size, fft_size, layout_stat_blocks,
     point_blocks, fft_blocks, threads
