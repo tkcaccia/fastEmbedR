@@ -1049,6 +1049,7 @@ massive_landmark_knn_sharded <- function(x, reference, k, output,
 #' @param first First one-based query row.
 #' @param n Number of consecutive query rows to inspect.
 #' @return A list of resident `indices` and `distances` matrices.
+#'   Large neighbor IDs are returned as exact doubles.
 #' @keywords internal
 massive_read_knn_rows <- function(x, first = 1, n = 6L) {
     if (!inherits(x, "fastEmbedR_massive_knn")) {

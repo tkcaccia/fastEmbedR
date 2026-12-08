@@ -1,3 +1,5 @@
+#include <climits>
+#include <filesystem>
 #include <Rcpp.h>
 #include <faissR_api_v1.h>
 #include <algorithm>
@@ -321,14 +323,21 @@ Rcpp::List massive_read_knn_rows_cpp(
       Rcpp::Named("count") = count,
       Rcpp::Named("max_bytes") = max_bytes);
   Rcpp::List out = faissR_get_knn_rows_read_v1()(args);
-  Rcpp::IntegerMatrix indices(out["indices"]);
+  SEXP indices = out["indices"];
+  const bool wide_ids = n_reference > INT_MAX ||
+    std::filesystem::path(indices_path).extension() == ".u64";
+  if (!Rf_isMatrix(indices) || TYPEOF(indices) !=
+      (wide_ids ? REALSXP : INTSXP)) {
+    Rcpp::stop("faissR KNN row reader returned the wrong index type");
+  }
+  const Rcpp::IntegerVector dimensions(Rf_getAttrib(indices, R_DimSymbol));
   Rcpp::NumericMatrix distances(out["distances"]);
   if (Rcpp::as<std::string>(out["provider"]) != "faissR" ||
       Rcpp::as<std::string>(out["backend_used"]) !=
         "faissr_cpu_knn_rows_read" ||
       Rcpp::as<std::string>(out["method"]) !=
         "bounded_file_rows" ||
-      indices.nrow() != count || indices.ncol() != k ||
+      dimensions[0] != count || dimensions[1] != k ||
       distances.nrow() != count || distances.ncol() != k) {
     Rcpp::stop("faissR KNN row reader changed provider or shape");
   }
