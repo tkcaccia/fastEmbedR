@@ -618,7 +618,7 @@ massive_tsne_resource_plan <- function(graph, init, path,
     if (n > .Machine$integer.max) stop(
         "FFT row count exceeds the native integer limit.", call. = FALSE)
     coords <- n * init$ncol
-    wide_coords <- backend == "cpu" ||
+    wide_coords <- backend %in% c("cpu", "metal") ||
         (backend == "cuda" && length(devices) == 1L)
     if (coords > .Machine$integer.max && !wide_coords) stop(
         "FFT coordinate count exceeds the native integer limit.",

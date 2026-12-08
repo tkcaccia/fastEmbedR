@@ -179,3 +179,21 @@ test_that("CPU t-SNE admits wide coordinate counts in 2D and 3D", {
             .5, .8, .01, 5, 2L), "input or output file is invalid")
     }
 })
+
+test_that("Metal t-SNE plans file-backed coordinates beyond 2^32", {
+    local_mocked_bindings(
+        massive_available_ram_bytes = function() 256 * 1024^3,
+        massive_disk_available_cpp = function(...) 1e12,
+        .package = "fastEmbedR")
+    rows <- ceiling(2^32 / 3)
+    graph <- list(n_vertices = rows, n_edges = rows * 30)
+    plan <- fastEmbedR:::massive_tsne_resource_plan(
+        graph, list(ncol = 3L), "output.f32", "192GB", "metal", NULL,
+        graph_access = "stream", edge_chunk_capacity = 8388608L)
+    expect_equal(plan$state_bytes, rows * 36)
+    graph$n_vertices <- 2^31
+    expect_error(fastEmbedR:::massive_tsne_resource_plan(
+        graph, list(ncol = 3L), "output.f32", "192GB", "metal", NULL,
+        graph_access = "stream", edge_chunk_capacity = 8388608L),
+        "row count")
+})

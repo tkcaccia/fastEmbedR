@@ -58,7 +58,7 @@ void point_weights_3d(device const float* y, uint row,
                       thread float d[3][4]) {
   float lower[3] = {g.lower_x, g.lower_y, g.lower_z};
   for (uint axis = 0; axis < 3; ++axis) {
-    float coord = (y[row * 3u + axis] - lower[axis]) *
+    float coord = (y[ulong(row) * 3u + axis] - lower[axis]) *
       g.inv_spacing;
     int cell = clamp(int(floor(coord)), 1, int(g.grid) - 3);
     start[axis] = cell - 1;
@@ -78,9 +78,9 @@ kernel void bounds_blocks_3d(
   Bounds3d b = {INFINITY, -INFINITY, INFINITY, -INFINITY,
                 INFINITY, -INFINITY, 0.0f, 0.0f, 0.0f};
   for (uint i = begin; i < min(n, begin + block_size); ++i) {
-    float x = y[i * 3u];
-    float yy = y[i * 3u + 1u];
-    float z = y[i * 3u + 2u];
+    float x = y[ulong(i) * 3u];
+    float yy = y[ulong(i) * 3u + 1u];
+    float z = y[ulong(i) * 3u + 2u];
     b.min_x = min(b.min_x, x);
     b.max_x = max(b.max_x, x);
     b.min_y = min(b.min_y, yy);
@@ -218,11 +218,11 @@ kernel void scatter_fft_3d(
           memory_order_relaxed);
       }
   if (g.cutoff2 <= 0.01f) return;
-  int bx = clamp(int((y[row * 3u] - g.lower_x) / g.cutoff),
+  int bx = clamp(int((y[ulong(row) * 3u] - g.lower_x) / g.cutoff),
                  0, int(g.bins) - 1);
-  int by = clamp(int((y[row * 3u + 1u] - g.lower_y) /
+  int by = clamp(int((y[ulong(row) * 3u + 1u] - g.lower_y) /
                      g.cutoff), 0, int(g.bins) - 1);
-  int bz = clamp(int((y[row * 3u + 2u] - g.lower_z) /
+  int bz = clamp(int((y[ulong(row) * 3u + 2u] - g.lower_z) /
                      g.cutoff), 0, int(g.bins) - 1);
   uint bin = (uint(bz) * g.bins + uint(by)) * g.bins +
     uint(bx);
@@ -306,8 +306,8 @@ kernel void gather_fft_3d(
   long near_value_fixed = 0;
   long near_slope_fixed[3] = {};
   if (g.cutoff2 > 0.01f) {
-    float3 yi = float3(y[row * 3u], y[row * 3u + 1u],
-                       y[row * 3u + 2u]);
+    float3 yi = float3(y[ulong(row) * 3u], y[ulong(row) * 3u + 1u],
+                       y[ulong(row) * 3u + 2u]);
     int3 cell = clamp(int3((yi - float3(g.lower_x,
                                       g.lower_y,
                                       g.lower_z)) / g.cutoff),
@@ -325,8 +325,8 @@ kernel void gather_fft_3d(
                j >= 0; j = bin_next[uint(j)]) {
             if (uint(j) == row) continue;
             float3 diff = yi - float3(
-              y[uint(j) * 3u], y[uint(j) * 3u + 1u],
-              y[uint(j) * 3u + 2u]
+              y[ulong(j) * 3u], y[ulong(j) * 3u + 1u],
+              y[ulong(j) * 3u + 2u]
             );
             float d2 = dot(diff, diff);
             if (d2 >= g.cutoff2) continue;
@@ -351,7 +351,7 @@ kernel void gather_fft_3d(
     (1.0f / 16777216.0f);
   row_q[row] = value;
   for (uint axis = 0u; axis < 3u; ++axis) {
-    repulsive[row * 3u + axis] = 0.5f *
+    repulsive[ulong(row) * 3u + axis] = 0.5f *
       ((slope[axis] - self_slope[axis]) * g.inv_spacing +
        float(near_slope_fixed[axis]) *
          (1.0f / 16777216.0f));
@@ -405,10 +405,15 @@ struct Update3d {
 kernel void scale_repulsive_tsne_3d(
   device float* gradient [[buffer(0)]],
   device const float* inv_sum_q [[buffer(1)]],
-  constant uint& values [[buffer(2)]],
-  uint pos [[thread_position_in_grid]]
+  constant uint& n [[buffer(2)]],
+  uint row [[thread_position_in_grid]]
 ) {
-  if (pos < values) gradient[pos] *= inv_sum_q[0];
+  if (row >= n) return;
+  const ulong pos = ulong(row) * 3u;
+  const float scale = inv_sum_q[0];
+  gradient[pos] *= scale;
+  gradient[pos + 1u] *= scale;
+  gradient[pos + 2u] *= scale;
 }
 
 kernel void attract_tsne_3d(
@@ -426,24 +431,24 @@ kernel void attract_tsne_3d(
 ) {
   if (local_row >= count) return;
   const uint row = first_row + local_row;
-  float3 total = float3(gradient[row * 3u],
-    gradient[row * 3u + 1u], gradient[row * 3u + 2u]);
+  float3 total = float3(gradient[ulong(row) * 3u],
+    gradient[ulong(row) * 3u + 1u], gradient[ulong(row) * 3u + 2u]);
   for (ulong edge = row_ptr[local_row] - edge_base;
        edge < row_ptr[local_row + 1u] - edge_base; ++edge) {
     const uint neighbor = uint(col[edge]) - index_base;
     const float3 diff = float3(
-      y[row * 3u] - y[neighbor * 3u],
-      y[row * 3u + 1u] - y[neighbor * 3u + 1u],
-      y[row * 3u + 2u] - y[neighbor * 3u + 2u]);
+      y[ulong(row) * 3u] - y[ulong(neighbor) * 3u],
+      y[ulong(row) * 3u + 1u] - y[ulong(neighbor) * 3u + 1u],
+      y[ulong(row) * 3u + 2u] - y[ulong(neighbor) * 3u + 2u]);
     const float factor = exaggeration * p[edge] /
       (1.0f + dot(diff, diff));
     total.x += factor * diff.x;
     total.y += factor * diff.y;
     total.z += factor * diff.z;
   }
-  gradient[row * 3u] = total.x;
-  gradient[row * 3u + 1u] = total.y;
-  gradient[row * 3u + 2u] = total.z;
+  gradient[ulong(row) * 3u] = total.x;
+  gradient[ulong(row) * 3u + 1u] = total.y;
+  gradient[ulong(row) * 3u + 2u] = total.z;
 }
 
 kernel void update_tsne_3d(
@@ -467,7 +472,7 @@ kernel void update_tsne_3d(
   if (row >= params.n) return;
   float grad[3];
   for (uint axis = 0u; axis < 3u; ++axis) {
-    grad[axis] = repulsive[row * 3u + axis] *
+    grad[axis] = repulsive[ulong(row) * 3u + axis] *
       (streamed ? 1.0f : inv_sum_q[0]);
   }
   if (!streamed) {
@@ -475,9 +480,9 @@ kernel void update_tsne_3d(
          edge < row_ptr[local_row + 1u] - edge_base; ++edge) {
       uint neighbor = uint(col[edge]) - index_base;
       float3 diff = float3(
-        y[row * 3u] - y[neighbor * 3u],
-        y[row * 3u + 1u] - y[neighbor * 3u + 1u],
-        y[row * 3u + 2u] - y[neighbor * 3u + 2u]);
+        y[ulong(row) * 3u] - y[ulong(neighbor) * 3u],
+        y[ulong(row) * 3u + 1u] - y[ulong(neighbor) * 3u + 1u],
+        y[ulong(row) * 3u + 2u] - y[ulong(neighbor) * 3u + 2u]);
       float factor = params.exaggeration * p[edge] /
         (1.0f + dot(diff, diff));
       grad[0] += factor * diff.x;
@@ -488,7 +493,7 @@ kernel void update_tsne_3d(
   float step[3];
   float step2 = 0.0f;
   for (uint axis = 0u; axis < 3u; ++axis) {
-    uint pos = row * 3u + axis;
+    const ulong pos = ulong(row) * 3u + axis;
     float old = updates[pos];
     float gain = gains[pos];
     gain = sign(old) != sign(grad[axis]) ?
@@ -503,7 +508,7 @@ kernel void update_tsne_3d(
     params.max_step_norm ?
     params.max_step_norm / (sqrt(step2) + 1.0e-12f) : 1.0f;
   for (uint axis = 0u; axis < 3u; ++axis) {
-    uint pos = row * 3u + axis;
+    const ulong pos = ulong(row) * 3u + axis;
     updates[pos] = step[axis] * scale;
     next[pos] = y[pos] + updates[pos];
   }
@@ -517,7 +522,7 @@ kernel void center_tsne_3d(
 ) {
   if (row >= n) return;
   for (uint axis = 0u; axis < 3u; ++axis) {
-    y[row * 3u + axis] -= center[axis];
+    y[ulong(row) * 3u + axis] -= center[axis];
   }
 }
 )METAL";
@@ -756,7 +761,6 @@ List run_metal_tsne_3d(
     std::uint64_t resident_buffer_cap = 0,
     std::uint64_t working_set_cap = 0) {
   if (initial.size() != static_cast<std::size_t>(n) * 3u ||
-      initial.size() > std::numeric_limits<std::uint32_t>::max() ||
       start_iter < 0 || start_iter > early_iter + normal_iter ||
       (start_iter > 0 && state_path.empty()) ||
       (checkpoint_every > 0 &&
@@ -947,9 +951,8 @@ List run_metal_tsne_3d(
     metal_tsne_3d_encode(optimize, pipe.sum, 1u,
                          {q_blocks, inv_sum_q}, {scalar(blocks)});
     if (stream != nullptr) {
-      const auto values = static_cast<std::uint32_t>(initial.size());
-      metal_tsne_3d_encode(optimize, pipe.scale, values,
-                           {gradient, inv_sum_q}, {scalar(values)});
+      metal_tsne_3d_encode(optimize, pipe.scale, rows,
+                           {gradient, inv_sum_q}, {scalar(rows)});
     }
     const bool early = iteration < early_iter;
     const double phase_exaggeration = early ?

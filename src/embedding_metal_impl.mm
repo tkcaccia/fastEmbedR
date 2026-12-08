@@ -10217,6 +10217,10 @@ List massive_tsne_optimize_metal_impl(
   }
   @autoreleasepool {
     MetalEmbeddingState& state = metal_embedding_state();
+    const auto layout_bytes = std::uint64_t(n) * dims * sizeof(float);
+    if (layout_bytes > state.device.maxBufferLength) {
+      Rcpp::stop("Metal t-SNE layout exceeds the device buffer limit.");
+    }
     const auto edges = metal_tsne_graph_edges(indices_path);
     const bool stream = graph_access == "stream";
     const bool stream_ids = graph_access == "stream_ids";
