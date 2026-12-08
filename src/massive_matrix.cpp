@@ -1102,8 +1102,8 @@ class FixedKnnGraphSource {
 using KnnGraphSource = FixedKnnGraphSource<std::uint32_t, false>;
 
 template <typename Function>
-List with_graph_encoding(const std::string& indices, double vertices,
-                         Function use) {
+decltype(auto) with_graph_encoding(const std::string& indices, double vertices,
+                                  Function use) {
   if (std::filesystem::path(indices).extension() == ".u64")
     return use(std::uint64_t{}, std::true_type{});
   if (vertices > std::numeric_limits<std::int32_t>::max())
@@ -2146,49 +2146,50 @@ void report_graph_progress(const char* stage, std::uint64_t done,
 void massive_csr_attraction(const std::string& offsets_path,
                             const std::string& indices_path,
                             const std::string& weights_path,
-                            int n, const std::string& access,
+                            std::uint64_t n, const std::string& access,
                             const std::vector<float>& y, int dims,
                             float exaggeration, int n_threads,
                             std::vector<float>& grad) {
-  const auto size = static_cast<std::size_t>(n) * dims;
   if (n < 2 || (dims != 2 && dims != 3) ||
-      y.size() != size || grad.size() != size ||
+      y.size() != checked_product(n, dims) || grad.size() != y.size() ||
       !std::isfinite(exaggeration) || exaggeration <= 0.0f ||
       n_threads < 1) {
     Rcpp::stop("Invalid massive t-SNE attraction buffers.");
   }
-  const int threads = std::min(n, n_threads);
+  const int threads = static_cast<int>(std::min<std::uint64_t>(n, n_threads));
   std::vector<std::exception_ptr> errors(threads);
-  parallel_rows(n, threads,
-    [&](std::uint64_t begin, std::uint64_t end, int worker) {
-      try {
-        CsrGraphSource graph(offsets_path, indices_path, weights_path,
-                             n, access);
-        for (std::uint64_t first = begin + 1; first <= end;) {
-          const auto count = std::min(graph.bounded_rows(
-            first, 8192, 1000000, true), end - first + 1);
-          graph.visit(first, count,
-            [&](std::uint64_t source, std::uint32_t target,
-                double weight, std::uint64_t) {
-              const auto from = static_cast<std::size_t>(source - 1) * dims;
-              const auto to = static_cast<std::size_t>(target - 1) * dims;
-              float difference[3] = {0.0f, 0.0f, 0.0f};
-              float squared = 0.0f;
-              for (int axis = 0; axis < dims; ++axis) {
-                difference[axis] = y[from + axis] - y[to + axis];
-                squared += difference[axis] * difference[axis];
-              }
-              const float factor = exaggeration *
-                static_cast<float>(weight) / (1.0f + squared);
-              for (int axis = 0; axis < dims; ++axis) {
-                grad[from + axis] += factor * difference[axis];
-              }
-            }, false);
-          first += count;
+  with_graph_encoding(indices_path, n, [&](auto id, auto wide) {
+    parallel_rows(n, threads,
+      [&](std::uint64_t begin, std::uint64_t end, int worker) {
+        try {
+          FixedCsrGraphSource<decltype(id), decltype(wide)::value> graph(
+            offsets_path, indices_path, weights_path, n, access);
+          for (std::uint64_t first = begin + 1; first <= end;) {
+            const auto count = std::min(graph.bounded_rows(
+              first, 8192, 1000000, true), end - first + 1);
+            graph.visit(first, count,
+              [&](std::uint64_t source, auto target,
+                  double weight, std::uint64_t) {
+                const auto from = static_cast<std::size_t>(source - 1) * dims;
+                const auto to = static_cast<std::size_t>(target - 1) * dims;
+                float difference[3] = {0.0f, 0.0f, 0.0f};
+                float squared = 0.0f;
+                for (int axis = 0; axis < dims; ++axis) {
+                  difference[axis] = y[from + axis] - y[to + axis];
+                  squared += difference[axis] * difference[axis];
+                }
+                const float factor = exaggeration *
+                  static_cast<float>(weight) / (1.0f + squared);
+                for (int axis = 0; axis < dims; ++axis) {
+                  grad[from + axis] += factor * difference[axis];
+                }
+              }, false);
+            first += count;
+          }
+        } catch (...) {
+          errors[worker] = std::current_exception();
         }
-      } catch (...) {
-        errors[worker] = std::current_exception();
-      }
+    });
   });
   for (const auto& error : errors) {
     if (error) std::rethrow_exception(error);

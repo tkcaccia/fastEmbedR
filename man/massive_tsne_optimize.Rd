@@ -79,9 +79,10 @@ CUDA results include host-call stage times. In coordinated CUDA fits,
 }
 \description{
 Optimizes a normalized symmetric CSR affinity graph from disk.
-The CPU optimizer retains only its float32 coordinates and update state
-in RAM, reuses the package's 2D or 3D FFT repulsion, and writes the
-final coordinates to a file. CUDA streams affinities through a 2D or 3D
+The CPU optimizer keeps its float32 coordinates and update state in RAM,
+reads the affinities in bounded row blocks, and writes the final
+coordinates to a file. It supports 2D and 3D FFT repulsion and uses 64-bit
+row indexing for wide CSR layouts. CUDA streams affinities through a 2D or 3D
 FFT optimizer. Metal maps the complete read-only graph into shared memory
 for its 2D or 3D FFT optimizer, or streams bounded graph chunks from SSD.
 Metal retains coordinates and update state in memory and reserves space

@@ -102,7 +102,7 @@ int resolve_index_offset(const IntegerMatrix& indices) {
   return (min_idx >= 1 && max_idx <= n) ? 1 : 0;
 }
 
-int adaptive_thread_cap(const int n, const int requested) {
+int adaptive_thread_cap(std::int64_t n, int requested) {
   if (n <= 1) return 1;
   const int cap = n < 256 ? 1 :
     n < 2048 ? 2 :
@@ -111,17 +111,17 @@ int adaptive_thread_cap(const int n, const int requested) {
   return std::max(1, std::min(requested, cap));
 }
 
-int resolve_threads(int n_threads, int n) {
+int resolve_threads(int n_threads, std::int64_t n) {
   if (n_threads == NA_INTEGER) n_threads = 1;
   if (n_threads < 0) Rcpp::stop("`n_threads` must be non-negative.");
   if (n_threads == 0) {
     const unsigned int hw = std::thread::hardware_concurrency();
     n_threads = hw == 0u ? 1 : static_cast<int>(hw);
-    return adaptive_thread_cap(std::max(1, n), n_threads);
+    return adaptive_thread_cap(n, n_threads);
   }
   // Honor an explicit worker request.  The size-based cap is a policy for
   // automatic selection, not a limit on the public n.cores argument.
-  return std::max(1, std::min(std::max(1, n), n_threads));
+  return static_cast<int>(std::clamp<std::int64_t>(n, 1, n_threads));
 }
 
 int resolve_pairwise_threads(const int n_threads, const int n) {
@@ -158,20 +158,18 @@ class ParallelExecutor {
   }
 
   template <typename Function>
-  void run(const int n, const int requested_threads, Function& fn) {
-    const int active_threads = std::max(
-      1,
-      std::min(std::min(requested_threads, max_threads_), std::max(1, n))
-    );
+  void run(std::int64_t n, int requested_threads, Function& fn) {
+    const int active_threads = static_cast<int>(std::clamp<std::int64_t>(
+      n, 1, std::max(1, std::min(requested_threads, max_threads_))));
     if (active_threads <= 1 || n < 2) {
       fn(0, n, 0);
       return;
     }
 
-    const int chunk = 1 + (n - 1) / active_threads;
+    const auto chunk = 1 + (n - 1) / active_threads;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      task_ = [&fn](const int begin, const int end, const int thread_id) {
+      task_ = [&fn](std::int64_t begin, std::int64_t end, int thread_id) {
         fn(begin, end, thread_id);
       };
       n_ = n;
@@ -207,9 +205,9 @@ class ParallelExecutor {
   void worker_loop(const int thread_id) {
     std::uint64_t observed_generation = 0;
     while (true) {
-      std::function<void(int, int, int)> task;
-      int begin = 0;
-      int end = 0;
+      std::function<void(std::int64_t, std::int64_t, int)> task;
+      std::int64_t begin = 0;
+      std::int64_t end = 0;
       bool active = false;
       {
         std::unique_lock<std::mutex> lock(mutex_);
@@ -222,8 +220,8 @@ class ParallelExecutor {
         active = thread_id < active_threads_;
         if (active) {
           const auto first = static_cast<std::int64_t>(thread_id) * chunk_;
-          begin = static_cast<int>(std::min<std::int64_t>(n_, first));
-          end = static_cast<int>(std::min<std::int64_t>(n_, first + chunk_));
+          begin = std::min(n_, first);
+          end = std::min(n_, first + chunk_);
           active = begin < end;
         }
       }
@@ -252,11 +250,11 @@ class ParallelExecutor {
   std::mutex mutex_;
   std::condition_variable start_cv_;
   std::condition_variable done_cv_;
-  std::function<void(int, int, int)> task_;
+  std::function<void(std::int64_t, std::int64_t, int)> task_;
   std::uint64_t generation_ = 0;
-  int n_ = 0;
+  std::int64_t n_ = 0;
   int active_threads_ = 1;
-  int chunk_ = 0;
+  std::int64_t chunk_ = 0;
   int completed_workers_ = 0;
   std::exception_ptr worker_error_;
   bool stop_ = false;
@@ -280,7 +278,7 @@ class ParallelExecutorScope {
 };
 
 template <typename Function>
-void parallel_for(const int n, const int n_threads, Function fn) {
+void parallel_for(std::int64_t n, int n_threads, Function fn) {
   const int threads = resolve_threads(n_threads, n);
   if (threads <= 1 || n < 2) {
     fn(0, n, 0);
@@ -293,11 +291,11 @@ void parallel_for(const int n, const int n_threads, Function fn) {
   }
   std::vector<std::thread> workers;
   workers.reserve(static_cast<std::size_t>(threads - 1));
-  const int chunk = 1 + (n - 1) / threads;
+  const auto chunk = 1 + (n - 1) / threads;
   for (int t = 1; t < threads; ++t) {
     const auto first = static_cast<std::int64_t>(t) * chunk;
-    const int begin = static_cast<int>(std::min<std::int64_t>(n, first));
-    const int end = static_cast<int>(std::min<std::int64_t>(n, first + chunk));
+    const auto begin = std::min(n, first);
+    const auto end = std::min(n, first + chunk);
     if (begin < end) {
       workers.emplace_back([=, &fn]() { fn(begin, end, t); });
     }
@@ -398,7 +396,7 @@ std::string tsne_repulsion_mode(const int dims,
   return "fft_grid";
 }
 
-int tsne_fft_grid_size(const int n) {
+int tsne_fft_grid_size(std::int64_t n) {
   // A 64-cell 2D grid can pass force-level tolerances yet reach a worse
   // long-run KL objective. The 128-cell minimum passed the fixed trajectory.
   const int fallback = n >= 40000 ? 256 : 128;
@@ -918,7 +916,7 @@ template <typename T>
 struct FftGridWorkspaceT {
   int grid_size = 0;
   int fft_size = 0;
-  int n = 0;
+  std::int64_t n = 0;
   int n_threads = 0;
   std::vector<T> mass;
   std::vector<T> mass_x;
@@ -939,7 +937,7 @@ struct FftGridWorkspaceT {
   FftPlanT<T> fft_plan;
 
   void ensure(const int requested_grid_size,
-              const int requested_n,
+              std::int64_t requested_n,
               const int requested_threads) {
     grid_size = requested_grid_size;
     fft_size = grid_size << 1;
@@ -1211,9 +1209,10 @@ void compute_gradient_pair_symmetric_f(const SparseProbabilitiesF& p,
 
 #include "tsne_fft_3d.h"
 
+template <typename Row>
 void compute_gradient_fft_grid_f(const SparseProbabilitiesF* p,
                                  const std::vector<float>& y,
-                                 const int n,
+                                 Row n,
                                  const int dims,
                                  const float exaggeration,
                                  const int n_threads,
@@ -1227,7 +1226,7 @@ void compute_gradient_fft_grid_f(const SparseProbabilitiesF* p,
   const int grid_size = grid_size_override > 0 ?
     grid_size_override : tsne_fft_grid_size(n);
   float min_x = y[0], max_x = y[0], min_y = y[1], max_y = y[1];
-  for (int i = 1; i < n; ++i) {
+  for (Row i = 1; i < n; ++i) {
     const std::size_t base = static_cast<std::size_t>(i) * 2u;
     min_x = std::min(min_x, y[base]);
     max_x = std::max(max_x, y[base]);
@@ -1248,7 +1247,7 @@ void compute_gradient_fft_grid_f(const SparseProbabilitiesF* p,
   FftGridWorkspaceT<float>& ws = workspace == nullptr ? local_workspace : *workspace;
   ws.ensure(grid_size, n, n_threads);
   ws.clear_grid_mass();
-  for (int i = 0; i < n; ++i) {
+  for (Row i = 0; i < n; ++i) {
     const std::size_t base = static_cast<std::size_t>(i) * 2u;
     const float x_coord = y[base];
     const float y_coord = y[base + 1u];
@@ -1291,9 +1290,9 @@ void compute_gradient_fft_grid_f(const SparseProbabilitiesF* p,
   );
 
   std::fill(ws.partial_sum_q.begin(), ws.partial_sum_q.end(), 0.0);
-  parallel_for(n, n_threads, [&](const int begin, const int end, const int thread_id) {
+  parallel_for(n, n_threads, [&](Row begin, Row end, const int thread_id) {
     double local_sum_q = 0.0;
-    for (int i = begin; i < end; ++i) {
+    for (Row i = begin; i < end; ++i) {
       local_sum_q += static_cast<double>(bilinear_grid_value_t<float>(
         ws.q_grid, grid_size, ws.gx[static_cast<std::size_t>(i)], ws.gy[static_cast<std::size_t>(i)]
       ));
@@ -1305,14 +1304,14 @@ void compute_gradient_fft_grid_f(const SparseProbabilitiesF* p,
   ) - static_cast<double>(n);
   // Subtracting self-mass is cancellation-prone for small sparse layouts.
   const double sum_q = n <= 256 ?
-    compute_sum_q_f(y, n, dims, n_threads) : grid_sum_q;
+    compute_sum_q_f(y, static_cast<int>(n), dims, n_threads) : grid_sum_q;
   if (!std::isfinite(sum_q) || sum_q <= 0.0) {
     Rcpp::stop("FFT t-SNE repulsion normalization is invalid.");
   }
   const float inv_sum_q = static_cast<float>(1.0 / sum_q);
 
-  parallel_for(n, n_threads, [&](const int begin, const int end, const int) {
-    for (int i = begin; i < end; ++i) {
+  parallel_for(n, n_threads, [&](Row begin, Row end, const int) {
+    for (Row i = begin; i < end; ++i) {
       const std::size_t base = static_cast<std::size_t>(i) * 2u;
       const float px = ws.gx[static_cast<std::size_t>(i)];
       const float py = ws.gy[static_cast<std::size_t>(i)];
@@ -1324,7 +1323,7 @@ void compute_gradient_fft_grid_f(const SparseProbabilitiesF* p,
     }
   });
   if (p != nullptr) {
-    add_sparse_attractive_gradient_f(*p, y, n, dims,
+    add_sparse_attractive_gradient_f(*p, y, static_cast<int>(n), dims,
                                      exaggeration, n_threads, grad);
   }
 }
@@ -1352,14 +1351,15 @@ void compute_gradient_f(const SparseProbabilitiesF& p,
   }
 }
 
-void zero_mean_f(std::vector<float>& y, const int n, const int dims) {
+template <typename Row>
+void zero_mean_f(std::vector<float>& y, Row n, const int dims) {
   std::array<double, 3> mean{{0.0, 0.0, 0.0}};
-  for (int i = 0; i < n; ++i) {
+  for (Row i = 0; i < n; ++i) {
     const std::size_t base = static_cast<std::size_t>(i) * dims;
     for (int d = 0; d < dims; ++d) mean[static_cast<std::size_t>(d)] += y[base + d];
   }
   for (int d = 0; d < dims; ++d) mean[static_cast<std::size_t>(d)] /= static_cast<double>(n);
-  for (int i = 0; i < n; ++i) {
+  for (Row i = 0; i < n; ++i) {
     const std::size_t base = static_cast<std::size_t>(i) * dims;
     for (int d = 0; d < dims; ++d) y[base + d] -= static_cast<float>(mean[static_cast<std::size_t>(d)]);
   }
@@ -1369,11 +1369,12 @@ float sign_tsne_f(float x) {
   return x == 0.0f ? 0.0f : (x < 0.0f ? -1.0f : 1.0f);
 }
 
+template <typename Row>
 void apply_open_tsne_update_f(std::vector<float>& y,
                               std::vector<float>& update,
                               std::vector<float>& gains,
                               const std::vector<float>& grad,
-                              const int n,
+                              Row n,
                               const int dims,
                               const float learning_rate,
                               const float momentum,
@@ -1382,8 +1383,8 @@ void apply_open_tsne_update_f(std::vector<float>& y,
                               const int n_threads) {
   const bool clip_steps = std::isfinite(max_step_norm) && max_step_norm > 0.0f;
   const float max_step_norm_sq = max_step_norm * max_step_norm;
-  parallel_for(n, n_threads, [&](const int begin, const int end, const int) {
-    for (int i = begin; i < end; ++i) {
+  parallel_for(n, n_threads, [&](Row begin, Row end, int) {
+    for (Row i = begin; i < end; ++i) {
       const std::size_t base = static_cast<std::size_t>(i) * dims;
       float step_norm_sq = 0.0f;
       for (int d = 0; d < dims; ++d) {
@@ -2642,21 +2643,19 @@ void massive_tsne_write_state(const std::string& path,
                         error.message());
 }
 
-}  // namespace
-
-// [[Rcpp::export]]
-List massive_tsne_optimize_cpp(std::string offsets_path,
-    std::string indices_path, std::string weights_path,
-    std::string access, std::string init_path,
-    std::string output_path, int n, int dims,
+template <typename Row>
+List massive_tsne_optimize_impl(const std::string& offsets_path,
+    const std::string& indices_path, const std::string& weights_path,
+    const std::string& access, const std::string& init_path,
+    const std::string& output_path, Row n, int dims,
     int early_iter, int normal_iter, double early_exaggeration,
     double exaggeration, double learning_rate,
     bool learning_rate_auto, double initial_momentum,
     double final_momentum, double min_gain,
     double max_step_norm, int n_threads,
-    int start_iter = 0, std::string state_path = "",
-    int checkpoint_every = 0,
-    SEXP checkpoint_callback = R_NilValue) {
+    int start_iter, const std::string& state_path,
+    int checkpoint_every,
+    SEXP checkpoint_callback) {
   if (n < 2 || (dims != 2 && dims != 3) ||
       early_iter < 0 || normal_iter < 0 ||
       static_cast<double>(early_iter) + normal_iter > INT_MAX ||
@@ -2715,7 +2714,7 @@ List massive_tsne_optimize_cpp(std::string offsets_path,
     zero_mean_f(y, n, dims);
   }
   FftGridWorkspaceT<float> fft_workspace;
-  TsneFft3dWorkspace fft_3d_workspace;
+  TsneFft3dWorkspaceT<Row> fft_3d_workspace;
   const auto started = std::chrono::steady_clock::now();
   const int total = early_iter + normal_iter;
   int next_percent = 10;
@@ -2786,6 +2785,7 @@ List massive_tsne_optimize_cpp(std::string offsets_path,
     std::chrono::steady_clock::now() - started).count();
   return List::create(
     Rcpp::Named("backend_used") = "native_cpu_fft_graph_stream",
+    Rcpp::Named("row_index_bits") = static_cast<int>(sizeof(Row) * CHAR_BIT),
     Rcpp::Named("repulsion") = dims == 2 ? "fft_grid" : "fft_grid_3d",
     Rcpp::Named("fft_grid_size") = dims == 2 ?
       tsne_fft_grid_size(n) : tsne_fft_3d_grid_size(n),
@@ -2798,6 +2798,41 @@ List massive_tsne_optimize_cpp(std::string offsets_path,
       Rcpp::Named("coordinate_update") = update_seconds),
     Rcpp::Named("elapsed_seconds") = elapsed
   );
+}
+
+
+}  // namespace
+
+// [[Rcpp::export]]
+List massive_tsne_optimize_cpp(std::string offsets_path,
+    std::string indices_path, std::string weights_path,
+    std::string access, std::string init_path,
+    std::string output_path, double n, int dims,
+    int early_iter, int normal_iter, double early_exaggeration,
+    double exaggeration, double learning_rate,
+    bool learning_rate_auto, double initial_momentum,
+    double final_momentum, double min_gain,
+    double max_step_norm, int n_threads,
+    int start_iter = 0, std::string state_path = "",
+    int checkpoint_every = 0,
+    SEXP checkpoint_callback = R_NilValue) {
+  if (!std::isfinite(n) || n < 2 || n != std::floor(n) ||
+      n >= 0x1p53) {
+    Rcpp::stop("Massive t-SNE requires an exact positive row count.");
+  }
+  const auto run = [&](auto rows) {
+    return massive_tsne_optimize_impl(offsets_path, indices_path,
+      weights_path, access, init_path, output_path, rows, dims,
+      early_iter, normal_iter, early_exaggeration, exaggeration,
+      learning_rate, learning_rate_auto, initial_momentum, final_momentum,
+      min_gain, max_step_norm, n_threads, start_iter, state_path,
+      checkpoint_every, checkpoint_callback);
+  };
+  if (n > INT_MAX ||
+      std::filesystem::path(indices_path).extension() == ".u64") {
+    return run(static_cast<std::int64_t>(n));
+  }
+  return run(static_cast<int>(n));
 }
 
 // [[Rcpp::export]]

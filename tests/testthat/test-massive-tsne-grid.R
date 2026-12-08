@@ -190,6 +190,27 @@ test_that("CPU t-SNE admits wide coordinate counts in 2D and 3D", {
     }
 })
 
+test_that("CPU t-SNE accepts exact row counts beyond both 32-bit limits", {
+    local_mocked_bindings(
+        massive_available_ram_bytes = function() 1e12,
+        massive_disk_available_cpp = function(...) 1e12,
+        .package = "fastEmbedR")
+    for (rows in c(2^31 + 1, 2^32 + 1)) {
+        graph <- list(n_vertices = rows, n_edges = rows * 30)
+        for (dims in 2:3) {
+            planned <- massive_tsne_resource_plan(
+                graph, list(ncol = dims), "output.f32", "500GB", "cpu", NULL)
+            expect_equal(planned$state_bytes, rows * dims * 12)
+            expect_equal(planned$peak_ram,
+                rows * (dims * 16 + 8) + 512 * 1024^2)
+            expect_error(massive_tsne_optimize_cpp(
+                "", "", "", "stream", tempfile(), tempfile(),
+                rows, dims, 1L, 1L, 12, 1, 1, TRUE,
+                .5, .8, .01, 5, 2L), "input or output file is invalid")
+        }
+    }
+})
+
 test_that("Metal t-SNE plans file-backed coordinates beyond 2^32", {
     local_mocked_bindings(
         massive_available_ram_bytes = function() 256 * 1024^3,

@@ -5,7 +5,8 @@
  * Three-dimensional FFT repulsion through the t-SNE kernel potential.
  */
 
-struct TsneFft3dWorkspace {
+template <typename Row>
+struct TsneFft3dWorkspaceT {
   int grid_size = 0;
   int fft_size = 0;
   int threads = 0;
@@ -15,15 +16,15 @@ struct TsneFft3dWorkspace {
   float profile_span = 0.0f;
   float profile_cutoff = 0.0f;
   bool profile_correct_near = false;
-  int profile_max_bin_occupancy = 0;
+  Row profile_max_bin_occupancy = 0;
   std::vector<float> mass;
   std::vector<float> potential;
   std::vector<std::complex<float>> mass_fft;
   std::vector<std::complex<float>> kernel_fft;
   std::vector<std::complex<float>> line_scratch;
   std::vector<double> partial_sum;
-  std::vector<int> bin_head;
-  std::vector<int> bin_next;
+  std::vector<Row> bin_head;
+  std::vector<Row> bin_next;
   std::array<float, 343> self_kernel;
   FftPlanT<float> plan;
 
@@ -46,8 +47,11 @@ struct TsneFft3dWorkspace {
   }
 };
 
+using TsneFft3dWorkspace = TsneFft3dWorkspaceT<int>;
+
+template <typename Row>
 void tsne_fft_3d(std::vector<std::complex<float>>& values,
-                 bool inverse, TsneFft3dWorkspace& ws) {
+                 bool inverse, TsneFft3dWorkspaceT<Row>& ws) {
   const int size = ws.fft_size;
   const int lines = size * size;
   parallel_for(lines, ws.threads, [&](int begin, int end, int) {
@@ -119,7 +123,7 @@ void tsne_grid_point_3d(const float* y, const float* lower,
   }
 }
 
-int tsne_fft_3d_grid_size(int n) {
+int tsne_fft_3d_grid_size(std::int64_t n) {
   return n < 5000 ? 16 : (n < 100000 ? 64 : 128);
 }
 
@@ -133,14 +137,15 @@ float tsne_smooth_q(float squared_distance, float cutoff_squared,
                      q_cutoff * q_cutoff * delta * delta);
 }
 
-void tsne_fft_3d_bins(const std::vector<float>& y, int n,
+template <typename Row>
+void tsne_fft_3d_bins(const std::vector<float>& y, Row n,
                       const std::array<float, 3>& lower,
                       float cutoff, int bin_count,
-                      TsneFft3dWorkspace& ws) {
+                      TsneFft3dWorkspaceT<Row>& ws) {
   ws.bin_head.assign(static_cast<std::size_t>(bin_count) *
                      bin_count * bin_count, -1);
   ws.bin_next.resize(static_cast<std::size_t>(n));
-  for (int i = 0; i < n; ++i) {
+  for (Row i = 0; i < n; ++i) {
     const float* point = y.data() + static_cast<std::size_t>(i) * 3;
     int bin[3];
     for (int axis = 0; axis < 3; ++axis) {
@@ -191,11 +196,12 @@ void tsne_fft_3d_self(const float weight[3][4],
   }
 }
 
-void tsne_fft_3d_near(const std::vector<float>& y, int i,
+template <typename Row>
+void tsne_fft_3d_near(const std::vector<float>& y, Row i,
                       const std::array<float, 3>& lower,
                       float cutoff, float cutoff_squared,
                       float q_cutoff, int bin_count,
-                      const TsneFft3dWorkspace& ws,
+                      const TsneFft3dWorkspaceT<Row>& ws,
                       double& value, double slope[3]) {
   const float* point = y.data() + static_cast<std::size_t>(i) * 3;
   int bin[3];
@@ -212,7 +218,7 @@ void tsne_fft_3d_near(const std::vector<float>& y, int i,
         const std::size_t index =
           (static_cast<std::size_t>(z) * bin_count + yy) *
           bin_count + x;
-        for (int j = ws.bin_head[index]; j >= 0;
+        for (Row j = ws.bin_head[index]; j >= 0;
              j = ws.bin_next[static_cast<std::size_t>(j)]) {
           if (j == i) continue;
           const float* other = y.data() + static_cast<std::size_t>(j) * 3;
@@ -237,10 +243,11 @@ void tsne_fft_3d_near(const std::vector<float>& y, int i,
   }
 }
 
+template <typename Row>
 void compute_gradient_fft_3d_f(const SparseProbabilitiesF* p,
-                               const std::vector<float>& y, int n,
+                               const std::vector<float>& y, Row n,
                                float exaggeration, int n_threads,
-                               TsneFft3dWorkspace& ws,
+                               TsneFft3dWorkspaceT<Row>& ws,
                                std::vector<float>& grad,
                                int grid_override = 0) {
   const int grid = grid_override > 0 ? grid_override :
@@ -253,7 +260,7 @@ void compute_gradient_fft_3d_f(const SparseProbabilitiesF* p,
     lower[axis] = y[axis];
     upper[axis] = y[axis];
   }
-  for (int i = 1; i < n; ++i) {
+  for (Row i = 1; i < n; ++i) {
     const std::size_t base = static_cast<std::size_t>(i) * 3;
     for (int axis = 0; axis < 3; ++axis) {
       lower[axis] = std::min(lower[axis], y[base + axis]);
@@ -302,7 +309,7 @@ void compute_gradient_fft_3d_f(const SparseProbabilitiesF* p,
       }
     }
   }
-  for (int i = 0; i < n; ++i) {
+  for (Row i = 0; i < n; ++i) {
     int start[3];
     float weight[3][4], derivative[3][4];
     tsne_grid_point_3d(y.data() + static_cast<std::size_t>(i) * 3,
@@ -383,9 +390,9 @@ void compute_gradient_fft_3d_f(const SparseProbabilitiesF* p,
   if (correct_near) {
     tsne_fft_3d_bins(y, n, lower, cutoff, bin_count, ws);
     if (profile) {
-      for (const int head : ws.bin_head) {
-        int count = 0;
-        for (int j = head; j >= 0;
+      for (const Row head : ws.bin_head) {
+        Row count = 0;
+        for (Row j = head; j >= 0;
              j = ws.bin_next[static_cast<std::size_t>(j)]) ++count;
         ws.profile_max_bin_occupancy =
           std::max(ws.profile_max_bin_occupancy, count);
@@ -393,9 +400,9 @@ void compute_gradient_fft_3d_f(const SparseProbabilitiesF* p,
     }
   }
   std::fill(ws.partial_sum.begin(), ws.partial_sum.end(), 0.0);
-  parallel_for(n, n_threads, [&](int begin, int end, int thread_id) {
+  parallel_for(n, n_threads, [&](Row begin, Row end, int thread_id) {
     double partial = 0.0;
-    for (int i = begin; i < end; ++i) {
+    for (Row i = begin; i < end; ++i) {
       int start[3];
       float weight[3][4], derivative[3][4];
       const std::size_t base = static_cast<std::size_t>(i) * 3;
@@ -449,7 +456,7 @@ void compute_gradient_fft_3d_f(const SparseProbabilitiesF* p,
   const float inv_sum = static_cast<float>(
     1.0 / std::max(ws.sum_q, static_cast<double>(FLT_MIN))
   );
-  parallel_for(n, n_threads, [&](int begin, int end, int) {
+  parallel_for(n, n_threads, [&](Row begin, Row end, int) {
     const auto last = static_cast<std::size_t>(end) * 3;
     for (auto pos = static_cast<std::size_t>(begin) * 3; pos < last; ++pos) {
       grad[pos] *= inv_sum;
@@ -458,7 +465,7 @@ void compute_gradient_fft_3d_f(const SparseProbabilitiesF* p,
   ws.correction_elapsed_sec += std::chrono::duration<double>(
     std::chrono::steady_clock::now() - fft_finished).count();
   if (p != nullptr) {
-    add_sparse_attractive_gradient_f(*p, y, n, 3, exaggeration,
+    add_sparse_attractive_gradient_f(*p, y, static_cast<int>(n), 3, exaggeration,
                                      n_threads, grad);
   }
 }

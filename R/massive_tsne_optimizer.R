@@ -1,9 +1,10 @@
 #' Optimize experimental disk-backed t-SNE affinities
 #'
 #' Optimizes a normalized symmetric CSR affinity graph from disk.
-#' The CPU optimizer retains only its float32 coordinates and update state
-#' in RAM, reuses the package's 2D or 3D FFT repulsion, and writes the
-#' final coordinates to a file. CUDA streams affinities through a 2D or 3D
+#' The CPU optimizer keeps its float32 coordinates and update state in RAM,
+#' reads the affinities in bounded row blocks, and writes the final
+#' coordinates to a file. It supports 2D and 3D FFT repulsion and uses 64-bit
+#' row indexing for wide CSR layouts. CUDA streams affinities through a 2D or 3D
 #' FFT optimizer. Metal maps the complete read-only graph into shared memory
 #' for its 2D or 3D FFT optimizer, or streams bounded graph chunks from SSD.
 #' Metal retains coordinates and update state in memory and reserves space
@@ -66,9 +67,11 @@ massive_tsne_optimize <- function(graph, init, output,
         " rows; ", graph$n_edges, " edges; backend=", backend)
     saved <- massive_tsne_checkpoint_prepare(plan, checkpoint,
         resume, checkpoint_every)
+    rows <- if (backend == "cpu") as.double(graph$n_vertices) else
+        as.integer(graph$n_vertices)
     args <- list(graph$offsets_path, graph$indices_path,
         graph$weights_path, graph$access, init$path, plan$output,
-        as.integer(graph$n_vertices), as.integer(init$ncol),
+        rows, as.integer(init$ncol),
         plan$early_iter, plan$normal_iter, early_exaggeration,
         exaggeration, plan$learning_rate, plan$learning_rate_auto,
         initial_momentum, final_momentum, min_gain, max_step_norm)
@@ -166,6 +169,7 @@ massive_tsne_result <- function(plan, graph, init, fit, saved) {
     result$parameters$checkpoint_every <- saved$every
     result$parameters$resumed_from_iteration <- saved$iteration
     result$resources <- massive_tsne_result_resources(plan, graph, fit, saved)
+    result$resources$optimizer_row_bits <- fit$row_index_bits
     if (plan$backend == "metal") {
         result$metal_allocated_bytes_observed <-
             fit$metal_allocated_bytes_observed %||% NA_real_
@@ -469,8 +473,8 @@ massive_tsne_validate_graph_init <- function(graph, init, backend) {
             (!identical(graph$weight_method, "tsne_compact_affinity") ||
             !isTRUE(graph$symmetrized)))) stop(
         "Expected a normalized t-SNE affinity graph.", call. = FALSE)
-    if (identical(graph$storage, "wide_csr")) stop(
-        "Full-graph t-SNE optimization requires signed 32-bit row indexing.",
+    if (backend != "cpu" && identical(graph$storage, "wide_csr")) stop(
+        "GPU t-SNE optimization requires signed 32-bit row indexing.",
         call. = FALSE)
     if (!inherits(init, "fastEmbedR_massive_matrix") ||
         !identical(init$format, "f32") ||
@@ -618,7 +622,8 @@ massive_tsne_resource_plan <- function(graph, init, path,
         edge_chunk_capacity = NULL) {
     limit <- massive_auto_memory_limit(memory_limit)
     n <- as.double(graph$n_vertices)
-    if (n > .Machine$integer.max) stop(
+    massive_validate_graph_vertices(n)
+    if (backend != "cpu" && n > .Machine$integer.max) stop(
         "FFT row count exceeds the native integer limit.", call. = FALSE)
     coords <- n * init$ncol
     grid <- massive_tsne_fft_grid(graph, backend, init$ncol)
@@ -633,8 +638,10 @@ massive_tsne_resource_plan <- function(graph, init, path,
                 (if (massive_tsne_is_direct(graph)) 16 else 8) +
             1024 * 1024^2
     } else {
-        coords * 16 + graph$n_vertices *
-            (if (init$ncol == 2L) 8 else 4) + 512 * 1024^2
+        wide <- n > .Machine$integer.max ||
+            identical(graph$index_dtype, "uint64")
+        row_workspace <- if (init$ncol == 2L || wide) 8 else 4
+        coords * 16 + n * row_workspace + 512 * 1024^2
     }
     if (peak > 0.8 * limit) stop(
         "t-SNE optimizer exceeds `memory_limit`.", call. = FALSE)

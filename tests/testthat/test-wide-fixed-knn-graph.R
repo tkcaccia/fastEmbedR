@@ -87,10 +87,50 @@ test_that("CSR validation and previews use the stored index width", {
     expect_identical(massive_read_graph_partition(partition, 2)$to, c(1, 3))
     graph$weight_method <- "tsne_compact_affinity"
     graph$symmetrized <- TRUE
-    expect_error(massive_tsne_validate_graph_init(graph, NULL, "cpu"),
+    expect_error(massive_tsne_validate_graph_init(graph, NULL, "cuda"),
         "signed 32-bit row indexing")
     write_fixed_graph_ids(paths[2L], c(3, 2, ids[-(1:2)]), 8L)
     expect_error(massive_csr_graph(prefix, 3L), "invalid targets")
+})
+
+test_that("CPU t-SNE fits the same 2D and 3D layouts with wide CSR IDs", {
+    work <- tempfile("tsne-csr-width-")
+    dir.create(work)
+    on.exit(unlink(work, recursive = TRUE), add = TRUE)
+    n <- 12L
+    rows <- seq_len(n)
+    ids <- as.vector(vapply(rows, function(row)
+        sort(c((row - 2L) %% n + 1L, row %% n + 1L)), integer(2)))
+    create_graph <- function(width) {
+        prefix <- file.path(work, paste0("graph-", width))
+        write_fixed_graph_ids(paste0(prefix, ".offsets.u64"), (0:n) * 2, 8L)
+        suffix <- if (width == 8L) ".indices.u64" else ".indices.u32"
+        write_fixed_graph_ids(paste0(prefix, suffix), ids, width)
+        writeBin(rep(1 / (2 * n), 2 * n), paste0(prefix, ".weights.f32"),
+            size = 4L, endian = "little")
+        graph <- massive_csr_graph(prefix, n, access = "stream")
+        graph$weight_method <- "tsne_compact_affinity"
+        graph$symmetrized <- TRUE
+        graph
+    }
+    narrow <- create_graph(4L)
+    wide <- create_graph(8L)
+    for (dims in 2:3) {
+        input <- file.path(work, paste0("init-", dims, ".f32"))
+        writeBin(sin(seq_len(n * dims)), input, size = 4L, endian = "little")
+        init <- massive_matrix(input, n, dims)
+        fit <- function(graph, name) massive_tsne_optimize(graph, init,
+            file.path(work, paste0(name, "-", dims, ".f32")),
+            early_exaggeration_iter = 1L, n_iter = 2L, learning_rate = 1,
+            memory_limit = "2GB", n.cores = 2L)
+        reference <- fit(narrow, "reference")
+        candidate <- fit(wide, "wide")
+        expect_identical(reference$resources$optimizer_row_bits, 32L)
+        expect_identical(candidate$resources$optimizer_row_bits, 64L)
+        expect_identical(candidate$graph_index$row_id_dtype, "uint64")
+        expect_identical(massive_read_rows(candidate, 1L, n),
+            massive_read_rows(reference, 1L, n))
+    }
 })
 
 test_that("bounded CSR reads preserve wide sources and edge offsets together", {

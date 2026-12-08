@@ -3527,7 +3527,7 @@ BEGIN_RCPP
 END_RCPP
 }
 // massive_tsne_optimize_cpp
-List massive_tsne_optimize_cpp(std::string offsets_path, std::string indices_path, std::string weights_path, std::string access, std::string init_path, std::string output_path, int n, int dims, int early_iter, int normal_iter, double early_exaggeration, double exaggeration, double learning_rate, bool learning_rate_auto, double initial_momentum, double final_momentum, double min_gain, double max_step_norm, int n_threads, int start_iter, std::string state_path, int checkpoint_every, SEXP checkpoint_callback);
+List massive_tsne_optimize_cpp(std::string offsets_path, std::string indices_path, std::string weights_path, std::string access, std::string init_path, std::string output_path, double n, int dims, int early_iter, int normal_iter, double early_exaggeration, double exaggeration, double learning_rate, bool learning_rate_auto, double initial_momentum, double final_momentum, double min_gain, double max_step_norm, int n_threads, int start_iter, std::string state_path, int checkpoint_every, SEXP checkpoint_callback);
 RcppExport SEXP _fastEmbedR_massive_tsne_optimize_cpp(SEXP offsets_pathSEXP, SEXP indices_pathSEXP, SEXP weights_pathSEXP, SEXP accessSEXP, SEXP init_pathSEXP, SEXP output_pathSEXP, SEXP nSEXP, SEXP dimsSEXP, SEXP early_iterSEXP, SEXP normal_iterSEXP, SEXP early_exaggerationSEXP, SEXP exaggerationSEXP, SEXP learning_rateSEXP, SEXP learning_rate_autoSEXP, SEXP initial_momentumSEXP, SEXP final_momentumSEXP, SEXP min_gainSEXP, SEXP max_step_normSEXP, SEXP n_threadsSEXP, SEXP start_iterSEXP, SEXP state_pathSEXP, SEXP checkpoint_everySEXP, SEXP checkpoint_callbackSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
@@ -3538,7 +3538,7 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< std::string >::type access(accessSEXP);
     Rcpp::traits::input_parameter< std::string >::type init_path(init_pathSEXP);
     Rcpp::traits::input_parameter< std::string >::type output_path(output_pathSEXP);
-    Rcpp::traits::input_parameter< int >::type n(nSEXP);
+    Rcpp::traits::input_parameter< double >::type n(nSEXP);
     Rcpp::traits::input_parameter< int >::type dims(dimsSEXP);
     Rcpp::traits::input_parameter< int >::type early_iter(early_iterSEXP);
     Rcpp::traits::input_parameter< int >::type normal_iter(normal_iterSEXP);
