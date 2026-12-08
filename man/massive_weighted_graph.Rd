@@ -9,7 +9,7 @@ massive_weighted_graph(prefix, n_vertices, k, access = c("stream", "mmap"))
 \arguments{
 \item{prefix}{Prefix of the existing KNN file pair.}
 
-\item{n_vertices}{Number of vertices; currently at most 2^31 - 1.}
+\item{n_vertices}{Exact vertex count. The edge count must fit below 2^53.}
 
 \item{k}{Number of non-self neighbors per vertex; at most 65,536.}
 
@@ -20,10 +20,9 @@ A lightweight \code{fastEmbedR_massive_graph} descriptor with
 \code{edge_value = "weight"}.
 }
 \description{
-Imports \code{prefix.indices.u32} and \code{prefix.weights.f32} without copying
-them. Each row must have \code{k} distinct non-self neighbors and float32
-weights between 0 and 1. This is a directed, externally supplied graph;
-import
-does not construct or verify a symmetric UMAP fuzzy graph.
+Imports the index files described in \code{\link[=massive_knn_graph]{massive_knn_graph()}} and
+\code{prefix.weights.f32} without copying them. Each row must have \code{k}
+distinct non-self neighbors and float32 weights between 0 and 1.
+The resulting descriptor represents directed edges from the input.
 }
 \keyword{internal}

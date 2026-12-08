@@ -25,6 +25,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -1019,29 +1020,32 @@ class GraphFile {
   std::uint64_t size_;
 };
 
-class KnnGraphSource {
+template <typename Id, bool Wide>
+class FixedKnnGraphSource {
  public:
-  KnnGraphSource(const std::string& indices_path,
+  FixedKnnGraphSource(const std::string& indices_path,
                  const std::string& distances_path,
                  double vertices, int k, const std::string& access,
                  const std::string& kind)
       : vertices_(whole_number(vertices, "n_vertices")), k_(k),
         weighted_(kind == "weight"),
-        indices_(indices_path, graph_bytes(vertices_, k), access),
-        distances_(distances_path, graph_bytes(vertices_, k), access) {
+        indices_(indices_path, graph_bytes(vertices_, k, sizeof(Id)), access),
+        distances_(distances_path, graph_bytes(vertices_, k, sizeof(float)), access) {
     require_little_endian();
     if (kind != "distance" && kind != "weight") {
       Rcpp::stop("Massive graph value kind must be distance or weight.");
     }
     if (vertices_ < 2 ||
-        vertices_ > static_cast<std::uint64_t>(
-          std::numeric_limits<std::int32_t>::max()) ||
+        vertices_ > (Wide ? std::numeric_limits<Id>::max() :
+          static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) ||
+        (!Wide && std::filesystem::path(indices_path).extension() == ".u64") ||
         k < 1 || k > 65536 ||
         static_cast<std::uint64_t>(k) >= vertices_) {
       Rcpp::stop("Invalid massive graph vertex count or k.");
     }
   }
 
+  using Index = Id;
   std::uint64_t vertices() const { return vertices_; }
   std::uint64_t edges() const { return checked_product(vertices_, k_); }
   int k() const { return k_; }
@@ -1055,15 +1059,18 @@ class KnnGraphSource {
       Rcpp::stop("Invalid massive graph row range.");
     }
     const auto items = checked_product(count, k_);
-    const auto offset = graph_row_offset(first, k_);
-    const auto bytes = checked_product(items, 4);
-    const auto* ids = indices_.read(offset, bytes);
-    const auto* values = distances_.read(offset, bytes);
+    const auto start = checked_product(first - 1, k_);
+    const auto* ids = indices_.read(checked_product(start, sizeof(Id)),
+                                       checked_product(items, sizeof(Id)));
+    const auto* values = distances_.read(checked_product(start, sizeof(float)),
+                                       checked_product(items, sizeof(float)));
     for (std::uint64_t row = 0; row < count; ++row) {
       const auto source = first + row;
       for (int col = 0; col < k_; ++col) {
         const auto pos = row * k_ + col;
-        const auto target = read_u32(ids + 4 * pos);
+        Id target;
+        if constexpr (sizeof(Id) == 8) target = read_u64(ids + 8 * pos);
+        else target = read_u32(ids + 4 * pos);
         float value = 0.0f;
         std::memcpy(&value, values + 4 * pos, 4);
         if (target < 1 || target > vertices_ || target == source) {
@@ -1079,9 +1086,10 @@ class KnnGraphSource {
   }
 
  private:
-  static std::uint64_t graph_bytes(std::uint64_t vertices, int k) {
+  static std::uint64_t graph_bytes(std::uint64_t vertices, int k,
+                                   std::uint64_t width) {
     if (k < 1) Rcpp::stop("Massive graph k must be positive.");
-    return checked_product(checked_product(vertices, k), 4);
+    return checked_product(checked_product(vertices, k), width);
   }
 
   std::uint64_t vertices_;
@@ -1090,6 +1098,26 @@ class KnnGraphSource {
   GraphFile indices_;
   GraphFile distances_;
 };
+
+using KnnGraphSource = FixedKnnGraphSource<std::uint32_t, false>;
+
+template <typename Function>
+List with_fixed_knn_source(const std::string& indices, const std::string& values,
+    double vertices, int k, const std::string& access, const std::string& kind,
+    Function use) {
+  if (std::filesystem::path(indices).extension() == ".u64") {
+    FixedKnnGraphSource<std::uint64_t, true> graph(indices, values,
+      vertices, k, access, kind);
+    return use(graph, std::true_type{});
+  }
+  if (vertices > std::numeric_limits<std::int32_t>::max()) {
+    FixedKnnGraphSource<std::uint32_t, true> graph(indices, values,
+      vertices, k, access, kind);
+    return use(graph, std::true_type{});
+  }
+  KnnGraphSource graph(indices, values, vertices, k, access, kind);
+  return use(graph, std::false_type{});
+}
 
 std::uint64_t csr_edge_bytes(const std::string& path) {
   std::error_code error;
@@ -4072,46 +4100,48 @@ List massive_validate_graph_cpp(std::string indices_path,
                                 double n_vertices, int k,
                                 std::string access,
                                 std::string kind) {
-  KnnGraphSource graph(indices_path, distances_path,
-                       n_vertices, k, access, kind);
-  std::vector<std::uint32_t> neighbors(static_cast<std::size_t>(k));
-  const auto rows_per_block = std::max(1, 65536 / k);
-  for (std::uint64_t first = 1; first <= graph.vertices();) {
-    const auto count = std::min<std::uint64_t>(
-      rows_per_block, graph.vertices() - first + 1
-    );
-    graph.visit(first, count, [&](std::uint64_t, std::uint32_t target,
-                                  float, std::uint64_t, int col) {
-      neighbors[static_cast<std::size_t>(col)] = target;
-      if (col == k - 1) {
-        std::sort(neighbors.begin(), neighbors.end());
-        if (std::adjacent_find(neighbors.begin(), neighbors.end()) !=
-            neighbors.end()) {
-          Rcpp::stop("Massive graph has duplicate neighbors.");
-        }
+  return with_fixed_knn_source(indices_path, distances_path, n_vertices, k,
+    access, kind, [&](auto& graph, auto) {
+      using Id = typename std::remove_reference_t<decltype(graph)>::Index;
+      std::vector<Id> neighbors(static_cast<std::size_t>(k));
+      const auto rows_per_block = std::max(1, 65536 / k);
+      for (std::uint64_t first = 1; first <= graph.vertices();) {
+        const auto count = std::min<std::uint64_t>(
+          rows_per_block, graph.vertices() - first + 1
+        );
+        graph.visit(first, count, [&](std::uint64_t, Id target,
+                                      float, std::uint64_t, int col) {
+          neighbors[static_cast<std::size_t>(col)] = target;
+          if (col == k - 1) {
+            std::sort(neighbors.begin(), neighbors.end());
+            if (std::adjacent_find(neighbors.begin(), neighbors.end()) !=
+                neighbors.end()) {
+              Rcpp::stop("Massive graph has duplicate neighbors.");
+            }
+          }
+        });
+        first += count;
+        Rcpp::checkUserInterrupt();
       }
+      return List::create(
+        Rcpp::Named("n_vertices") = static_cast<double>(graph.vertices()),
+        Rcpp::Named("n_edges") = static_cast<double>(graph.edges()),
+        Rcpp::Named("validated") = true
+      );
     });
-    first += count;
-    Rcpp::checkUserInterrupt();
-  }
-  return List::create(
-    Rcpp::Named("n_vertices") = static_cast<double>(graph.vertices()),
-    Rcpp::Named("n_edges") = static_cast<double>(graph.edges()),
-    Rcpp::Named("validated") = true
-  );
 }
 
 // [[Rcpp::export]]
 List massive_graph_storage_cpp(double n_vertices, int k) {
   const auto vertices = whole_number(n_vertices, "n_vertices");
   if (vertices < 2 ||
-      vertices > static_cast<std::uint64_t>(
-        std::numeric_limits<std::int32_t>::max()) ||
       k < 1 || k > 65536 ||
       static_cast<std::uint64_t>(k) >= vertices) {
     Rcpp::stop("Invalid massive graph vertex count or k.");
   }
   const auto edges = checked_product(vertices, k);
+  if (edges > 9007199254740991ULL)
+    Rcpp::stop("Massive graph edge count exceeds exact R numeric range.");
   return List::create(
     Rcpp::Named("n_edges") = static_cast<double>(edges),
     Rcpp::Named("file_bytes") = static_cast<double>(
@@ -8182,40 +8212,45 @@ List massive_read_graph_edges_cpp(std::string indices_path,
                                   std::string access, double first_row,
                                   int count, double max_bytes,
                                   std::string kind) {
-  KnnGraphSource graph(indices_path, distances_path,
-                       n_vertices, k, access, kind);
-  const auto first = whole_number(first_row, "first_row");
-  if (count < 1 || !std::isfinite(max_bytes) || max_bytes <= 0) {
-    Rcpp::stop("Invalid massive graph read count or byte limit.");
-  }
-  if (first < 1 || first > graph.vertices() ||
-      static_cast<std::uint64_t>(count) > graph.vertices() - first + 1) {
-    Rcpp::stop("Invalid massive graph row range.");
-  }
-  const auto items = checked_product(count, k);
-  if (items > static_cast<std::uint64_t>(max_bytes / 20) ||
-      items > static_cast<std::uint64_t>(R_XLEN_T_MAX)) {
-    Rcpp::stop("Massive graph read exceeds its byte limit.");
-  }
-  Rcpp::NumericVector from(static_cast<R_xlen_t>(items));
-  Rcpp::IntegerVector to(static_cast<R_xlen_t>(items));
-  Rcpp::NumericVector distance(static_cast<R_xlen_t>(items));
-  graph.visit(first, count,
-              [&](std::uint64_t source, std::uint32_t target,
-                  float value, std::uint64_t row, int col) {
-    const auto pos = static_cast<R_xlen_t>(row * k + col);
-    from[pos] = static_cast<double>(source);
-    to[pos] = static_cast<int>(target);
-    distance[pos] = value;
-  });
-  if (kind == "weight") {
-    return List::create(Rcpp::Named("from") = from,
-                        Rcpp::Named("to") = to,
-                        Rcpp::Named("weight") = distance);
-  }
-  return List::create(Rcpp::Named("from") = from,
-                      Rcpp::Named("to") = to,
-                      Rcpp::Named("distance") = distance);
+  return with_fixed_knn_source(indices_path, distances_path, n_vertices, k,
+    access, kind, [&](auto& graph, auto wide) {
+      using Wide = decltype(wide);
+      const auto first = whole_number(first_row, "first_row");
+      if (count < 1 || !std::isfinite(max_bytes) || max_bytes <= 0) {
+        Rcpp::stop("Invalid massive graph read count or byte limit.");
+      }
+      if (first < 1 || first > graph.vertices() ||
+          static_cast<std::uint64_t>(count) > graph.vertices() - first + 1) {
+        Rcpp::stop("Invalid massive graph row range.");
+      }
+      const auto items = checked_product(count, k);
+      constexpr int bytes_per_edge = Wide::value ? 24 : 20;
+      if (static_cast<double>(items) * bytes_per_edge > max_bytes ||
+          items > static_cast<std::uint64_t>(R_XLEN_T_MAX)) {
+        Rcpp::stop("Massive graph read exceeds its byte limit.");
+      }
+      Rcpp::NumericVector from(static_cast<R_xlen_t>(items));
+      Rcpp::Vector<Wide::value ? REALSXP : INTSXP> to(
+        static_cast<R_xlen_t>(items));
+      Rcpp::NumericVector distance(static_cast<R_xlen_t>(items));
+      graph.visit(first, count,
+                  [&](std::uint64_t source, auto target,
+                      float value, std::uint64_t row, int col) {
+        const auto pos = static_cast<R_xlen_t>(row * k + col);
+        from[pos] = static_cast<double>(source);
+        if constexpr (Wide::value) to[pos] = static_cast<double>(target);
+        else to[pos] = static_cast<int>(target);
+        distance[pos] = value;
+      });
+      if (kind == "weight") {
+        return List::create(Rcpp::Named("from") = from,
+                            Rcpp::Named("to") = to,
+                            Rcpp::Named("weight") = distance);
+      }
+      return List::create(Rcpp::Named("from") = from,
+                          Rcpp::Named("to") = to,
+                          Rcpp::Named("distance") = distance);
+    });
 }
 
 namespace {

@@ -1273,7 +1273,7 @@ test_that("full graph import rejects corrupt and self-neighbor edges", {
     write_massive_graph_fixture(prefix, indices, distances)
     expect_error(massive_knn_graph(prefix, 3L, 2L), "invalid")
     expect_error(massive_knn_graph(prefix, 3L, 2.5), "k")
-    expect_error(massive_knn_graph(prefix, 2^31, 2), "n_vertices")
+    expect_error(massive_knn_graph(prefix, 2^31, 2), "size")
     writeBin(1L, paths[[1L]], size = 4L)
     expect_error(massive_knn_graph(prefix, 3L, 2L), "size")
 })

@@ -9,7 +9,7 @@ massive_knn_graph(prefix, n_vertices, k, access = c("stream", "mmap"))
 \arguments{
 \item{prefix}{Prefix of the existing KNN file pair.}
 
-\item{n_vertices}{Number of vertices; currently at most 2^31 - 1.}
+\item{n_vertices}{Exact vertex count. The edge count must fit below 2^53.}
 
 \item{k}{Number of non-self neighbors per vertex; at most 65,536.}
 
@@ -21,11 +21,14 @@ files are reused without copying them.
 }
 \description{
 The input is a pair of existing row-major files named
-\code{prefix.indices.u32} and \code{prefix.distances.f32}. Each vertex must have
-exactly \code{k} distinct, non-self neighbors with one-based unsigned 32-bit
-IDs and finite non-negative float32 distances. Import scans and validates
+\code{prefix.indices.u32} (or \code{prefix.indices.u64}) and
+\code{prefix.distances.f32}. Each vertex must have exactly \code{k} distinct,
+one-based unsigned integer neighbor IDs and finite non-negative float32
+distances. Self-neighbors are invalid. Import scans and validates
 every edge with bounded sequential reads. \code{access = "mmap"} applies to
 later bounded edge reads, not the full validation scan. Import does not
 compute neighbors, symmetrize edges, construct UMAP weights, or cluster.
+Graphs with uint64 IDs or more than 2^31 - 1 vertices support inspection.
+Embedding and graph transformations use the standard 32-bit route.
 }
 \keyword{internal}

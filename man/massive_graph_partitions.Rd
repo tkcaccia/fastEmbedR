@@ -18,6 +18,7 @@ A constant-size \code{fastEmbedR_massive_graph_partitions} descriptor.
 \description{
 The plan stores only partition arithmetic, not a vector of all partition
 boundaries or graph edges. The byte limit includes the R edge-list output
-(one double source, one integer target, and one double value per edge).
+(one double source, an integer or double target, and one double value
+per edge).
 }
 \keyword{internal}

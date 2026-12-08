@@ -1,13 +1,25 @@
-massive_graph_import <- function(prefix, n_vertices, k, access, kind) {
+massive_fixed_graph_paths <- function(prefix, n_vertices, kind) {
     if (!is.character(prefix) || length(prefix) != 1L ||
         is.na(prefix) || !nzchar(prefix)) {
         stop("`prefix` must be one graph file prefix.", call. = FALSE)
     }
+    prefix <- file.path(normalizePath(dirname(prefix), mustWork = TRUE),
+        basename(prefix))
+    u32 <- paste0(prefix, ".indices.u32")
+    u64 <- paste0(prefix, ".indices.u64")
+    indices <- if (n_vertices > 2^32 - 1 ||
+        (!file.exists(u32) && file.exists(u64))) u64 else u32
+    values <- paste0(prefix, if (kind == "weight")
+        ".weights.f32" else ".distances.f32")
+    c(indices, values)
+}
+
+massive_graph_import <- function(prefix, n_vertices, k, access, kind) {
     if (!is.numeric(n_vertices) || length(n_vertices) != 1L ||
         !is.finite(n_vertices) || n_vertices < 2 ||
         n_vertices != floor(n_vertices) ||
-        n_vertices > .Machine$integer.max) {
-        stop("`n_vertices` must be between 2 and 2^31 - 1.",
+        n_vertices > 2^53 - 1) {
+        stop("`n_vertices` must be an exact count from 2 to 2^53 - 1.",
             call. = FALSE)
     }
     if (!is.numeric(k) || length(k) != 1L || !is.finite(k) ||
@@ -16,9 +28,9 @@ massive_graph_import <- function(prefix, n_vertices, k, access, kind) {
             call. = FALSE)
     }
     storage <- massive_graph_storage_cpp(n_vertices, as.integer(k))
-    suffix <- if (kind == "weight") ".weights.f32" else ".distances.f32"
-    paths <- normalizePath(paste0(prefix, c(".indices.u32", suffix)),
-        mustWork = TRUE)
+    paths <- massive_fixed_graph_paths(prefix, n_vertices, kind)
+    u64 <- endsWith(paths[[1L]], ".indices.u64")
+    wide <- u64 || n_vertices > .Machine$integer.max
     identity <- massive_checkpoint_input_files_identity(paths)
     checked <- massive_validate_graph_cpp(paths[[1L]], paths[[2L]],
         n_vertices, as.integer(k), "stream", kind)
@@ -29,13 +41,17 @@ massive_graph_import <- function(prefix, n_vertices, k, access, kind) {
     graph <- list(indices_path = paths[[1L]],
         values_path = paths[[2L]],
         n_vertices = checked$n_vertices, n_edges = checked$n_edges,
-        k = as.integer(k), storage = "fixed_knn",
+        k = as.integer(k),
+        storage = if (wide) "wide_fixed_knn" else "fixed_knn",
         metric = if (kind == "distance") {
             "euclidean"
         } else "external",
-        file_bytes_each = storage$file_bytes,
-        last_row_offset_bytes = storage$last_row_offset_bytes,
-        index_dtype = "uint32", value_dtype = "float32",
+        file_bytes_each = if (!u64) storage$file_bytes,
+        indices_file_bytes = storage$file_bytes * if (u64) 2 else 1,
+        values_file_bytes = storage$file_bytes,
+        last_row_offset_bytes = storage$last_row_offset_bytes *
+            if (u64) 2 else 1,
+        index_dtype = if (u64) "uint64" else "uint32", value_dtype = "float32",
         directed = TRUE, symmetrized = FALSE,
         edge_value = kind, backend = "external",
         access = access, validation_access = "stream",
@@ -52,15 +68,18 @@ massive_graph_import <- function(prefix, n_vertices, k, access, kind) {
 #' Import an experimental file-backed full KNN graph
 #'
 #' The input is a pair of existing row-major files named
-#' `prefix.indices.u32` and `prefix.distances.f32`. Each vertex must have
-#' exactly `k` distinct, non-self neighbors with one-based unsigned 32-bit
-#' IDs and finite non-negative float32 distances. Import scans and validates
+#' `prefix.indices.u32` (or `prefix.indices.u64`) and
+#' `prefix.distances.f32`. Each vertex must have exactly `k` distinct,
+#' one-based unsigned integer neighbor IDs and finite non-negative float32
+#' distances. Self-neighbors are invalid. Import scans and validates
 #' every edge with bounded sequential reads. `access = "mmap"` applies to
 #' later bounded edge reads, not the full validation scan. Import does not
 #' compute neighbors, symmetrize edges, construct UMAP weights, or cluster.
+#' Graphs with uint64 IDs or more than 2^31 - 1 vertices support inspection.
+#' Embedding and graph transformations use the standard 32-bit route.
 #'
 #' @param prefix Prefix of the existing KNN file pair.
-#' @param n_vertices Number of vertices; currently at most 2^31 - 1.
+#' @param n_vertices Exact vertex count. The edge count must fit below 2^53.
 #' @param k Number of non-self neighbors per vertex; at most 65,536.
 #' @param access Sequential file reads or memory-mapped access.
 #' @return A lightweight `fastEmbedR_massive_graph` descriptor. The source
@@ -252,11 +271,10 @@ massive_umap_membership_check_state <- function(state, signature,
 
 #' Import an experimental file-backed weighted graph
 #'
-#' Imports `prefix.indices.u32` and `prefix.weights.f32` without copying
-#' them. Each row must have `k` distinct non-self neighbors and float32
-#' weights between 0 and 1. This is a directed, externally supplied graph;
-#' import
-#' does not construct or verify a symmetric UMAP fuzzy graph.
+#' Imports the index files described in [massive_knn_graph()] and
+#' `prefix.weights.f32` without copying them. Each row must have `k`
+#' distinct non-self neighbors and float32 weights between 0 and 1.
+#' The resulting descriptor represents directed edges from the input.
 #'
 #' @inheritParams massive_knn_graph
 #' @return A lightweight `fastEmbedR_massive_graph` descriptor with
@@ -1064,7 +1082,8 @@ massive_read_graph_edges <- function(x, first = 1, n = 6L) {
 #'
 #' The plan stores only partition arithmetic, not a vector of all partition
 #' boundaries or graph edges. The byte limit includes the R edge-list output
-#' (one double source, one integer target, and one double value per edge).
+#' (one double source, an integer or double target, and one double value
+#' per edge).
 #'
 #' @param x A `fastEmbedR_massive_graph` descriptor.
 #' @param max_bytes Maximum resident edge-list bytes per partition, up to
@@ -1079,13 +1098,14 @@ massive_graph_partitions <- function(x, max_bytes = 64e6) {
     degree <- if (identical(x$storage, "csr")) {
         x$max_degree
     } else x$k
+    edge_bytes <- if (identical(x$storage, "wide_fixed_knn")) 24 else 20
     if (!is.numeric(max_bytes) || length(max_bytes) != 1L ||
-        !is.finite(max_bytes) || max_bytes < 20 * degree ||
+        !is.finite(max_bytes) || max_bytes < edge_bytes * degree ||
         max_bytes > 128e6) {
         stop("`max_bytes` must fit one row and not exceed 128 MB.",
             call. = FALSE)
     }
-    rows <- floor(max_bytes / (20 * degree))
+    rows <- floor(max_bytes / (edge_bytes * degree))
     plan <- list(graph = x, rows_per_partition = rows,
         n_partitions = ceiling(x$n_vertices / rows),
         max_bytes = max_bytes)
