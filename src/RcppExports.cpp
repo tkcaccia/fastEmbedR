@@ -3082,6 +3082,21 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// massive_read_compact_tsne_edges_cpp
+List massive_read_compact_tsne_edges_cpp(std::string indices_path, double n_vertices, double first_row, int count, double max_bytes);
+RcppExport SEXP _fastEmbedR_massive_read_compact_tsne_edges_cpp(SEXP indices_pathSEXP, SEXP n_verticesSEXP, SEXP first_rowSEXP, SEXP countSEXP, SEXP max_bytesSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< std::string >::type indices_path(indices_pathSEXP);
+    Rcpp::traits::input_parameter< double >::type n_vertices(n_verticesSEXP);
+    Rcpp::traits::input_parameter< double >::type first_row(first_rowSEXP);
+    Rcpp::traits::input_parameter< int >::type count(countSEXP);
+    Rcpp::traits::input_parameter< double >::type max_bytes(max_bytesSEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_read_compact_tsne_edges_cpp(indices_path, n_vertices, first_row, count, max_bytes));
+    return rcpp_result_gen;
+END_RCPP
+}
 // massive_read_graph_edges_cpp
 List massive_read_graph_edges_cpp(std::string indices_path, std::string distances_path, double n_vertices, int k, std::string access, double first_row, int count, double max_bytes, std::string kind);
 RcppExport SEXP _fastEmbedR_massive_read_graph_edges_cpp(SEXP indices_pathSEXP, SEXP distances_pathSEXP, SEXP n_verticesSEXP, SEXP kSEXP, SEXP accessSEXP, SEXP first_rowSEXP, SEXP countSEXP, SEXP max_bytesSEXP, SEXP kindSEXP) {
@@ -3768,6 +3783,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_massive_nccl_available_cpp", (DL_FUNC) &_fastEmbedR_massive_nccl_available_cpp, 0},
     {"_fastEmbedR_massive_umap_optimize_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_optimize_cuda_cpp, 25},
     {"_fastEmbedR_massive_tsne_optimize_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_optimize_cuda_cpp, 27},
+    {"_fastEmbedR_massive_read_compact_tsne_edges_cpp", (DL_FUNC) &_fastEmbedR_massive_read_compact_tsne_edges_cpp, 5},
     {"_fastEmbedR_massive_read_graph_edges_cpp", (DL_FUNC) &_fastEmbedR_massive_read_graph_edges_cpp, 9},
     {"_fastEmbedR_massive_spectral_init_stream_cpp", (DL_FUNC) &_fastEmbedR_massive_spectral_init_stream_cpp, 16},
     {"_fastEmbedR_massive_validate_csr_graph_cpp", (DL_FUNC) &_fastEmbedR_massive_validate_csr_graph_cpp, 4},

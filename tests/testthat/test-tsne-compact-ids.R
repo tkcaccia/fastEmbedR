@@ -147,3 +147,66 @@ test_that("CUDA compact t-SNE resumes a committed streamed checkpoint", {
         massive_read_rows(output, 1L, n), tolerance = 2e-5)
     expect_length(Sys.glob(paste0(prefix, ".*")), 0L)
 })
+
+test_that("compact graph reads keep unsigned IDs and wide offsets", {
+    skip_on_os("windows")
+    root <- tempfile("wide-tsne-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    write_tail <- function(path, n, first, targets, width) {
+        con <- file(path, "wb")
+        on.exit(close(con))
+        seek(con, where = (first - 1) * 30 * width, rw = "write")
+        words <- as.integer(vapply(seq_len(width / 2) - 1L, function(word) {
+            floor(targets / 2^(16 * word)) %% 2^16
+        }, numeric(length(targets))) |> t())
+        writeBin(words, con, size = 2L, endian = "little")
+        stopifnot((first + length(targets) / 30 - 1) == n)
+    }
+    shapes <- list(c(41, 4), c(41, 8), c(2^31 + 5, 4), c(2^31 + 5, 8),
+        c(2^32 - 1, 4), c(2^32 - 1, 8), c(2^32, 8))
+    for (shape in shapes) {
+        n <- shape[[1L]]
+        width <- shape[[2L]]
+        dtype <- if (width == 4) "uint32" else "uint64"
+        first <- n - 1
+        first_edges <- c(seq_len(29L), n)
+        final_edges <- c(seq_len(29L), first)
+        path <- file.path(root, paste0("ids-", n))
+        write_tail(path, n, first, c(first_edges, final_edges), width)
+        x <- massive_tsne_direct_ids(path, n, 30L, 30, dtype)
+        expect_identical(x$index_dtype, dtype)
+        expect_equal(massive_tsne_graph_bytes(x), n * 30 * width)
+        if (width == 8 || n > .Machine$integer.max) {
+            init <- structure(list(nrow = n, ncol = 2L, format = "f32"),
+                class = "fastEmbedR_massive_matrix")
+            for (backend in c("metal", "cuda"))
+                expect_error(massive_tsne_validate_graph_init(x, init, backend),
+                    "signed 32-bit rows and uint32 IDs")
+        }
+        if (n == 41 && width == 4) {
+            x$k <- x$storage <- x$edge_value <- NULL
+        }
+        partitions <- massive_graph_partitions(x, 30 * (24 + width))
+        expect_equal(partitions$rows_per_partition, 1)
+        expect_equal(massive_read_graph_partition(partitions, first)$to,
+            first_edges)
+        result <- massive_read_graph_edges(x, first, 2L)
+        expect_equal(result$from, rep(c(first, n), each = 30))
+        expect_equal(result$to, c(first_edges, final_edges))
+        expect_equal(result$weight, rep(1 / (2 * n * 30), 60))
+        expect_error(massive_read_graph_edges(x, n, 2L), "extent")
+        expect_error(massive_read_graph_edges(x, 1, 10000000L), "byte limit")
+        expect_error(massive_read_compact_tsne_edges_cpp(path, n, first,
+            2L, 2 * 30 * (24 + width) - 1), "byte limit")
+        wrong_width <- x
+        wrong_width$index_dtype <- if (width == 4) "uint64" else "uint32"
+        expect_error(massive_read_graph_edges(wrong_width, first, 2L),
+            "stored width")
+        write_tail(path, n, first, c(first_edges, final_edges[1:29], n),
+            width)
+        x <- massive_tsne_direct_ids(path, n, 30L, 30, dtype)
+        expect_error(massive_read_graph_edges(x, first, 2L), "Invalid")
+        unlink(path)
+    }
+})

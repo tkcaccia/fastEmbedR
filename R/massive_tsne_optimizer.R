@@ -413,20 +413,26 @@ massive_tsne_devices <- function(devices, backend, rows) {
     selected
 }
 
-massive_tsne_direct_ids <- function(indices, rows, k, perplexity) {
+massive_tsne_direct_ids <- function(indices, rows, k, perplexity,
+        index_dtype = NULL) {
     if (!is.numeric(rows) || length(rows) != 1L || !is.finite(rows) ||
-        rows <= 30 || rows != floor(rows) || rows > .Machine$integer.max ||
+        rows <= 30 || rows != floor(rows) || rows > (2^32 - 1) * 256 ||
         length(k) != 1L || is.na(k) || k != 30 ||
         length(perplexity) != 1L || is.na(perplexity) || perplexity != k)
         stop("Direct IDs require k = perplexity = 30.", call. = FALSE)
+    index_dtype <- index_dtype %||% if (rows > 2^32 - 1) "uint64" else "uint32"
+    id_bytes <- switch(index_dtype, uint32 = 4, uint64 = 8, 0)
+    if (!id_bytes || (id_bytes == 4 && rows > 2^32 - 1))
+        stop("Compact t-SNE row IDs exceed the stored width.", call. = FALSE)
     ids <- normalizePath(indices, mustWork = TRUE)
     edges <- as.double(rows) * k
     if (length(ids) != 1L || is.na(file.size(ids)) ||
-        file.size(ids) != 4 * edges)
+        file.size(ids) != id_bytes * edges)
         stop("Compact t-SNE ID file has the wrong size.", call. = FALSE)
     structure(list(n_vertices = as.double(rows), n_edges = edges,
         indices_path = ids, offsets_path = "", weights_path = "",
-        access = "mmap", index_dtype = "uint32", offset_dtype = "implicit",
+        access = "mmap", index_dtype = index_dtype, offset_dtype = "implicit",
+        storage = "tsne_compact_ids", k = k, edge_value = "weight",
         weight_method = "tsne_uniform_ids", perplexity = perplexity,
         file_identity = massive_checkpoint_input_files_identity(ids)),
         class = "fastEmbedR_massive_graph")
@@ -447,7 +453,10 @@ massive_tsne_is_direct <- function(graph) {
 }
 
 massive_tsne_graph_bytes <- function(graph) {
-    if (massive_tsne_is_direct(graph)) return(4 * graph$n_edges)
+    if (massive_tsne_is_direct(graph)) {
+        width <- if (identical(graph$index_dtype, "uint64")) 8 else 4
+        return(width * graph$n_edges)
+    }
     8 * graph$n_edges + 8 * (graph$n_vertices + 1)
 }
 
@@ -455,12 +464,20 @@ massive_tsne_plan_sources <- function(graph, init) {
     direct <- massive_tsne_is_direct(graph)
     paths <- if (direct) graph$indices_path else
         c(graph$offsets_path, graph$indices_path, graph$weights_path)
-    if (direct) {
-        if (!identical(graph$file_identity,
-            massive_checkpoint_input_files_identity(paths)))
-            stop("Compact t-SNE ID file changed.", call. = FALSE)
-    } else massive_checkpoint_validated_graph_identity(graph, paths)
+    if (direct) massive_tsne_validate_direct_identity(graph)
+    else massive_checkpoint_validated_graph_identity(graph, paths)
     c(paths, init$path)
+}
+
+massive_tsne_validate_direct_identity <- function(graph) {
+    if (!identical(graph$file_identity,
+        massive_checkpoint_input_files_identity(graph$indices_path)))
+        stop("Compact t-SNE ID file changed.", call. = FALSE)
+    if (!(identical(graph$index_dtype, "uint32") ||
+        identical(graph$index_dtype, "uint64")) ||
+        !identical(graph$file_identity$bytes, massive_tsne_graph_bytes(graph)))
+        stop("Compact t-SNE ID file does not match its stored width.",
+            call. = FALSE)
 }
 
 massive_tsne_validate_graph_init <- function(graph, init, backend) {
@@ -485,6 +502,11 @@ massive_tsne_validate_graph_init <- function(graph, init, backend) {
     if (massive_tsne_is_direct(graph) &&
         (!backend %in% c("cuda", "metal") || init$ncol != 2L))
         stop("Compact t-SNE requires a 2D CUDA or Metal fit.", call. = FALSE)
+    if (massive_tsne_is_direct(graph) &&
+        (!identical(graph$index_dtype, "uint32") ||
+            graph$n_vertices > .Machine$integer.max)) stop(
+        "Compact GPU t-SNE requires signed 32-bit rows and uint32 IDs.",
+        call. = FALSE)
     if (backend == "cuda" &&
         !isTRUE(embedding_cuda_available_cpp())) stop(
         "Native CUDA t-SNE unavailable; no backend fallback.",

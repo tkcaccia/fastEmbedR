@@ -705,6 +705,10 @@ massive_tsne_optimize_cuda_cpp <- function(offsets_path, indices_path, weights_p
     .Call(`_fastEmbedR_massive_tsne_optimize_cuda_cpp`, offsets_path, indices_path, weights_path, access, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, edge_capacity, devices, graph_cache_budget, host_cache_budget, validation_workers)
 }
 
+massive_read_compact_tsne_edges_cpp <- function(indices_path, n_vertices, first_row, count, max_bytes) {
+    .Call(`_fastEmbedR_massive_read_compact_tsne_edges_cpp`, indices_path, n_vertices, first_row, count, max_bytes)
+}
+
 massive_read_graph_edges_cpp <- function(indices_path, distances_path, n_vertices, k, access, first_row, count, max_bytes, kind) {
     .Call(`_fastEmbedR_massive_read_graph_edges_cpp`, indices_path, distances_path, n_vertices, k, access, first_row, count, max_bytes, kind)
 }

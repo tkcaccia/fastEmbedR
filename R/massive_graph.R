@@ -1068,6 +1068,11 @@ massive_read_graph_edges <- function(x, first = 1, n = 6L) {
         stop("`first` and `n` must be positive integer counts.",
             call. = FALSE)
     }
+    if (massive_tsne_is_direct(x)) {
+        massive_tsne_validate_direct_identity(x)
+        return(massive_read_compact_tsne_edges_cpp(x$indices_path, x$n_vertices,
+            first, as.integer(n), 128e6))
+    }
     csr <- isTRUE(x$storage %in% c("csr", "wide_csr"))
     paths <- if (csr) {
         c(x$offsets_path, x$indices_path, x$values_path)
@@ -1104,11 +1109,13 @@ massive_graph_partitions <- function(x, max_bytes = 64e6) {
         stop("`x` must be an imported massive graph.",
             call. = FALSE)
     }
-    degree <- if (isTRUE(x$storage %in% c("csr", "wide_csr"))) {
-        x$max_degree
-    } else x$k
+    direct <- massive_tsne_is_direct(x)
+    csr <- isTRUE(x$storage %in% c("csr", "wide_csr"))
+    degree <- if (direct) 30 else if (csr) x$max_degree else x$k
     wide <- isTRUE(x$storage %in% c("wide_fixed_knn", "wide_csr"))
-    edge_bytes <- if (wide) 24 else 20
+    edge_bytes <- if (direct) {
+        24 + if (identical(x$index_dtype, "uint64")) 8 else 4
+    } else if (wide) 24 else 20
     if (!is.numeric(max_bytes) || length(max_bytes) != 1L ||
         !is.finite(max_bytes) || max_bytes < edge_bytes * degree ||
         max_bytes > 128e6) {

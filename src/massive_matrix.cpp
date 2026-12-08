@@ -8301,6 +8301,46 @@ List massive_tsne_optimize_cuda_cpp(
 }
 
 // [[Rcpp::export]]
+List massive_read_compact_tsne_edges_cpp(std::string indices_path,
+    double n_vertices, double first_row, int count, double max_bytes) {
+  require_little_endian();
+  const auto vertices = whole_number(n_vertices, "n_vertices");
+  const auto start = whole_number(first_row, "first_row");
+  if (start < 1 || count < 1 || !std::isfinite(max_bytes) || max_bytes <= 0)
+    Rcpp::stop("Invalid compact t-SNE read count or byte limit.");
+  std::error_code error;
+  const auto file_bytes = std::filesystem::file_size(indices_path, error);
+  if (error) Rcpp::stop("Cannot inspect compact t-SNE ID file.");
+  const auto width = tsne_compact_file_id_bytes(vertices, file_bytes);
+  const auto items = checked_product(count, kTsneCompactDegree);
+  const auto bytes = checked_product(items, 3u * sizeof(double) + width);
+  if (bytes > max_bytes || items > static_cast<std::uint64_t>(R_XLEN_T_MAX))
+    Rcpp::stop("Compact t-SNE graph read exceeds its byte limit.");
+  const auto first = start - 1;
+  const auto tile = tsne_compact_tile(vertices, first, count, width);
+  GraphFile graph(indices_path, file_bytes, "stream");
+  const auto* ids = graph.read(tile.offset, tile.bytes);
+  const bool valid = width == sizeof(std::uint64_t) ?
+    tsne_compact_ids_valid(reinterpret_cast<const std::uint64_t*>(ids),
+      first, count, vertices) :
+    tsne_compact_ids_valid(reinterpret_cast<const std::uint32_t*>(ids),
+      first, count, vertices);
+  if (!valid)
+    Rcpp::stop("Invalid or repeated compact t-SNE neighbor ID.");
+  const auto length = static_cast<R_xlen_t>(items);
+  Rcpp::NumericVector from(length), to(length);
+  Rcpp::NumericVector weight(length, 1.0 / (2.0 * vertices *
+                                          kTsneCompactDegree));
+  for (R_xlen_t i = 0; i < length; ++i) {
+    from[i] = static_cast<double>(start + i / kTsneCompactDegree);
+    const auto* item = ids + i * width;
+    to[i] = static_cast<double>(width == 8 ? read_u64(item) : read_u32(item));
+  }
+  return List::create(Rcpp::Named("from") = from,
+    Rcpp::Named("to") = to, Rcpp::Named("weight") = weight);
+}
+
+// [[Rcpp::export]]
 List massive_read_graph_edges_cpp(std::string indices_path,
                                   std::string distances_path,
                                   double n_vertices, int k,
