@@ -9,7 +9,7 @@ massive_affinity_graph(prefix, n_vertices, access = c("stream", "mmap"))
 \arguments{
 \item{prefix}{Prefix of the existing CSR file triple.}
 
-\item{n_vertices}{Number of vertices; currently at most 2^31 - 1.}
+\item{n_vertices}{Exact vertex count. The edge count must fit below 2^53.}
 
 \item{access}{Sequential file reads or memory-mapped access for later
 bounded edge reads. Import validation always streams.}

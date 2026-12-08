@@ -9,7 +9,7 @@ massive_csr_graph(prefix, n_vertices, access = c("stream", "mmap"))
 \arguments{
 \item{prefix}{Prefix of the existing CSR file triple.}
 
-\item{n_vertices}{Number of vertices; currently at most 2^31 - 1.}
+\item{n_vertices}{Exact vertex count. The edge count must fit below 2^53.}
 
 \item{access}{Sequential file reads or memory-mapped access for later
 bounded edge reads. Import validation always streams.}
@@ -18,12 +18,13 @@ bounded edge reads. Import validation always streams.}
 A lightweight \code{fastEmbedR_massive_graph} descriptor.
 }
 \description{
-Reads \code{prefix.offsets.u64}, \code{prefix.indices.u32}, and
-\code{prefix.weights.f32}. Offsets are zero-based edge positions; target IDs
-are one-based. Neighbor IDs must be strictly increasing within each row,
-and weights must lie between zero and one. Every row and edge is
-validated by a
-bounded sequential scan. Import does not construct or certify a symmetric
-fuzzy UMAP graph. At least one edge is required.
+Reads \code{prefix.offsets.u64}, \code{prefix.indices.u32} (or
+\code{prefix.indices.u64}), and \code{prefix.weights.f32}. Offsets are zero-based
+edge positions and target IDs are one-based. Neighbor IDs must be
+strictly increasing within each row and weights must lie between zero
+and one. A bounded sequential scan validates every row and edge.
+The file must contain at least one edge. Graphs with uint64 IDs or more
+than 2^31 - 1 vertices support inspection. The optimizers and graph
+transformations use the standard 32-bit route.
 }
 \keyword{internal}

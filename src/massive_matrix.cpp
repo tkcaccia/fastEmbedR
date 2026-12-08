@@ -1102,41 +1102,46 @@ class FixedKnnGraphSource {
 using KnnGraphSource = FixedKnnGraphSource<std::uint32_t, false>;
 
 template <typename Function>
+List with_graph_encoding(const std::string& indices, double vertices,
+                         Function use) {
+  if (std::filesystem::path(indices).extension() == ".u64")
+    return use(std::uint64_t{}, std::true_type{});
+  if (vertices > std::numeric_limits<std::int32_t>::max())
+    return use(std::uint32_t{}, std::true_type{});
+  return use(std::uint32_t{}, std::false_type{});
+}
+
+template <typename Function>
 List with_fixed_knn_source(const std::string& indices, const std::string& values,
     double vertices, int k, const std::string& access, const std::string& kind,
     Function use) {
-  if (std::filesystem::path(indices).extension() == ".u64") {
-    FixedKnnGraphSource<std::uint64_t, true> graph(indices, values,
-      vertices, k, access, kind);
-    return use(graph, std::true_type{});
-  }
-  if (vertices > std::numeric_limits<std::int32_t>::max()) {
-    FixedKnnGraphSource<std::uint32_t, true> graph(indices, values,
-      vertices, k, access, kind);
-    return use(graph, std::true_type{});
-  }
-  KnnGraphSource graph(indices, values, vertices, k, access, kind);
-  return use(graph, std::false_type{});
+  return with_graph_encoding(indices, vertices, [&](auto id, auto wide) {
+    FixedKnnGraphSource<decltype(id), decltype(wide)::value> graph(
+      indices, values, vertices, k, access, kind);
+    return use(graph, wide);
+  });
 }
 
-std::uint64_t csr_edge_bytes(const std::string& path) {
+std::uint64_t csr_edge_bytes(const std::string& path, std::size_t width) {
   std::error_code error;
   const auto bytes = std::filesystem::file_size(path, error);
-  if (error || bytes < 4 || bytes % 4 != 0) {
-    Rcpp::stop("CSR index file must contain whole uint32 edges.");
+  if (error || bytes < width || bytes % width != 0) {
+    Rcpp::stop("CSR index file must contain whole unsigned %d-bit edges.",
+      static_cast<int>(width * 8));
   }
   return static_cast<std::uint64_t>(bytes);
 }
 
-class CsrGraphSource {
+template <typename Id, bool Wide>
+class FixedCsrGraphSource {
  public:
-  CsrGraphSource(const std::string& offsets_path,
+  FixedCsrGraphSource(const std::string& offsets_path,
                  const std::string& indices_path,
                  const std::string& weights_path,
                  double vertices, const std::string& access,
                  bool contracted = false)
       : vertices_(whole_number(vertices, "n_vertices")),
-        edge_bytes_(csr_edge_bytes(indices_path)),
+        edge_bytes_(csr_edge_bytes(indices_path, sizeof(Id))),
         contracted_(contracted),
         offsets_(offsets_path, checked_product(vertices_ + 1, 8),
                  access),
@@ -1145,17 +1150,20 @@ class CsrGraphSource {
                  contracted_ ? 8 : 4), access) {
     require_little_endian();
     if (vertices_ < 2 ||
-        vertices_ > static_cast<std::uint64_t>(
-          std::numeric_limits<std::int32_t>::max())) {
+        vertices_ > (Wide ? std::numeric_limits<Id>::max() :
+          static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) ||
+        (!Wide && std::filesystem::path(indices_path).extension() == ".u64")) {
       Rcpp::stop("Invalid CSR graph vertex count.");
     }
+    if (edges() > 9007199254740991ULL)
+      Rcpp::stop("CSR edge count exceeds exact R numeric range.");
     if (offset(0) != 0 || offset(vertices_) != edges()) {
       Rcpp::stop("CSR offsets must span the complete edge files.");
     }
   }
 
   std::uint64_t vertices() const { return vertices_; }
-  std::uint64_t edges() const { return edge_bytes_ / 4; }
+  std::uint64_t edges() const { return edge_bytes_ / sizeof(Id); }
 
   std::uint64_t offset(std::uint64_t row) {
     return read_u64(offsets_.read(checked_product(row, 8), 8));
@@ -1215,11 +1223,11 @@ class CsrGraphSource {
     };
     FastembedrCsrTileRow<decltype(row_offset)> cursor(count, row_offset);
     std::uint64_t row = 0;
-    std::uint32_t previous = 0;
+    Id previous = 0;
     fastembedr_csr_edge_tiles(begin, end, 65536,
       [&](std::uint64_t block, std::uint32_t items) {
-      const auto* ids = indices_.read(checked_product(block, 4),
-                                      checked_product(items, 4));
+      const auto* ids = indices_.read(checked_product(block, sizeof(Id)),
+                                      checked_product(items, sizeof(Id)));
       const auto* values = weights_.read(
         checked_product(block, value_bytes),
         checked_product(items, value_bytes));
@@ -1230,7 +1238,9 @@ class CsrGraphSource {
           row = next_row;
           for (std::uint32_t local = first_local;
                local < first_local + length; ++local) {
-            const auto target = read_u32(ids + local * 4);
+            Id target;
+            if constexpr (sizeof(Id) == 8) target = read_u64(ids + local * 8);
+            else target = read_u32(ids + local * 4);
             double weight = 0.0;
             if (contracted_) {
               std::memcpy(&weight, values + local * 8, 8);
@@ -1252,6 +1262,7 @@ class CsrGraphSource {
 
 #ifdef FASTEMBEDR_HAS_CUDA
   void prepare_cuda_rows(int rows, int capacity) {
+    static_assert(!Wide && sizeof(Id) == 4, "CUDA CSR uses uint32 IDs");
     offsets_.reserve_stream_bytes((static_cast<std::size_t>(rows) + 1) * 8);
     const auto tile_bytes = static_cast<std::size_t>(capacity) * 4;
     indices_.reserve_stream_bytes(tile_bytes);
@@ -1263,6 +1274,7 @@ class CsrGraphSource {
   void visit_cuda_rows(std::uint64_t first, std::uint64_t count,
                        int capacity, int* row_ends, float min_weight,
                        Function consume, std::uint64_t cached_edges = 0) {
+    static_assert(!Wide && sizeof(Id) == 4, "CUDA CSR uses uint32 IDs");
     const auto* offsets = offsets_.read(checked_product(first - 1, 8),
                                         checked_product(count + 1, 8));
     const auto begin = read_u64(offsets);
@@ -1321,8 +1333,8 @@ class CsrGraphSource {
 #endif
 
  private:
-  void validate_edge(std::uint64_t row, std::uint32_t target,
-                     std::uint32_t previous, double weight) const {
+  void validate_edge(std::uint64_t row, Id target, Id previous,
+                     double weight) const {
     if (target <= previous || target > vertices_ ||
         (!contracted_ && target == row) ||
         !std::isfinite(weight) || weight < 0.0 ||
@@ -1339,6 +1351,19 @@ class CsrGraphSource {
   GraphFile indices_;
   GraphFile weights_;
 };
+
+using CsrGraphSource = FixedCsrGraphSource<std::uint32_t, false>;
+
+template <typename Function>
+List with_csr_source(const std::string& offsets, const std::string& indices,
+    const std::string& weights, double vertices, const std::string& access,
+    Function use) {
+  return with_graph_encoding(indices, vertices, [&](auto id, auto wide) {
+    FixedCsrGraphSource<decltype(id), decltype(wide)::value> graph(
+      offsets, indices, weights, vertices, access);
+    return use(graph, wide);
+  });
+}
 
 template <typename Chunk, typename Fragment>
 void visit_clustering_uploads(CsrGraphSource& graph,
@@ -8968,27 +8993,28 @@ List massive_validate_csr_graph_cpp(std::string offsets_path,
                                     std::string indices_path,
                                     std::string weights_path,
                                     double n_vertices) {
-  CsrGraphSource graph(offsets_path, indices_path, weights_path,
-                       n_vertices, "stream");
-  std::uint64_t max_degree = 0;
-  for (std::uint64_t first = 1; first <= graph.vertices();) {
-    const auto begin = graph.offset(first - 1);
-    const auto end = graph.offset(first);
-    const auto budget = std::max<std::uint64_t>(65536,
-      end >= begin ? end - begin : 0);
-    const auto count = graph.bounded_rows(first, 8192, budget);
-    max_degree = std::max(max_degree, graph.visit(
-      first, count, [](std::uint64_t, std::uint32_t, float,
-                       std::uint64_t) {}));
-    first += count;
-    Rcpp::checkUserInterrupt();
-  }
-  return List::create(
-    Rcpp::Named("n_vertices") = static_cast<double>(graph.vertices()),
-    Rcpp::Named("n_edges") = static_cast<double>(graph.edges()),
-    Rcpp::Named("max_degree") = static_cast<double>(max_degree),
-    Rcpp::Named("validated") = true
-  );
+  return with_csr_source(offsets_path, indices_path, weights_path,
+    n_vertices, "stream", [&](auto& graph, auto) {
+      std::uint64_t max_degree = 0;
+      for (std::uint64_t first = 1; first <= graph.vertices();) {
+        const auto begin = graph.offset(first - 1);
+        const auto end = graph.offset(first);
+        const auto budget = std::max<std::uint64_t>(65536,
+          end >= begin ? end - begin : 0);
+        const auto count = graph.bounded_rows(first, 8192, budget);
+        max_degree = std::max(max_degree, graph.visit(
+          first, count, [](std::uint64_t, auto, double,
+                           std::uint64_t) {}));
+        first += count;
+        Rcpp::checkUserInterrupt();
+      }
+      return List::create(
+        Rcpp::Named("n_vertices") = static_cast<double>(graph.vertices()),
+        Rcpp::Named("n_edges") = static_cast<double>(graph.edges()),
+        Rcpp::Named("max_degree") = static_cast<double>(max_degree),
+        Rcpp::Named("validated") = true
+      );
+    });
 }
 
 // [[Rcpp::export]]
@@ -8999,36 +9025,39 @@ List massive_read_csr_graph_edges_cpp(std::string offsets_path,
                                       std::string access,
                                       double first_row, int count,
                                       double max_bytes) {
-  CsrGraphSource graph(offsets_path, indices_path, weights_path,
-                       n_vertices, access);
-  const auto first = whole_number(first_row, "first_row");
-  if (count < 1 || first < 1 || first > graph.vertices() ||
-      static_cast<std::uint64_t>(count) > graph.vertices() - first + 1 ||
-      !std::isfinite(max_bytes) || max_bytes <= 0) {
-    Rcpp::stop("Invalid CSR graph read range or byte limit.");
-  }
-  const auto begin = graph.offset(first - 1);
-  const auto end = graph.offset(first + count - 1);
-  if (end < begin || end > graph.edges() ||
-      end - begin > static_cast<std::uint64_t>(max_bytes / 20) ||
-      end - begin > static_cast<std::uint64_t>(R_XLEN_T_MAX)) {
-    Rcpp::stop("CSR graph read exceeds its byte limit.");
-  }
-  const auto items = static_cast<R_xlen_t>(end - begin);
-  Rcpp::NumericVector from(items);
-  Rcpp::IntegerVector to(items);
-  Rcpp::NumericVector weight(items);
-  graph.visit(first, count,
-              [&](std::uint64_t source, std::uint32_t target,
-                  float value, std::uint64_t position) {
-    const auto pos = static_cast<R_xlen_t>(position);
-    from[pos] = static_cast<double>(source);
-    to[pos] = static_cast<int>(target);
-    weight[pos] = value;
-  });
-  return List::create(Rcpp::Named("from") = from,
-                      Rcpp::Named("to") = to,
-                      Rcpp::Named("weight") = weight);
+  return with_csr_source(offsets_path, indices_path, weights_path,
+    n_vertices, access, [&](auto& graph, auto wide) {
+      using Wide = decltype(wide);
+      const auto first = whole_number(first_row, "first_row");
+      if (count < 1 || first < 1 || first > graph.vertices() ||
+          static_cast<std::uint64_t>(count) > graph.vertices() - first + 1 ||
+          !std::isfinite(max_bytes) || max_bytes <= 0) {
+        Rcpp::stop("Invalid CSR graph read range or byte limit.");
+      }
+      const auto begin = graph.offset(first - 1);
+      const auto end = graph.offset(first + count - 1);
+      if (end < begin || end > graph.edges() ||
+          static_cast<double>(end - begin) * (Wide::value ? 24 : 20) > max_bytes ||
+          end - begin > static_cast<std::uint64_t>(R_XLEN_T_MAX)) {
+        Rcpp::stop("CSR graph read exceeds its byte limit.");
+      }
+      const auto items = static_cast<R_xlen_t>(end - begin);
+      Rcpp::NumericVector from(items);
+      Rcpp::Vector<Wide::value ? REALSXP : INTSXP> to(items);
+      Rcpp::NumericVector weight(items);
+      graph.visit(first, count,
+                  [&](std::uint64_t source, auto target,
+                      float value, std::uint64_t position) {
+        const auto pos = static_cast<R_xlen_t>(position);
+        from[pos] = static_cast<double>(source);
+        if constexpr (Wide::value) to[pos] = static_cast<double>(target);
+        else to[pos] = static_cast<int>(target);
+        weight[pos] = value;
+      });
+      return List::create(Rcpp::Named("from") = from,
+                          Rcpp::Named("to") = to,
+                          Rcpp::Named("weight") = weight);
+    });
 }
 
 // [[Rcpp::export]]

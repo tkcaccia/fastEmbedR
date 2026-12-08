@@ -1,4 +1,5 @@
-massive_fixed_graph_paths <- function(prefix, n_vertices, kind) {
+massive_external_graph_paths <- function(prefix, n_vertices, kind,
+        csr = FALSE) {
     if (!is.character(prefix) || length(prefix) != 1L ||
         is.na(prefix) || !nzchar(prefix)) {
         stop("`prefix` must be one graph file prefix.", call. = FALSE)
@@ -11,10 +12,11 @@ massive_fixed_graph_paths <- function(prefix, n_vertices, kind) {
         (!file.exists(u32) && file.exists(u64))) u64 else u32
     values <- paste0(prefix, if (kind == "weight")
         ".weights.f32" else ".distances.f32")
-    c(indices, values)
+    paths <- c(indices, values)
+    if (csr) c(paste0(prefix, ".offsets.u64"), paths) else paths
 }
 
-massive_graph_import <- function(prefix, n_vertices, k, access, kind) {
+massive_validate_graph_vertices <- function(n_vertices) {
     if (!is.numeric(n_vertices) || length(n_vertices) != 1L ||
         !is.finite(n_vertices) || n_vertices < 2 ||
         n_vertices != floor(n_vertices) ||
@@ -22,13 +24,17 @@ massive_graph_import <- function(prefix, n_vertices, k, access, kind) {
         stop("`n_vertices` must be an exact count from 2 to 2^53 - 1.",
             call. = FALSE)
     }
+}
+
+massive_graph_import <- function(prefix, n_vertices, k, access, kind) {
+    massive_validate_graph_vertices(n_vertices)
     if (!is.numeric(k) || length(k) != 1L || !is.finite(k) ||
         k < 1 || k != floor(k) || k > 65536 || k >= n_vertices) {
         stop("`k` must be a valid non-self neighbor count.",
             call. = FALSE)
     }
     storage <- massive_graph_storage_cpp(n_vertices, as.integer(k))
-    paths <- massive_fixed_graph_paths(prefix, n_vertices, kind)
+    paths <- massive_external_graph_paths(prefix, n_vertices, kind)
     u64 <- endsWith(paths[[1L]], ".indices.u64")
     wide <- u64 || n_vertices > .Machine$integer.max
     identity <- massive_checkpoint_input_files_identity(paths)
@@ -917,16 +923,17 @@ massive_affinity_graph <- function(prefix, n_vertices,
 
 #' Import an experimental file-backed weighted CSR graph
 #'
-#' Reads `prefix.offsets.u64`, `prefix.indices.u32`, and
-#' `prefix.weights.f32`. Offsets are zero-based edge positions; target IDs
-#' are one-based. Neighbor IDs must be strictly increasing within each row,
-#' and weights must lie between zero and one. Every row and edge is
-#' validated by a
-#' bounded sequential scan. Import does not construct or certify a symmetric
-#' fuzzy UMAP graph. At least one edge is required.
+#' Reads `prefix.offsets.u64`, `prefix.indices.u32` (or
+#' `prefix.indices.u64`), and `prefix.weights.f32`. Offsets are zero-based
+#' edge positions and target IDs are one-based. Neighbor IDs must be
+#' strictly increasing within each row and weights must lie between zero
+#' and one. A bounded sequential scan validates every row and edge.
+#' The file must contain at least one edge. Graphs with uint64 IDs or more
+#' than 2^31 - 1 vertices support inspection. The optimizers and graph
+#' transformations use the standard 32-bit route.
 #'
 #' @param prefix Prefix of the existing CSR file triple.
-#' @param n_vertices Number of vertices; currently at most 2^31 - 1.
+#' @param n_vertices Exact vertex count. The edge count must fit below 2^53.
 #' @param access Sequential file reads or memory-mapped access for later
 #'   bounded edge reads. Import validation always streams.
 #' @return A lightweight `fastEmbedR_massive_graph` descriptor.
@@ -934,19 +941,11 @@ massive_affinity_graph <- function(prefix, n_vertices,
 #' @keywords internal
 massive_csr_graph <- function(prefix, n_vertices,
                                 access = c("stream", "mmap")) {
-    if (!is.character(prefix) || length(prefix) != 1L ||
-        is.na(prefix) || !nzchar(prefix)) {
-        stop("`prefix` must be one graph file prefix.", call. = FALSE)
-    }
-    if (!is.numeric(n_vertices) || length(n_vertices) != 1L ||
-        !is.finite(n_vertices) || n_vertices < 2 ||
-        n_vertices != floor(n_vertices) ||
-        n_vertices > .Machine$integer.max) {
-        stop("`n_vertices` must be between 2 and 2^31 - 1.",
-            call. = FALSE)
-    }
-    paths <- normalizePath(paste0(prefix, c(".offsets.u64",
-        ".indices.u32", ".weights.f32")), mustWork = TRUE)
+    massive_validate_graph_vertices(n_vertices)
+    paths <- massive_external_graph_paths(prefix, n_vertices, "weight",
+        csr = TRUE)
+    u64 <- endsWith(paths[[2L]], ".indices.u64")
+    wide <- u64 || n_vertices > .Machine$integer.max
     validated_input_identity <-
         massive_checkpoint_input_files_identity(paths)
     checked <- massive_validate_csr_graph_cpp(paths[[1L]],
@@ -961,7 +960,8 @@ massive_csr_graph <- function(prefix, n_vertices,
         indices_path = paths[[2L]], weights_path = paths[[3L]],
         values_path = paths[[3L]], n_vertices = checked$n_vertices,
         n_edges = checked$n_edges, max_degree = checked$max_degree,
-        storage = "csr", metric = "external", index_dtype = "uint32",
+        storage = if (wide) "wide_csr" else "csr", metric = "external",
+        index_dtype = if (u64) "uint64" else "uint32",
         offset_dtype = "uint64", value_dtype = "float32",
         weight_dtype = "float32", directed = TRUE,
         symmetrized = FALSE, edge_value = "weight",
@@ -1060,7 +1060,8 @@ massive_read_graph_edges <- function(x, first = 1, n = 6L) {
         stop("`first` and `n` must be positive integer counts.",
             call. = FALSE)
     }
-    paths <- if (identical(x$storage, "csr")) {
+    csr <- isTRUE(x$storage %in% c("csr", "wide_csr"))
+    paths <- if (csr) {
         c(x$offsets_path, x$indices_path, x$values_path)
     } else c(x$indices_path, x$values_path)
     if (!identical(massive_checkpoint_file_identity(paths),
@@ -1068,7 +1069,7 @@ massive_read_graph_edges <- function(x, first = 1, n = 6L) {
         stop("Massive graph files changed since import.",
             call. = FALSE)
     }
-    if (identical(x$storage, "csr")) {
+    if (csr) {
         return(massive_read_csr_graph_edges_cpp(paths[[1L]],
             paths[[2L]], paths[[3L]], x$n_vertices, x$access,
             first, as.integer(n), 128e6))
@@ -1095,10 +1096,11 @@ massive_graph_partitions <- function(x, max_bytes = 64e6) {
         stop("`x` must be an imported massive graph.",
             call. = FALSE)
     }
-    degree <- if (identical(x$storage, "csr")) {
+    degree <- if (isTRUE(x$storage %in% c("csr", "wide_csr"))) {
         x$max_degree
     } else x$k
-    edge_bytes <- if (identical(x$storage, "wide_fixed_knn")) 24 else 20
+    wide <- isTRUE(x$storage %in% c("wide_fixed_knn", "wide_csr"))
+    edge_bytes <- if (wide) 24 else 20
     if (!is.numeric(max_bytes) || length(max_bytes) != 1L ||
         !is.finite(max_bytes) || max_bytes < edge_bytes * degree ||
         max_bytes > 128e6) {
@@ -1139,12 +1141,13 @@ massive_read_graph_partition <- function(x, partition) {
 
 #' @export
 print.fastEmbedR_massive_graph <- function(x, ...) {
+    csr <- isTRUE(x$storage %in% c("csr", "wide_csr"))
     cat("EXPERIMENTAL fastEmbedR file-backed graph\n")
     cat("  vertices: ", format(x$n_vertices, scientific = FALSE),
         "; directed edges: ", format(x$n_edges, scientific = FALSE),
-        "; ", if (identical(x$storage, "csr")) {
+        "; ", if (csr) {
             "max degree"
-        } else "k", ": ", if (identical(x$storage, "csr")) {
+        } else "k", ": ", if (csr) {
             x$max_degree
         } else x$k, "\n", sep = "")
     cat("  access: ", x$access, "; values: ", x$edge_value,

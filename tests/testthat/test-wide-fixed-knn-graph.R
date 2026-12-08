@@ -65,3 +65,68 @@ test_that("fixed graph readers keep high rows and IDs exact", {
             "stream", start, 2L, 47, "distance"), "byte limit")
     }
 })
+
+test_that("CSR validation and previews use the stored index width", {
+    prefix <- tempfile("csr-graph-u64-")
+    paths <- paste0(prefix, c(".offsets.u64", ".indices.u64", ".weights.f32"))
+    on.exit(unlink(paths), add = TRUE)
+    ids <- c(2, 3, 1, 3, 1, 2)
+    weights <- seq_along(ids) / 8
+    write_fixed_graph_ids(paths[1L], c(0, 2, 4, 6), 8L)
+    write_fixed_graph_ids(paths[2L], ids, 8L)
+    writeBin(weights, paths[3L], size = 4L, endian = "little")
+    graph <- massive_csr_graph(prefix, 3L)
+    expect_true(graph$validated)
+    expect_identical(graph$storage, "wide_csr")
+    expect_identical(graph$index_dtype, "uint64")
+    expect_identical(graph$offset_dtype, "uint64")
+    expect_identical(graph$max_degree, 2)
+    expect_identical(head(graph, 3L), list(from = rep(c(1, 2, 3), each = 2L),
+        to = ids, weight = weights))
+    partition <- massive_graph_partitions(graph, 48)
+    expect_identical(massive_read_graph_partition(partition, 2)$to, c(1, 3))
+    graph$weight_method <- "tsne_compact_affinity"
+    graph$symmetrized <- TRUE
+    expect_error(massive_tsne_validate_graph_init(graph, NULL, "cpu"),
+        "signed 32-bit row indexing")
+    write_fixed_graph_ids(paths[2L], c(3, 2, ids[-(1:2)]), 8L)
+    expect_error(massive_csr_graph(prefix, 3L), "invalid targets")
+})
+
+test_that("bounded CSR reads preserve wide sources and edge offsets together", {
+    skip_if_not(Sys.info()[["sysname"]] == "Linux")
+    work <- tempfile("csr-high-")
+    dir.create(work)
+    on.exit(unlink(work, recursive = TRUE), add = TRUE)
+    write_tail <- function(path, at, write) {
+        con <- file(path, "wb")
+        on.exit(close(con))
+        seek(con, where = at, rw = "write")
+        write(con)
+    }
+    for (width in c(4L, 8L)) {
+        row <- if (width == 4L) 2^31 + 3 else 2^32 + 3
+        start <- 2^32 + 7
+        offsets <- file.path(work, "offsets.u64")
+        indices <- file.path(work, if (width == 4L) "ids.u32" else "ids.u64")
+        weights <- file.path(work, "weights.f32")
+        ids <- c(row - 1, row + 1, row)
+        write_tail(offsets, (row - 1)*8, function(con) {
+            write_fixed_graph_ids(con, start + c(0, 2, 3), 8L)
+        })
+        write_tail(indices, start*width, function(con) {
+            write_fixed_graph_ids(con, ids, width)
+        })
+        write_tail(weights, start*4, function(con) {
+            writeBin(c(.25, .5, .75), con, size = 4L, endian = "little")
+        })
+        for (access in c("stream", "mmap")) {
+            got <- massive_read_csr_graph_edges_cpp(offsets, indices,
+                weights, row + 1, access, row, 2L, 72)
+            expect_identical(got, list(from = row + c(0, 0, 1),
+                to = ids, weight = c(.25, .5, .75)))
+        }
+        expect_error(massive_read_csr_graph_edges_cpp(offsets, indices,
+            weights, row + 1, "stream", row, 2L, 71), "byte limit")
+    }
+})

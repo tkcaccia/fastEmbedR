@@ -469,6 +469,9 @@ massive_tsne_validate_graph_init <- function(graph, init, backend) {
             (!identical(graph$weight_method, "tsne_compact_affinity") ||
             !isTRUE(graph$symmetrized)))) stop(
         "Expected a normalized t-SNE affinity graph.", call. = FALSE)
+    if (identical(graph$storage, "wide_csr")) stop(
+        "Full-graph t-SNE optimization requires signed 32-bit row indexing.",
+        call. = FALSE)
     if (!inherits(init, "fastEmbedR_massive_matrix") ||
         !identical(init$format, "f32") ||
         init$nrow != graph$n_vertices ||
