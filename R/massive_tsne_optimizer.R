@@ -110,6 +110,8 @@ massive_tsne_native_fit <- function(args, plan, saved, backend) {
                 saved$progress, plan$graph_access,
                 plan$edge_chunk_capacity))))
     }
+    if (identical(plan$graph_access, "resident_ids"))
+        args[[4L]] <- plan$graph_access
     do.call(massive_tsne_optimize_cpp, c(args,
         list(plan$workers, saved$iteration, saved$state_path,
             saved$every, saved$progress)))
@@ -154,7 +156,8 @@ massive_tsne_validate_cuda_fit <- function(plan, graph, fit, saved) {
 massive_tsne_result <- function(plan, graph, init, fit, saved) {
     result <- massive_matrix(plan$output, graph$n_vertices, init$ncol)
     result$method <- "tsne"
-    result$mode <- "out_of_core_graph"
+    result$mode <- if (plan$backend == "cpu" && massive_tsne_is_direct(graph))
+        "resident_graph" else "out_of_core_graph"
     result$implementation_identity <-
         massive_checkpoint_implementation_identity()
     result$backend <- fit$backend_used
@@ -245,6 +248,14 @@ massive_tsne_result_resources <- function(plan, graph, fit, saved) {
             fit$n_threads else NULL)
     if (identical(plan$backend, "cuda"))
         resources <- massive_tsne_cuda_resources(resources, plan, fit)
+    if (identical(plan$backend, "cpu") && massive_tsne_is_direct(graph)) {
+        resources$graph_access <- "resident_ids"
+        resources$streaming_scope <- "none"
+        resources$resident_index_bytes <- 2 * resources$graph_bytes +
+            8 * (graph$n_vertices + 1)
+        resources$compact_prepare_seconds <- fit$graph_prepare_seconds
+        resources$attraction_lookahead <- fit$resident_attraction_lookahead
+    }
     if (identical(plan$backend, "metal")) {
         resources$graph_access <- switch(plan$graph_access,
             stream = "bounded_stream", stream_ids = "bounded_stream_ids",
@@ -499,14 +510,14 @@ massive_tsne_validate_graph_init <- function(graph, init, backend) {
         !init$ncol %in% c(2, 3)) stop(
         "`init` must be a matching file-backed 2D/3D `.f32` matrix.",
         call. = FALSE)
-    if (massive_tsne_is_direct(graph) &&
-        (!backend %in% c("cuda", "metal") || init$ncol != 2L))
-        stop("Compact t-SNE requires a 2D CUDA or Metal fit.", call. = FALSE)
-    if (massive_tsne_is_direct(graph) &&
-        (!identical(graph$index_dtype, "uint32") ||
-            graph$n_vertices > .Machine$integer.max)) stop(
-        "Compact GPU t-SNE requires signed 32-bit rows and uint32 IDs.",
-        call. = FALSE)
+    if (backend != "cpu" && massive_tsne_is_direct(graph)) {
+        if (init$ncol != 2L) stop(
+            "Compact t-SNE requires a 2D CUDA or Metal fit.", call. = FALSE)
+        if (!identical(graph$index_dtype, "uint32") ||
+            graph$n_vertices > .Machine$integer.max) stop(
+            "Compact GPU t-SNE requires signed 32-bit rows and uint32 IDs.",
+            call. = FALSE)
+    }
     if (backend == "cuda" &&
         !isTRUE(embedding_cuda_available_cpp())) stop(
         "Native CUDA t-SNE unavailable; no backend fallback.",
@@ -521,7 +532,7 @@ massive_tsne_direct_access <- function(graph, backend, memory_limit) {
     limit <- massive_auto_memory_limit(memory_limit)
     bytes <- massive_tsne_graph_bytes(graph)
     # Leave room for the global optimizer state and bounded I/O buffers.
-    mode <- if (backend == "metal") {
+    mode <- if (backend == "cpu") "resident_ids" else if (backend == "metal") {
         resident <- bytes + 64 * graph$n_vertices + 1024^3 <= 0.8 * limit
         if (resident) "resident_ids" else "stream_ids"
     } else if (bytes <= 0.5 * limit) "mmap" else "stream"
@@ -597,7 +608,7 @@ massive_tsne_optimize_plan <- function(graph, init, output,
         controls$parameters$csr_device_cache <- csr_cache
     controls$parameters$devices <- selected
     controls$parameters$gpu_identity <- identity
-    if (backend %in% c("metal", "cuda"))
+    if (backend %in% c("metal", "cuda") || massive_tsne_is_direct(graph))
         controls$parameters$graph_access <- access$mode
     if (backend == "metal")
         controls$parameters$edge_chunk_capacity <- access$capacity
@@ -663,9 +674,13 @@ massive_tsne_resource_plan <- function(graph, init, path,
         wide <- n > .Machine$integer.max ||
             identical(graph$index_dtype, "uint64")
         row_workspace <- if (init$ncol == 2L || wide) 8 else 4
-        coords * 16 + n * row_workspace + 512 * 1024^2
+        graph_bytes <- if (identical(graph_access, "resident_ids"))
+            2 * massive_tsne_graph_bytes(graph) + 8 * (n + 1) else 0
+        coords * 16 + n * row_workspace + 512 * 1024^2 + graph_bytes
     }
-    if (peak > 0.8 * limit) stop(
+    fraction <- if (backend == "cpu" && graph_access == "resident_ids")
+        0.9 else 0.8
+    if (peak > fraction * limit) stop(
         "t-SNE optimizer exceeds `memory_limit`.", call. = FALSE)
     if (coords * 4 > 0.8 * massive_disk_available_cpp(path)) stop(
         "t-SNE output exceeds free disk space.", call. = FALSE)

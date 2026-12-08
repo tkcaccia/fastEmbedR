@@ -54,7 +54,9 @@ tsne(
 \arguments{
 \item{data}{Numeric matrix/data frame, a file-backed \code{\link[=massive_matrix]{massive_matrix()}},
 a list containing KNN \code{indices} and \code{distances}, or a saved affinity
-graph. A file-backed matrix without landmarks triggers full-data graph
+graph. A saved rank-30 KNN graph from \code{\link[=massive_knn_graph]{massive_knn_graph()}} can also
+supply the CPU resident optimizer. A file-backed matrix without
+landmarks triggers full-data graph
 preparation in the experimental one-call route.}
 
 \item{perplexity}{t-SNE perplexity. If \code{NULL}, uses the largest safe value
@@ -185,7 +187,13 @@ files beside this path and reports their stage times.}
 \item{storage}{\code{"auto"}, \code{"resident"}, or \code{"file_backed"}. When omitted,
 uses \code{options(storage = ...)}. Explicit \code{"resident"} on a
 \code{\link[=massive_matrix]{massive_matrix()}} file descriptor loads float32 input after a RAM and
-\code{memory_limit} check; the limit does not bound the subsequent fit.}
+\code{memory_limit} check; the limit does not bound the subsequent fit.
+With a validated rank-30 KNN graph, \code{"resident"} requires the CPU
+backend, \code{perplexity = 30}, a matching 2D or 3D \code{.f32} \code{Y_init},
+and a new \code{.f32} \code{output}. The optimizer loads the IDs once and keeps
+both graph directions in RAM under \code{memory_limit}. The fit writes a
+file-backed output descriptor. Enable \code{checkpoint} to save optimizer
+snapshots during the fit.}
 
 \item{memory_limit}{Conservative experimental RAM budget. When omitted for
 file-backed input, uses \code{options(memory_limit = ...)}, or
@@ -211,8 +219,8 @@ route requires a file-backed \code{\link[=massive_matrix]{massive_matrix()}} and
 Full-graph mode streams affinities into the CPU, Metal, or CUDA FFT
 optimizer.}
 
-\item{checkpoint}{Save file-backed workflow stages. Resident t-SNE fits
-cannot checkpoint or resume; interruption restarts the fit.
+\item{checkpoint}{Save file-backed workflow stages. Resident fits on
+in-memory matrices cannot checkpoint or resume.
 Full-graph file-backed t-SNE
 also saves coordinates, momentum updates, and adaptive gains every
 100 iterations and at the final iteration. One-call full fits use a
@@ -240,10 +248,12 @@ An exact KNN route remains exact.}
 \item{...}{Additional low-level parameters passed to \code{\link[=tsne_knn]{tsne_knn()}}.}
 }
 \value{
-Resident fits return a \code{fastEmbedR_embedding}; landmark fits
+Resident fits on in-memory inputs return a
+\code{fastEmbedR_embedding}; landmark fits
 also contain \code{model} for \code{\link[=project_landmark_model]{project_landmark_model()}}. File-backed full
-fits return a \code{\link[=massive_matrix]{massive_matrix()}} descriptor with output and stage
-metadata. File-backed landmark projection may return a
+fits and CPU resident fits on saved graphs return a \code{\link[=massive_matrix]{massive_matrix()}}
+descriptor with output and stage metadata. File-backed landmark
+projection may return a
 \code{fastEmbedR_massive_projection}. Use \code{\link[=massive_read_rows]{massive_read_rows()}} to inspect
 bounded output rows without loading the full result.
 }

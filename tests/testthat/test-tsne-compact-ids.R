@@ -210,3 +210,103 @@ test_that("compact graph reads keep unsigned IDs and wide offsets", {
         unlink(path)
     }
 })
+
+resident_cpu_tsne_graph_fixture <- function(root, dims) {
+    n <- 97L
+    k <- 30L
+    prefix <- file.path(root, "fixed")
+    ids <- as.integer(outer(seq_len(k), seq_len(n) - 1L, "+") %% n + 1L)
+    if (dims == 2L) {
+        writeBin(ids, paste0(prefix, ".indices.u32"), size = 4L,
+            endian = "little")
+    } else {
+        writeBin(as.integer(rbind(ids, 0L)), paste0(prefix, ".indices.u64"),
+            size = 4L, endian = "little")
+    }
+    writeBin(rep(seq_len(k) / k, n), paste0(prefix, ".distances.f32"),
+        size = 4L, endian = "little")
+    coordinates <- file.path(root, "init.f32")
+    writeBin(sin(seq_len(n * dims)) / 1000, coordinates, size = 4L,
+        endian = "little")
+    list(graph = massive_knn_graph(prefix, n, k),
+        init = massive_matrix(coordinates, n, dims), n = n)
+}
+
+test_that("public resident CPU t-SNE consumes a saved rank-30 graph", {
+    root <- tempfile("public-resident-tsne-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    for (dims in 2:3) {
+        work <- file.path(root, dims)
+        dir.create(work)
+        input <- resident_cpu_tsne_graph_fixture(work, dims)
+        knn <- input$graph
+        start <- input$init
+        path <- file.path(work, "public.f32")
+        fit <- tsne(knn, perplexity = 30, n_components = dims, Y_init = start,
+            output = path, storage = "resident", backend = "cpu",
+            n.cores = 2L, memory_limit = "2GB", learning_rate = 50,
+            early_exaggeration_iter = 2L, n_iter = 3L, checkpoint = dims == 3L)
+        ids <- massive_tsne_direct_ids(knn$indices_path, input$n, 30L, 30L,
+            knn$index_dtype)
+        ref <- massive_tsne_optimize(ids, start, file.path(work, "direct.f32"),
+            early_exaggeration_iter = 2L, n_iter = 3L, learning_rate = 50,
+            max_step_norm = 5, memory_limit = "2GB", n.cores = 2L)
+        expect_s3_class(fit, "fastEmbedR_massive_matrix")
+        expect_identical(fit$backend, "native_cpu_fft_resident_compact_knn_ids")
+        expect_identical(fit$mode, "resident_graph")
+        expect_identical(fit$resources$graph_access, "resident_ids")
+        expect_identical(fit$resources$streaming_scope, "none")
+        expect_false(fit$resources$attraction_lookahead)
+        expect_identical(fit$graph_index$row_id_dtype, knn$index_dtype)
+        expect_equal(file.size(fit$path), 4 * input$n * dims)
+        expect_true(all(is.finite(massive_read_rows(fit, 1L, input$n))))
+        expect_identical(unname(tools::md5sum(fit$path)),
+            unname(tools::md5sum(ref$path)))
+        expect_length(Sys.glob(paste0(path, ".*")), 0L)
+    }
+})
+
+test_that("resident CPU graph t-SNE validates scope and original files", {
+    root <- tempfile("public-resident-tsne-guards-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    input <- resident_cpu_tsne_graph_fixture(root, 2L)
+    path <- file.path(root, "output.f32")
+    fit <- function(graph = input$graph, storage = "resident",
+            backend = "cpu", perplexity = 30, ...) {
+        tsne(graph, Y_init = input$init, perplexity = perplexity, output = path,
+            storage = storage, backend = backend, memory_limit = "2GB", ...)
+    }
+    expect_error(fit(backend = "metal"), "requires the CPU backend")
+    expect_error(fit(backend = "cuda"), "requires the CPU backend")
+    expect_error(fit(perplexity = 29), "requires a validated rank-30 KNN")
+    expect_error(fit(affinity_k = 90), "needs a data-matrix t-SNE fit")
+    expect_error(fit(target_recall = .99), "Precomputed KNN cannot be retuned")
+    expect_error(fit(storage = "file_backed"), "requires affinities")
+    expect_error(fit(storage = "auto"), "requires affinities")
+    values <- input$graph$values_path
+    Sys.setFileTime(values, file.info(values)$mtime - 3600)
+    expect_error(fit(), "Graph changed since validation")
+    expect_false(file.exists(path))
+})
+
+test_that("ordinary weighted and in-memory t-SNE keep their storage routes", {
+    root <- tempfile("tsne-existing-storage-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    input <- resident_cpu_tsne_graph_fixture(root, 2L)
+    graph <- massive_tsne_affinities(input$graph, 30L,
+        file.path(root, "weighted"), memory_limit = "2GB")
+    streamed <- tsne(graph, Y_init = input$init, perplexity = 30,
+        output = file.path(root, "streamed.f32"), backend = "cpu",
+        storage = "file_backed", early_exaggeration_iter = 1L, n_iter = 1L,
+        memory_limit = "2GB", n.cores = 1L)
+    expect_identical(streamed$backend, "native_cpu_fft_graph_stream")
+    expect_identical(streamed$mode, "out_of_core_graph")
+    resident <- tsne(as.matrix(iris[1:40, 1:4]), perplexity = 5,
+        storage = "resident", backend = "cpu", early_exaggeration_iter = 1L,
+        n_iter = 1L, n.cores = 1L)
+    expect_s3_class(resident, "fastEmbedR_embedding")
+    expect_true(all(is.finite(resident$layout)))
+})

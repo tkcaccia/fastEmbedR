@@ -732,6 +732,38 @@ validate_tsne_affinity_scope <- function(affinity_k, massive) {
         call. = FALSE)
 }
 
+tsne_input_storage <- function(data, landmarks, massive, automatic,
+        memory_limit, memory_missing, storage, controls_ok, backend,
+        perplexity) {
+    if (!inherits(data, "fastEmbedR_massive_graph") ||
+        !fastembedr_resident_file_requested(data, storage)) {
+        return(fastembedr_embedding_storage(data, landmarks, massive,
+            automatic, memory_limit, memory_missing, "t-SNE", storage,
+            controls_ok))
+    }
+    if (!identical(massive, "off")) stop(
+        "Resident graph t-SNE cannot use a file-backed `massive` mode.",
+        call. = FALSE)
+    backend <- resolve_embedding_backend(backend)
+    if (backend != "cpu") stop(
+        "Resident saved-graph t-SNE requires the CPU backend.",
+        call. = FALSE)
+    if (!isTRUE(data$storage %in% c("fixed_knn", "wide_fixed_knn")) ||
+        !identical(data$edge_value, "distance") || !isTRUE(data$validated) ||
+        !isTRUE(data$k == 30) || !is.numeric(perplexity) ||
+        !isTRUE(perplexity == 30)) stop(
+        "Resident saved-graph t-SNE requires a validated rank-30 KNN ",
+        "graph and `perplexity = 30`.", call. = FALSE)
+    identity <- massive_checkpoint_validated_graph_identity(data,
+        c(data$indices_path, data$values_path))
+    graph <- massive_tsne_direct_ids(data$indices_path, data$n_vertices,
+        data$k, perplexity, data$index_dtype)
+    graph$file_identity <- lapply(identity, `[`, 1L)
+    list(data = graph, massive = "out_of_core_graph", backend = backend,
+        resident_graph = TRUE, memory_limit = if (memory_missing)
+            fastembedr_memory_option() else memory_limit)
+}
+
 #' Run native interpolation-based t-SNE from a data matrix
 #'
 #' `tsne()` computes or reuses a KNN graph, then runs the package-native
@@ -744,7 +776,9 @@ validate_tsne_affinity_scope <- function(affinity_k, massive) {
 #'
 #' @param data Numeric matrix/data frame, a file-backed [massive_matrix()],
 #'   a list containing KNN `indices` and `distances`, or a saved affinity
-#'   graph. A file-backed matrix without landmarks triggers full-data graph
+#'   graph. A saved rank-30 KNN graph from [massive_knn_graph()] can also
+#'   supply the CPU resident optimizer. A file-backed matrix without
+#'   landmarks triggers full-data graph
 #'   preparation in the experimental one-call route.
 #' @param perplexity t-SNE perplexity. If `NULL`, uses the largest safe value
 #'   up to 30 that is available for the input. Compact affinity support uses
@@ -858,13 +892,19 @@ validate_tsne_affinity_scope <- function(affinity_k, massive) {
 #'   uses `options(storage = ...)`. Explicit `"resident"` on a
 #'   [massive_matrix()] file descriptor loads float32 input after a RAM and
 #'   `memory_limit` check; the limit does not bound the subsequent fit.
+#'   With a validated rank-30 KNN graph, `"resident"` requires the CPU
+#'   backend, `perplexity = 30`, a matching 2D or 3D `.f32` `Y_init`,
+#'   and a new `.f32` `output`. The optimizer loads the IDs once and keeps
+#'   both graph directions in RAM under `memory_limit`. The fit writes a
+#'   file-backed output descriptor. Enable `checkpoint` to save optimizer
+#'   snapshots during the fit.
 #' @param target_recall Requested KNN tuning tier: `0.9`, `0.95`, or `0.99`.
 #'   `NULL` uses `options(fastEmbedR.target_recall = ...)`, then `0.99`.
 #'   Non-default tiers require resident or full file-backed input without
 #'   landmarks or supplied KNN.
 #'   An exact KNN route remains exact.
-#' @param checkpoint Save file-backed workflow stages. Resident t-SNE fits
-#'   cannot checkpoint or resume; interruption restarts the fit.
+#' @param checkpoint Save file-backed workflow stages. Resident fits on
+#'   in-memory matrices cannot checkpoint or resume.
 #'   Full-graph file-backed t-SNE
 #'   also saves coordinates, momentum updates, and adaptive gains every
 #'   100 iterations and at the final iteration. One-call full fits use a
@@ -902,10 +942,12 @@ validate_tsne_affinity_scope <- function(affinity_k, massive) {
 #' all remaining rows while keeping the reference coordinates fixed.
 #' Resident precomputed KNN input and explicit `init_data` or `Y_init`
 #' cannot be combined with landmarking.
-#' @return Resident fits return a `fastEmbedR_embedding`; landmark fits
+#' @return Resident fits on in-memory inputs return a
+#'   `fastEmbedR_embedding`; landmark fits
 #'   also contain `model` for [project_landmark_model()]. File-backed full
-#'   fits return a [massive_matrix()] descriptor with output and stage
-#'   metadata. File-backed landmark projection may return a
+#'   fits and CPU resident fits on saved graphs return a [massive_matrix()]
+#'   descriptor with output and stage metadata. File-backed landmark
+#'   projection may return a
 #'   `fastEmbedR_massive_projection`. Use [massive_read_rows()] to inspect
 #'   bounded output rows without loading the full result.
 #' @examples
@@ -932,17 +974,17 @@ tsne <- function(data, perplexity = NULL, n_components = 2L, init_data = NULL,
     memory_limit = "available", devices = NULL, landmark_method = "reservoir",
     checkpoint = FALSE, resume = FALSE, affinity_k = NULL,
     target_recall = NULL, ...) {
-    storage <- fastembedr_embedding_storage(data, landmarks, massive,
-        missing(massive), memory_limit, missing(memory_limit), "t-SNE", storage,
-        fastembedr_resident_controls_ok(output, chunk_rows,
-            checkpoint, resume))
+    storage <- tsne_input_storage(data, landmarks, massive, missing(massive),
+        memory_limit, missing(memory_limit), storage,
+        fastembedr_resident_controls_ok(output, chunk_rows, checkpoint, resume),
+        backend, perplexity)
     data <- storage$data
     massive <- storage$massive
-    memory_limit <- storage$memory_limit
     target_recall <- fastembedr_one_call_target_recall(target_recall,
-        massive, landmarks, !is.null(nn) || is_knn_input(data))
+        massive, landmarks,
+        !is.null(nn) || is_knn_input(data) || isTRUE(storage$resident_graph))
     extra <- validate_tsne_dots(list(...))
-    backend <- resolve_embedding_backend(backend)
+    backend <- storage$backend %||% resolve_embedding_backend(backend)
     optimizer <- tsne_optimizer_settings(
         learning_rate, early_exaggeration_iter, early_exaggeration,
         n_iter, exaggeration, initial_momentum, final_momentum,
@@ -958,7 +1000,7 @@ tsne <- function(data, perplexity = NULL, n_components = 2L, init_data = NULL,
             transform_n_negatives, initialization) else NULL
     if (!identical(massive, "off"))
         return(run_massive_tsne(data, nn, settings, extra, controls,
-            massive, output, chunk_rows, memory_limit, devices,
+            massive, output, chunk_rows, storage$memory_limit, devices,
             landmark_method, checkpoint, resume))
     massive_embedding_off(output, chunk_rows, storage$control_memory_limit,
         landmark_method = landmark_method, checkpoint = checkpoint,

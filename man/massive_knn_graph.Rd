@@ -29,6 +29,7 @@ every edge with bounded sequential reads. \code{access = "mmap"} applies to
 later bounded edge reads, not the full validation scan. Import does not
 compute neighbors, symmetrize edges, construct UMAP weights, or cluster.
 Graphs with uint64 IDs or more than 2^31 - 1 vertices support inspection.
-Embedding and graph transformations use the standard 32-bit route.
+Resident CPU \code{\link[=tsne]{tsne()}} with \code{k = perplexity = 30} also accepts wide IDs.
+Other graph transformations use their backend-specific indexing limits.
 }
 \keyword{internal}

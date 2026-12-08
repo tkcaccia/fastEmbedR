@@ -82,7 +82,8 @@ massive_graph_import <- function(prefix, n_vertices, k, access, kind) {
 #' later bounded edge reads, not the full validation scan. Import does not
 #' compute neighbors, symmetrize edges, construct UMAP weights, or cluster.
 #' Graphs with uint64 IDs or more than 2^31 - 1 vertices support inspection.
-#' Embedding and graph transformations use the standard 32-bit route.
+#' Resident CPU [tsne()] with `k = perplexity = 30` also accepts wide IDs.
+#' Other graph transformations use their backend-specific indexing limits.
 #'
 #' @param prefix Prefix of the existing KNN file pair.
 #' @param n_vertices Exact vertex count. The edge count must fit below 2^53.

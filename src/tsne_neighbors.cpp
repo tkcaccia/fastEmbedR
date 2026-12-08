@@ -42,6 +42,8 @@
 #include "tsne_affinity_common.h"
 #include "massive_graph_attraction.h"
 #include "massive_tsne_cuda.h"
+#include "tsne_compact_ids.h"
+#include "resident_tsne_attraction.h"
 
 extern "C" const char* fastembedr_cuda_embedding_last_error();
 
@@ -2643,6 +2645,144 @@ void massive_tsne_write_state(const std::string& path,
                         error.message());
 }
 
+template <typename Id>
+class ResidentTsneIds {
+ public:
+  ResidentTsneIds(const std::string& path, std::uint64_t rows, int threads,
+                  int dims) : rows_(rows) {
+    const std::uint16_t order = 1;
+    if (*reinterpret_cast<const unsigned char*>(&order) != 1 ||
+        rows > std::numeric_limits<Id>::max() ||
+        rows > std::numeric_limits<std::size_t>::max() /
+          (sizeof(Id) * kTsneCompactDegree)) {
+      Rcpp::stop("Invalid resident compact t-SNE index encoding.");
+    }
+    const auto edges = static_cast<std::size_t>(rows) * kTsneCompactDegree;
+    constexpr std::uint64_t block_rows = 262144;
+    if (std::filesystem::file_size(path) != edges * sizeof(Id)) {
+      Rcpp::stop("Resident compact t-SNE ID file has the wrong size.");
+    }
+    std::ifstream input(path, std::ios::binary);
+    outgoing_.reset(new Id[edges]);
+    for (std::uint64_t first = 0; first < rows;) {
+      const auto count = std::min(block_rows, rows - first);
+      input.read(reinterpret_cast<char*>(outgoing_.get() +
+        first * kTsneCompactDegree), count * kTsneCompactDegree * sizeof(Id));
+      if (!input) Rcpp::stop("Resident compact t-SNE read was incomplete.");
+      first += count;
+      Rcpp::checkUserInterrupt();
+    }
+    input.close();
+    std::atomic<bool> invalid{false};
+    parallel_for(rows, threads, [&](std::int64_t begin, std::int64_t end,
+                                   int) {
+      for (auto row = begin; row < end; ++row) {
+        auto* ids = outgoing_.get() + row * kTsneCompactDegree;
+        auto* last = ids + kTsneCompactDegree;
+        std::sort(ids, last);
+        if (!*ids || *(last - 1) > rows ||
+            std::binary_search(ids, last, static_cast<Id>(row + 1)) ||
+            std::adjacent_find(ids, last) != last) {
+          invalid.store(true, std::memory_order_relaxed);
+          return;
+        }
+      }
+    });
+    if (invalid.load(std::memory_order_relaxed)) {
+      Rcpp::stop("Resident compact t-SNE graph has invalid or repeated IDs.");
+    }
+
+    offsets_.resize(rows + 1);
+    for (std::size_t first = 0; first < edges;) {
+      const auto end = first + std::min<std::size_t>(
+        edges - first, block_rows * kTsneCompactDegree);
+      for (; first < end; ++first) ++offsets_[outgoing_[first]];
+      Rcpp::checkUserInterrupt();
+    }
+    std::partial_sum(offsets_.begin(), offsets_.end(), offsets_.begin());
+    incoming_.reset(new Id[edges]);
+    for (auto row = rows; row > 0; --row) {
+      const auto* targets = outgoing_.get() + (row - 1) * kTsneCompactDegree;
+      for (int j = 0; j < kTsneCompactDegree; ++j) {
+        incoming_[--offsets_[targets[j]]] = static_cast<Id>(row);
+      }
+      if ((row & (block_rows - 1)) == 0) Rcpp::checkUserInterrupt();
+    }
+    std::copy(offsets_.begin() + 1, offsets_.end(), offsets_.begin());
+    offsets_.back() = edges;
+    weight_ = static_cast<float>(0.5 / static_cast<double>(edges));
+    lookahead_ = resident_tsne_prefetch_worthwhile(rows, dims, outgoing_.get(),
+      incoming_.get(), offsets_.data());
+  }
+
+  bool attraction_lookahead() const { return lookahead_; }
+
+  void attract(const std::vector<float>& y, int dims, float exaggeration,
+               int threads, std::vector<float>& grad) const {
+    if (lookahead_) {
+      if (dims == 2) attract_prefetch<2>(y, exaggeration, threads, grad);
+      else attract_prefetch<3>(y, exaggeration, threads, grad);
+      return;
+    }
+    parallel_for(rows_, threads, [&](std::int64_t begin, std::int64_t end,
+                                     int) {
+      for (auto row = begin; row < end; ++row) {
+        const auto from = static_cast<std::size_t>(row) * dims;
+        const auto* out = outgoing_.get() + row * kTsneCompactDegree;
+        const auto* out_end = out + kTsneCompactDegree;
+        auto in = offsets_[row];
+        const auto in_end = offsets_[row + 1];
+        while (out != out_end || in != in_end) {
+          const bool has_out = out != out_end;
+          const bool has_in = in != in_end;
+          const auto target = !has_in || (has_out && *out < incoming_[in]) ?
+            *out : incoming_[in];
+          const bool forward = has_out && *out == target;
+          const bool reverse = has_in && incoming_[in] == target;
+          out += forward;
+          in += reverse;
+          const auto to = static_cast<std::size_t>(target - 1) * dims;
+          float difference[3]{};
+          float squared = 0.0f;
+          for (int d = 0; d < dims; ++d) {
+            difference[d] = y[from + d] - y[to + d];
+            squared += difference[d] * difference[d];
+          }
+          const float weight = forward && reverse ? 2 * weight_ : weight_;
+          const float factor = exaggeration * weight / (1.0f + squared);
+          for (int d = 0; d < dims; ++d) {
+            grad[from + d] += factor * difference[d];
+          }
+        }
+      }
+    });
+  }
+
+ private:
+  template <int Dimensions>
+  void attract_prefetch(const std::vector<float>& y, float exaggeration,
+      int threads, std::vector<float>& grad) const {
+    const float weight = exaggeration * weight_;
+    const float mutual = exaggeration * (2 * weight_);
+    parallel_for(rows_, threads, [&](std::int64_t begin, std::int64_t end,
+                                     int) {
+      for (auto row = begin; row < end; ++row) {
+        const auto* outgoing = outgoing_.get() + row * kTsneCompactDegree;
+        const auto* incoming = incoming_.get() + offsets_[row];
+        resident_tsne_attraction_row<Dimensions>(y.data(), grad.data(), row,
+          outgoing, outgoing + kTsneCompactDegree, incoming,
+          incoming_.get() + offsets_[row + 1], weight, mutual);
+      }
+    });
+  }
+
+  std::uint64_t rows_;
+  float weight_ = 0.0f;
+  bool lookahead_ = false;
+  std::unique_ptr<Id[]> outgoing_, incoming_;
+  std::vector<std::uint64_t> offsets_;
+};
+
 template <typename Row>
 List massive_tsne_optimize_impl(const std::string& offsets_path,
     const std::string& indices_path, const std::string& weights_path,
@@ -2697,6 +2837,29 @@ List massive_tsne_optimize_impl(const std::string& offsets_path,
   const int threads = resolve_threads(n_threads, n);
   ParallelExecutor parallel_executor(threads);
   ParallelExecutorScope parallel_scope(&parallel_executor);
+  const auto graph_started = std::chrono::steady_clock::now();
+  using Attraction = std::function<void(const std::vector<float>&, float,
+                                         std::vector<float>&)>;
+  Attraction resident;
+  bool attraction_lookahead = false;
+  const bool compact = access == "resident_ids";
+  if (compact) {
+    const auto load = [&](auto id) -> Attraction {
+      auto graph = std::make_shared<ResidentTsneIds<decltype(id)>>(
+        indices_path, n, threads, dims);
+      attraction_lookahead = graph->attraction_lookahead();
+      return [graph, dims, threads](const std::vector<float>& y,
+                                   float exag, std::vector<float>& grad) {
+        graph->attract(y, dims, exag, threads, grad);
+      };
+    };
+    const auto width = tsne_compact_file_id_bytes(
+      n, std::filesystem::file_size(indices_path));
+    resident = width == sizeof(std::uint64_t) ?
+      load(std::uint64_t{}) : load(std::uint32_t{});
+  }
+  const auto graph_prepare_seconds = std::chrono::duration<double>(
+    std::chrono::steady_clock::now() - graph_started).count();
   std::vector<float> y(elements);
   std::vector<float> grad(elements, 0.0f);
   std::vector<float> update(elements, 0.0f);
@@ -2737,7 +2900,8 @@ List massive_tsne_optimize_impl(const std::string& offsets_path,
         threads, fft_3d_workspace, grad);
     }
     const auto after_repulsion = std::chrono::steady_clock::now();
-    massive_csr_attraction(offsets_path, indices_path,
+    if (resident) resident(y, static_cast<float>(phase_exag), grad);
+    else massive_csr_attraction(offsets_path, indices_path,
       weights_path, n, access, y, dims,
       static_cast<float>(phase_exag), threads, grad);
     Rcpp::checkUserInterrupt();
@@ -2784,7 +2948,11 @@ List massive_tsne_optimize_impl(const std::string& offsets_path,
   const auto elapsed = std::chrono::duration<double>(
     std::chrono::steady_clock::now() - started).count();
   return List::create(
-    Rcpp::Named("backend_used") = "native_cpu_fft_graph_stream",
+    Rcpp::Named("backend_used") = compact ?
+      "native_cpu_fft_resident_compact_knn_ids" : "native_cpu_fft_graph_stream",
+    Rcpp::Named("graph_prepare_seconds") = compact ?
+      graph_prepare_seconds : 0.0,
+    Rcpp::Named("resident_attraction_lookahead") = attraction_lookahead,
     Rcpp::Named("row_index_bits") = static_cast<int>(sizeof(Row) * CHAR_BIT),
     Rcpp::Named("repulsion") = dims == 2 ? "fft_grid" : "fft_grid_3d",
     Rcpp::Named("fft_grid_size") = dims == 2 ?
