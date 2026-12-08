@@ -143,7 +143,7 @@ test_that("CPU file-backed t-SNE budgets the per-row FFT workspace", {
     expect_error(budget(2L, "4.8GB"), "exceeds .memory_limit")
 })
 
-test_that("the single CUDA planner uses wide 2D and 3D coordinate counts", {
+test_that("CUDA planners use wide 2D and 3D coordinate counts", {
     local_mocked_bindings(
         massive_auto_cuda_free = function(...) 240 * 1024^3,
         massive_available_ram_bytes = function() 240 * 1024^3,
@@ -155,11 +155,21 @@ test_that("the single CUDA planner uses wide 2D and 3D coordinate counts", {
             graph, list(ncol = dimensions), "output.f32", "96GB",
             "cuda", devices, graph_access = "stream")
     }
-    expect_equal(plan(2L, 0L)$state_bytes, (2^31 - 1) * 24)
-    expect_equal(plan(3L, 0L)$state_bytes, (2^31 - 1) * 36)
-    expect_error(plan(2L, 0:1), "coordinate count")
+    for (dims in 2:3) {
+        single <- plan(dims, 0L)
+        multi <- plan(dims, 0:1)
+        expect_equal(single$state_bytes, (2^31 - 1) * dims * 12)
+        expect_identical(multi$state_bytes, single$state_bytes)
+        single_fixed <- single$peak_vram - 12 * single$edge_capacity
+        multi_fixed <- multi$peak_vram - 36 * multi$edge_capacity
+        expect_equal(multi_fixed - single_fixed,
+            dims * 16 + if (dims == 3L) 8 else 0)
+    }
+    graph$n_vertices <- 1e9
+    expect_equal(plan(3L, 0:7)$state_bytes, 36e9)
     graph$n_vertices <- 2^31
     expect_error(plan(2L, 0L), "row count")
+    expect_error(plan(3L, 0:7), "row count")
 })
 
 test_that("CPU t-SNE admits wide coordinate counts in 2D and 3D", {

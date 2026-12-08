@@ -7751,7 +7751,6 @@ List massive_tsne_optimize_cuda_cpp(
 #else
   require_little_endian();
   if (n < 2 || (dims != 2 && dims != 3) ||
-      (devices.size() != 1 && n > INT_MAX / dims) ||
       early_iter < 0 || normal_iter < 0 ||
       static_cast<double>(early_iter) + normal_iter < 1 ||
       static_cast<double>(early_iter) + normal_iter > INT_MAX ||

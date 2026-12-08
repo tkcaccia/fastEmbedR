@@ -7881,13 +7881,13 @@ extern "C" void fastembedr_massive_tsne_cuda_destroy(void* raw) {
 }
 
 MassiveTsneCudaContext* massive_tsne_cuda_create_impl(
-    int vertices, int dimensions, int edge_capacity,
+    std::size_t vertices, int dimensions, int edge_capacity,
     bool fft_enabled,
     bool own_stream, int actual_vertices) {
   embedding_last_error.clear();
   if (vertices < 2 || (dimensions != 2 && dimensions != 3) ||
-      (own_stream && vertices > INT_MAX / dimensions) ||
-      actual_vertices < 2 || actual_vertices > vertices ||
+      actual_vertices < 2 || static_cast<std::size_t>(actual_vertices) >
+        vertices ||
       edge_capacity < 1 || edge_capacity > INT_MAX / 3) {
     set_embedding_error("invalid massive CUDA t-SNE dimensions");
     return nullptr;
@@ -7958,7 +7958,7 @@ MassiveTsneCudaContext* massive_tsne_cuda_create_impl(
     delete ctx;
     return nullptr;
   }
-  const std::size_t n = static_cast<std::size_t>(vertices);
+  const auto n = vertices;
   const std::size_t grid = fft_items;
   const std::size_t layout = n *
     static_cast<std::size_t>(dimensions);
@@ -8673,7 +8673,6 @@ extern "C" void* fastembedr_massive_tsne_multigpu_create(
     const int* devices, int device_count) {
   embedding_last_error.clear();
   if (n < 2 || (dimensions != 2 && dimensions != 3) ||
-      n > INT_MAX / dimensions ||
       edge_capacity < 1 ||
       devices == nullptr || device_count < 2 || device_count > n) {
     set_embedding_error("invalid multi-GPU t-SNE request");
@@ -8698,10 +8697,9 @@ extern "C" void* fastembedr_massive_tsne_multigpu_create(
     }
   }
   const int block = (n - 1) / device_count + 1;
-  const auto padded = static_cast<std::int64_t>(block) * device_count;
+  const auto padded = static_cast<std::size_t>(block) * device_count;
   if (static_cast<std::int64_t>(n) <=
-        static_cast<std::int64_t>(device_count - 1) * block ||
-      padded > INT_MAX / dimensions) {
+        static_cast<std::int64_t>(device_count - 1) * block) {
     set_embedding_error("multi-GPU t-SNE needs rows on every device");
     return nullptr;
   }
@@ -8727,8 +8725,7 @@ extern "C" void* fastembedr_massive_tsne_multigpu_create(
       return nullptr;
     }
     ctx->workers[rank] = massive_tsne_cuda_create_impl(
-      static_cast<int>(padded), dimensions, edge_capacity,
-      rank == 0, true, n);
+      padded, dimensions, edge_capacity, rank == 0, true, n);
     if (ctx->workers[rank] == nullptr) {
       fastembedr_massive_tsne_multigpu_destroy(ctx);
       return nullptr;
@@ -8932,9 +8929,8 @@ extern "C" int fastembedr_massive_tsne_multigpu_begin(void* raw) {
   if (check_cuda(cudaSetDevice(ctx->devices[0]),
         "cudaSetDevice(t-SNE FFT)") ||
       fastembedr_massive_tsne_cuda_begin(ctx->workers[0])) return 1;
-  const auto padded = static_cast<int>(ctx->devices.size()) *
-    ctx->block_rows;
-  if (ctx->n != padded &&
+  const auto padded = ctx->devices.size() * ctx->block_rows;
+  if (static_cast<std::size_t>(ctx->n) != padded &&
       check_cuda(cudaMemsetAsync(ctx->workers[0]->gradient +
         static_cast<std::size_t>(ctx->dimensions) * ctx->n, 0,
         static_cast<std::size_t>(padded - ctx->n) *

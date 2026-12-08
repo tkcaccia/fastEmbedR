@@ -621,11 +621,6 @@ massive_tsne_resource_plan <- function(graph, init, path,
     if (n > .Machine$integer.max) stop(
         "FFT row count exceeds the native integer limit.", call. = FALSE)
     coords <- n * init$ncol
-    wide_coords <- backend %in% c("cpu", "metal") ||
-        (backend == "cuda" && length(devices) == 1L)
-    if (coords > .Machine$integer.max && !wide_coords) stop(
-        "FFT coordinate count exceeds the native integer limit.",
-        call. = FALSE)
     grid <- massive_tsne_fft_grid(graph, backend, init$ncol)
     resource <- if (backend == "cuda") massive_tsne_cuda_buffers(graph,
         init$ncol, grid, graph_access, limit, memory_limit, devices) else NULL
@@ -664,7 +659,8 @@ massive_tsne_cuda_buffers <- function(graph, dimensions, grid, access,
     fft_bytes <- if (dimensions == 3L)
         2 * (2 * grid)^3 * 8 else 9 * (2 * grid)^2 * 8
     row_bytes <- dimensions * 16 + if (dimensions == 3L) 8 else 0
-    fixed_vram <- n * row_bytes + fft_bytes + 256 * 1024^2
+    padded_rows <- ceiling(n / feeders) * feeders
+    fixed_vram <- padded_rows * row_bytes + fft_bytes + 256 * 1024^2
     free <- 0.8 * massive_auto_cuda_free(devices, n)
     requested <- if (is.list(memory_limit))
         fastembedr_device_memory_limit(memory_limit) else Inf
