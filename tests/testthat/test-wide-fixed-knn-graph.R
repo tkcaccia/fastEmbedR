@@ -218,6 +218,60 @@ test_that("bucketed UMAP construction preserves both row ID widths", {
         narrow[c("from", "weight")])
 })
 
+test_that("one-call CPU UMAP preserves spectral fits across CSR widths", {
+    work <- tempfile("umap-wide-spectral-")
+    dir.create(work)
+    on.exit(unlink(work, recursive = TRUE), add = TRUE)
+    n <- 17L
+    k <- 3L
+    rows <- seq_len(n)
+    path <- file.path(work, "source.f32")
+    writeBin(as.numeric(t(cbind(sin(rows), cos(rows)))), path,
+        size = 4L, endian = "little")
+    source <- massive_matrix(path, n, 2L)
+    ids <- vapply(rows, function(row)
+        (row + c(-2L, 0L, 3L)) %% n + 1L, integer(k))
+    distances <- rep(c(0.25, 0.5, 2), n) + rep(rows / n, each = k)
+    fit <- function(width, dims) {
+        prefix <- file.path(work, paste("knn", width, dims, sep = "-"))
+        write_fixed_graph_ids(paste0(prefix, ".indices.u", width), c(ids),
+            width / 8L)
+        writeBin(distances, paste0(prefix, ".distances.f32"),
+            size = 4L, endian = "little")
+        graph <- massive_knn_graph(prefix, n, k)
+        output <- file.path(work, paste0("umap-", width, "-", dims, ".f32"))
+        suppressMessages(testthat::with_mocked_bindings(
+            umap(source, n_neighbors = k, n_components = dims,
+                backend = "cpu", n.cores = 2L, seed = 19L,
+                keep_knn = TRUE, output = output, storage = "file_backed",
+                memory_limit = "512MB", chunk_rows = 4L),
+            precompute_knn = function(...) graph, .package = "fastEmbedR"))
+    }
+    for (dims in 2:3) {
+        narrow <- fit(32L, dims)
+        wide <- fit(64L, dims)
+        resources <- wide$pipeline$initialization$resources
+        expect_identical(resources$backend_used, "native_cpu_streamed_spectral")
+        expect_identical(resources$index_dtype, "uint64")
+        expect_identical(resources$multiply_precision, "float64")
+        expect_identical(narrow$pipeline$initialization$resources$index_dtype,
+            "uint32")
+        expect_identical(readBin(wide$pipeline$init$path, "raw", n * dims * 4),
+            readBin(narrow$pipeline$init$path, "raw", n * dims * 4))
+        expect_identical(massive_read_rows(wide, 1L, n),
+            massive_read_rows(narrow, 1L, n))
+
+        graph <- wide$pipeline$graph
+        parallel <- file.path(work, paste0("parallel-", dims, ".f32"))
+        fitted <- massive_spectral_init_stream_cpp(graph$offsets_path,
+            graph$indices_path, graph$weights_path, n, parallel,
+            dims, 50L, 19L, 4L, 128 * 1024^2, cpu_workers = 2L)
+        expect_identical(fitted$cpu_graph_workers, 2L)
+        expect_identical(readBin(parallel, "raw", n * dims * 4),
+            readBin(narrow$pipeline$init$path, "raw", n * dims * 4))
+    }
+})
+
 test_that("bounded CSR reads preserve wide sources and edge offsets together", {
     skip_if_not(Sys.info()[["sysname"]] == "Linux")
     work <- tempfile("csr-high-")
@@ -256,5 +310,10 @@ test_that("bounded CSR reads preserve wide sources and edge offsets together", {
         }
         expect_error(massive_read_csr_graph_edges_cpp(offsets, indices,
             weights, row + 1, "stream", row, 2L, 71), "byte limit")
+        layout <- file.path(work, "spectral.f32")
+        expect_error(massive_spectral_init_stream_cpp(offsets, indices,
+            weights, row + 1, layout, 2L, 1L, 11L, 8L, 1024),
+            "exceeds RAM budget")
+        expect_false(file.exists(layout))
     }
 })

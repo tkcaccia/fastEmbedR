@@ -1163,6 +1163,7 @@ class FixedCsrGraphSource {
   }
 
   std::uint64_t vertices() const { return vertices_; }
+  static constexpr std::size_t index_size() { return sizeof(Id); }
   std::uint64_t edges() const { return edge_bytes_ / sizeof(Id); }
 
   std::uint64_t offset(std::uint64_t row) {
@@ -8349,8 +8350,8 @@ List massive_read_graph_edges_cpp(std::string indices_path,
 
 namespace {
 
-template <typename Function>
-std::uint64_t spectral_stream_scan(CsrGraphSource& graph, int chunk_rows,
+template <typename Graph, typename Function>
+std::uint64_t spectral_stream_scan(Graph& graph, int chunk_rows,
     Function consume, std::uint64_t first, std::uint64_t last,
     const std::atomic<bool>* stop = nullptr) {
   std::uint64_t max_degree = 0;
@@ -8367,8 +8368,8 @@ std::uint64_t spectral_stream_scan(CsrGraphSource& graph, int chunk_rows,
   return max_degree;
 }
 
-template <typename Function>
-std::uint64_t spectral_scan_rows(const std::vector<CsrGraphSource*>& readers,
+template <typename Graph, typename Function>
+std::uint64_t spectral_scan_rows(const std::vector<Graph*>& readers,
     int chunk_rows, Function consume) {
   const auto vertices = readers[0]->vertices();
   const auto workers = readers.size();
@@ -8376,6 +8377,10 @@ std::uint64_t spectral_scan_rows(const std::vector<CsrGraphSource*>& readers,
     return spectral_stream_scan(
       *readers[0], chunk_rows, consume, 1, vertices + 1);
   }
+  const auto boundary = [&](std::size_t rank) {
+    return 1 + vertices / workers * rank +
+      vertices % workers * rank / workers;
+  };
   std::atomic<bool> stop{false};
   std::vector<std::future<std::uint64_t>> tasks;
   tasks.reserve(workers);
@@ -8384,8 +8389,8 @@ std::uint64_t spectral_scan_rows(const std::vector<CsrGraphSource*>& readers,
     for (std::size_t rank = 0; rank < workers; ++rank) {
       tasks.emplace_back(std::async(std::launch::async, [&, rank]() {
         try {
-          const auto first = 1 + vertices * rank / workers;
-          const auto last = 1 + vertices * (rank + 1) / workers;
+          const auto first = boundary(rank);
+          const auto last = boundary(rank + 1);
           return spectral_stream_scan(*readers[rank], chunk_rows, consume,
                                       first, last, &stop);
         } catch (...) {
@@ -8629,34 +8634,15 @@ void spectral_basis_save(const std::string& path, const std::string& signature,
 }
 #endif
 
-}  // namespace
-
-// [[Rcpp::export]]
-List massive_spectral_init_stream_cpp(std::string offsets_path,
-    std::string indices_path, std::string weights_path,
-    double n_vertices, std::string output, int n_components,
-    int spectral_n_iter, int seed, int chunk_rows,
-    double memory_limit, bool use_metal = false, bool use_cuda = false,
-    double device_memory_limit = 0, int cpu_workers = 1,
-    bool stream_cuda = false, std::string checkpoint_signature = "") {
-#ifndef HAVE_METAL
-  if (use_metal) Rcpp::stop("Metal UMAP spectral initialization needs Metal.");
-#endif
-#ifndef FASTEMBEDR_HAS_CUDA
-  if (use_cuda) Rcpp::stop("CUDA UMAP spectral initialization needs CUDA.");
-#endif
-  if (use_metal && use_cuda) {
-    Rcpp::stop("Select one UMAP spectral accelerator.");
-  }
-  if (stream_cuda && !use_cuda) {
-    Rcpp::stop("Streamed CUDA spectral initialization needs CUDA.");
-  }
-  if (!checkpoint_signature.empty() && !use_cuda) {
-    Rcpp::stop("Spectral checkpoints require CUDA.");
-  }
+template <typename Graph, bool Wide>
+List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
+    const std::string& offsets_path, const std::string& indices_path,
+    const std::string& weights_path, double n_vertices,
+    const std::string& output, int n_components, int spectral_n_iter,
+    int seed, int chunk_rows, double memory_limit, bool use_metal,
+    bool use_cuda, double device_memory_limit, int cpu_workers,
+    bool stream_cuda, const std::string& checkpoint_signature) {
   constexpr std::size_t upload_tile = 4 * 1024 * 1024;
-  CsrGraphSource graph(offsets_path, indices_path, weights_path,
-                       n_vertices, "stream");
   const auto n = graph.vertices();
   const int block = static_cast<int>(std::min<std::uint64_t>(
     n - 1, std::max(n_components + 6, 8)));
@@ -8700,22 +8686,22 @@ List massive_spectral_init_stream_cpp(std::string offsets_path,
   const auto degree_started = Clock::now();
   // Each additional reader keeps its own bounded offsets and edge tiles.
   const double reader_bytes = (static_cast<double>(chunk_rows) + 1) * 8 +
-    2.0 * 65536 * 4 + 128 * 1024;
+    65536.0 * (Graph::index_size() + sizeof(float)) + 128 * 1024;
   const auto rows_per_scan = (n - 1) / chunk_rows + 1;
   const int workers = use_metal ? 1 :
     static_cast<int>(std::min({static_cast<double>(cpu_workers),
       static_cast<double>(rows_per_scan),
       1 + std::floor((memory_limit - estimated) / reader_bytes)}));
-  std::vector<std::unique_ptr<CsrGraphSource>> additional;
-  std::vector<CsrGraphSource*> readers{&graph};
+  std::vector<std::unique_ptr<Graph>> additional;
+  std::vector<Graph*> readers{&graph};
   for (int rank = 1; rank < workers; ++rank) {
-    additional.push_back(std::make_unique<CsrGraphSource>(offsets_path,
+    additional.push_back(std::make_unique<Graph>(offsets_path,
       indices_path, weights_path, n_vertices, "stream"));
     readers.push_back(additional.back().get());
   }
   std::vector<double> inv_degree(n, 0.0);
   const auto max_degree = spectral_scan_rows(readers, chunk_rows,
-    [&](std::uint64_t source, std::uint32_t, double weight,
+    [&](std::uint64_t source, std::uint64_t, double weight,
         std::uint64_t) {
       inv_degree[source - 1] += weight;
     });
@@ -8778,8 +8764,10 @@ List massive_spectral_init_stream_cpp(std::string offsets_path,
       free - context_bytes);
     const auto host = memory_limit - estimated - (workers - 1) * reader_bytes -
       8.0 * (tile_rows + 1.0);
-    cache = spectral_cuda_cache(graph, block, max_degree,
-      available, host, stream_cuda);
+    if constexpr (!Wide) {
+      cache = spectral_cuda_cache(graph, block, max_degree,
+        available, host, stream_cuda);
+    }
     estimated += 16.0 * cache.tile +
       (cache.tile ? 8.0 * (tile_rows + 1.0) : 0.0);
     cached_edges = cache.edges;
@@ -8883,10 +8871,10 @@ List massive_spectral_init_stream_cpp(std::string offsets_path,
 #endif
     std::fill(result.begin(), result.end(), 0.0);
     spectral_scan_rows(readers, chunk_rows,
-      [&](std::uint64_t source, std::uint32_t target, double weight,
+      [&](std::uint64_t source, std::uint64_t target, double weight,
           std::uint64_t) {
         const auto row = source - 1;
-        const auto neighbor = static_cast<std::uint64_t>(target - 1);
+        const auto neighbor = target - 1;
         const double scaled = weight * inv_degree[row] *
           inv_degree[neighbor];
         for (int col = 0; col < block; ++col) {
@@ -9033,6 +9021,8 @@ List massive_spectral_init_stream_cpp(std::string offsets_path,
       use_cuda ? "native_cuda_cached_spectral" : "native_cpu_streamed_spectral"),
     Rcpp::Named("n_vertices") = static_cast<double>(n),
     Rcpp::Named("dimensions") = n_components,
+    Rcpp::Named("index_dtype") =
+      Graph::index_size() == 8 ? "uint64" : "uint32",
     Rcpp::Named("iterations") = spectral_n_iter,
     Rcpp::Named("resumed_iterations") = resumed,
     Rcpp::Named("graph_passes") = graph_passes,
@@ -9055,6 +9045,43 @@ List massive_spectral_init_stream_cpp(std::string offsets_path,
       estimated + (workers - 1) * reader_bytes,
     Rcpp::Named("stage_seconds") = stage_seconds,
     Rcpp::Named("output") = output);
+}
+
+}  // namespace
+
+// [[Rcpp::export]]
+List massive_spectral_init_stream_cpp(std::string offsets_path,
+    std::string indices_path, std::string weights_path,
+    double n_vertices, std::string output, int n_components,
+    int spectral_n_iter, int seed, int chunk_rows,
+    double memory_limit, bool use_metal = false, bool use_cuda = false,
+    double device_memory_limit = 0, int cpu_workers = 1,
+    bool stream_cuda = false, std::string checkpoint_signature = "") {
+#ifndef HAVE_METAL
+  if (use_metal) Rcpp::stop("Metal UMAP spectral initialization needs Metal.");
+#endif
+#ifndef FASTEMBEDR_HAS_CUDA
+  if (use_cuda) Rcpp::stop("CUDA UMAP spectral initialization needs CUDA.");
+#endif
+  if (use_metal && use_cuda) {
+    Rcpp::stop("Select one UMAP spectral accelerator.");
+  }
+  if (stream_cuda && !use_cuda) {
+    Rcpp::stop("Streamed CUDA spectral initialization needs CUDA.");
+  }
+  if (!checkpoint_signature.empty() && !use_cuda) {
+    Rcpp::stop("Spectral checkpoints require CUDA.");
+  }
+  return with_csr_source(offsets_path, indices_path, weights_path,
+    n_vertices, "stream", [&](auto& graph, auto wide) {
+      if (decltype(wide)::value && (use_cuda || use_metal)) {
+        Rcpp::stop("Wide CSR UMAP spectral initialization requires CPU.");
+      }
+      return massive_spectral_stream(graph, wide, offsets_path, indices_path,
+        weights_path, n_vertices, output, n_components, spectral_n_iter, seed,
+        chunk_rows, memory_limit, use_metal, use_cuda, device_memory_limit,
+        cpu_workers, stream_cuda, checkpoint_signature);
+    });
 }
 
 // [[Rcpp::export]]
