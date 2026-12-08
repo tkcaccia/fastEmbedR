@@ -142,3 +142,22 @@ test_that("CPU file-backed t-SNE budgets the per-row FFT workspace", {
     expect_equal(budget(3L, "8GB")$peak_ram, 5.2e9 + 512 * 1024^2)
     expect_error(budget(2L, "4.8GB"), "exceeds .memory_limit")
 })
+
+test_that("the single CUDA planner uses wide 2D and 3D coordinate counts", {
+    local_mocked_bindings(
+        massive_auto_cuda_free = function(...) 240 * 1024^3,
+        massive_available_ram_bytes = function() 240 * 1024^3,
+        massive_disk_available_cpp = function(...) 1e12,
+        .package = "fastEmbedR")
+    graph <- list(n_vertices = 2^31 - 1, n_edges = (2^31 - 1) * 30)
+    plan <- function(dimensions, devices) {
+        fastEmbedR:::massive_tsne_resource_plan(
+            graph, list(ncol = dimensions), "output.f32", "96GB",
+            "cuda", devices, graph_access = "stream")
+    }
+    expect_equal(plan(2L, 0L)$state_bytes, (2^31 - 1) * 24)
+    expect_equal(plan(3L, 0L)$state_bytes, (2^31 - 1) * 36)
+    expect_error(plan(2L, 0:1), "coordinate count")
+    graph$n_vertices <- 2^31
+    expect_error(plan(2L, 0L), "row count")
+})

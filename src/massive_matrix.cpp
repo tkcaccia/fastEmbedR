@@ -7434,7 +7434,7 @@ void massive_tsne_cuda_write(void* context,
   std::vector<float> buffer(block_rows * dims);
   Float32Sink sink(path);
   for (int field = 0; field < fields; ++field) {
-    for (int first = 0; first < n; first += block_rows) {
+    for (int first = 0; first < n;) {
       const int rows = std::min(block_rows, n - first);
       massive_tsne_cuda_check(massive_tsne_cuda_download(context,
         multi, field, first, rows, buffer.data()));
@@ -7446,6 +7446,7 @@ void massive_tsne_cuda_write(void* context,
       }
       sink.append(buffer.data(),
                   static_cast<std::uint64_t>(rows) * dims);
+      first += rows;
     }
   }
   sink.finish(checked_product(
@@ -7468,7 +7469,7 @@ void massive_tsne_cuda_load(void* context, FileMatrixSource& init,
     }
     std::ifstream input(state_path, std::ios::binary);
     for (int field = 0; field < 3; ++field) {
-      for (int first = 0; first < n; first += block_rows) {
+      for (int first = 0; first < n;) {
         const int rows = std::min(block_rows, n - first);
         const auto bytes_read = static_cast<std::streamsize>(
           rows * dims * sizeof(float));
@@ -7483,12 +7484,13 @@ void massive_tsne_cuda_load(void* context, FileMatrixSource& init,
         }
         massive_tsne_cuda_check(massive_tsne_cuda_upload(context,
           multi, field, first, rows, buffer.data()));
+        first += rows;
       }
     }
     return;
   }
   double sums[3] = {0.0, 0.0, 0.0};
-  for (int first = 0; first < n; first += block_rows) {
+  for (int first = 0; first < n;) {
     const int rows = std::min(block_rows, n - first);
     init.read_rows(first, rows, buffer.data());
     for (int i = 0; i < rows; ++i) {
@@ -7499,12 +7501,13 @@ void massive_tsne_cuda_load(void* context, FileMatrixSource& init,
         sums[axis] += value;
       }
     }
+    first += rows;
   }
   float means[3] = {0.0f, 0.0f, 0.0f};
   for (int axis = 0; axis < dims; ++axis) {
     means[axis] = static_cast<float>(sums[axis] / n);
   }
-  for (int first = 0; first < n; first += block_rows) {
+  for (int first = 0; first < n;) {
     const int rows = std::min(block_rows, n - first);
     init.read_rows(first, rows, buffer.data());
     for (int i = 0; i < rows; ++i) {
@@ -7514,6 +7517,7 @@ void massive_tsne_cuda_load(void* context, FileMatrixSource& init,
     }
     massive_tsne_cuda_check(massive_tsne_cuda_upload(context,
       multi, 0, first, rows, buffer.data()));
+    first += rows;
   }
 }
 
@@ -7692,7 +7696,7 @@ List massive_tsne_optimize_cuda_cpp(
 #else
   require_little_endian();
   if (n < 2 || (dims != 2 && dims != 3) ||
-      n > INT_MAX / dims ||
+      (devices.size() != 1 && n > INT_MAX / dims) ||
       early_iter < 0 || normal_iter < 0 ||
       static_cast<double>(early_iter) + normal_iter < 1 ||
       static_cast<double>(early_iter) + normal_iter > INT_MAX ||

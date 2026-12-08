@@ -612,8 +612,12 @@ massive_tsne_resource_plan <- function(graph, init, path,
         memory_limit, backend, devices, graph_access = "auto",
         edge_chunk_capacity = NULL) {
     limit <- massive_auto_memory_limit(memory_limit)
-    coords <- as.double(graph$n_vertices) * init$ncol
-    if (coords > .Machine$integer.max) stop(
+    n <- as.double(graph$n_vertices)
+    if (n > .Machine$integer.max) stop(
+        "FFT row count exceeds the native integer limit.", call. = FALSE)
+    coords <- n * init$ncol
+    wide_cuda <- backend == "cuda" && length(devices) == 1L
+    if (coords > .Machine$integer.max && !wide_cuda) stop(
         "FFT coordinate count exceeds the native integer limit.",
         call. = FALSE)
     grid <- massive_tsne_fft_grid(graph, backend, init$ncol)

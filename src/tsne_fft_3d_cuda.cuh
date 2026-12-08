@@ -75,8 +75,8 @@ __global__ void cuda_tsne_bounds_blocks_3d(
     b.upper[axis] = -CUDART_INF_F;
     b.sum[axis] = 0.0f;
   }
-  for (int i = begin; i < min(n, begin + block_size);
-       ++i) {
+  const int end = begin + min(n - begin, block_size);
+  for (int i = begin; i < end; ++i) {
     for (int axis = 0; axis < 3; ++axis) {
       const float value =
         y[static_cast<std::size_t>(i) * 3u + axis];
@@ -372,9 +372,9 @@ __global__ void cuda_tsne_sum_q_3d(
 }
 
 __global__ void cuda_tsne_scale_repulsion_3d(
-    float* grad, const float* inv_sum, int total) {
-  const int pos = static_cast<int>(blockIdx.x * blockDim.x +
-                                   threadIdx.x);
+    float* grad, const float* inv_sum, std::size_t total) {
+  const auto pos = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+    threadIdx.x;
   if (pos < total) grad[pos] *= inv_sum[0];
 }
 
@@ -801,11 +801,8 @@ int cuda_tsne_fft_3d_from_knn(
     cuda_tsne_sum_q_3d<<<1, threads, 0, stream>>>(
       q_partial, inv_sum, bound_blocks
     );
-    cuda_tsne_scale_repulsion_3d<<<(
-      static_cast<int>(layout_items) + threads - 1) /
-      threads, threads, 0, stream>>>(
-      gradient, inv_sum, static_cast<int>(layout_items)
-    );
+    cuda_tsne_scale_repulsion_3d<<<(layout_items - 1) / threads + 1,
+      threads, 0, stream>>>(gradient, inv_sum, layout_items);
     const bool early = iteration < early_iter;
     const float factor = early ?
       early_exaggeration : exaggeration;

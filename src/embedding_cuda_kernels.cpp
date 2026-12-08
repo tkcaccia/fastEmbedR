@@ -1728,10 +1728,10 @@ __global__ void scale_tsne_pca_init_kernel(float* values,
   values[base + 1u] = static_cast<float>((static_cast<double>(values[base + 1u]) - stats[1]) * stats[2]);
 }
 
-__global__ void fill_float_kernel(float* values,
-                                  int n,
+__global__ void fill_float_kernel(float* values, std::size_t n,
                                   float value) {
-  const int gid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  const auto gid = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+    threadIdx.x;
   if (gid < n) values[gid] = value;
 }
 
@@ -2264,9 +2264,9 @@ __global__ void opentsne_layout_stats_blocks_kernel(const float* current,
   double mxx = -kCudaDoubleInf;
   double mny = kCudaDoubleInf;
   double mxy = -kCudaDoubleInf;
-  for (int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-       i < n;
-       i += static_cast<int>(gridDim.x * blockDim.x)) {
+  for (auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+         threadIdx.x; i < static_cast<std::size_t>(n);
+       i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
     const double x = current[static_cast<std::size_t>(i) * 2u];
     const double y = current[static_cast<std::size_t>(i) * 2u + 1u];
     mnx = fmin(mnx, x);
@@ -2484,9 +2484,9 @@ __global__ void opentsne_fft_sum_q_kernel(const cufftComplex* q_grid,
   extern __shared__ double shared[];
   const int tid = static_cast<int>(threadIdx.x);
   double local = 0.0;
-  for (int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-       row < n;
-       row += static_cast<int>(gridDim.x * blockDim.x)) {
+  for (auto row = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+         threadIdx.x; row < static_cast<std::size_t>(n);
+       row += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
     const float2 gp = grid_pos[row];
     local += static_cast<double>(
       fft_scale * bilinear_grid_complex_real(q_grid, fft_size, grid_size, gp.x, gp.y)
@@ -7881,7 +7881,7 @@ MassiveTsneCudaContext* massive_tsne_cuda_create_impl(
     bool own_stream, int actual_vertices) {
   embedding_last_error.clear();
   if (vertices < 2 || (dimensions != 2 && dimensions != 3) ||
-      vertices > INT_MAX / dimensions ||
+      (own_stream && vertices > INT_MAX / dimensions) ||
       actual_vertices < 2 || actual_vertices > vertices ||
       edge_capacity < 1 || edge_capacity > INT_MAX / 3) {
     set_embedding_error("invalid massive CUDA t-SNE dimensions");
@@ -8063,9 +8063,8 @@ MassiveTsneCudaContext* massive_tsne_cuda_create_impl(
     delete ctx;
     return nullptr;
   }
-  fill_float_kernel<<<(vertices * dimensions - 1) /
-    threads + 1, threads, 0, ctx->stream>>>(
-      ctx->gains, vertices * dimensions, 1.0f);
+  fill_float_kernel<<<(layout - 1) / threads + 1, threads, 0, ctx->stream>>>(
+    ctx->gains, layout, 1.0f);
   if (check_cuda(cudaGetLastError(),
       "fill_float_kernel(massive t-SNE gains)") ||
       check_cuda(cudaStreamSynchronize(ctx->stream),
@@ -8228,9 +8227,9 @@ int massive_tsne_cuda_repulsion_3d(MassiveTsneCudaContext* ctx) {
     0, stream>>>(ctx->row_q, ctx->q_partial, n);
   cuda_tsne_sum_q_3d<<<1, threads, 0, stream>>>(
     ctx->q_partial, ctx->inv_sum, ctx->bound_blocks);
-  cuda_tsne_scale_repulsion_3d<<<(
-    n * 3 - 1) / threads + 1, threads,
-    0, stream>>>(ctx->gradient, ctx->inv_sum, n * 3);
+  const auto coordinates = static_cast<std::size_t>(n) * 3;
+  cuda_tsne_scale_repulsion_3d<<<(coordinates - 1) / threads + 1,
+    threads, 0, stream>>>(ctx->gradient, ctx->inv_sum, coordinates);
   return check_cuda(cudaGetLastError(),
     "massive 3D t-SNE repulsion");
 }
