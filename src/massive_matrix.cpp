@@ -4198,13 +4198,11 @@ long double umap_mean_parse_sum(const std::string& text) {
   return total;
 }
 
-double umap_mean_scan(const std::string& indices_path,
-                      const std::string& distances_path,
-                      double n_vertices, int k,
-                      double completed_rows, const std::string& sum,
-                      SEXP progress, int checkpoint_every) {
-  KnnGraphSource graph(indices_path, distances_path,
-                       n_vertices, k, "stream", "distance");
+template <typename Graph>
+double umap_mean_scan(Graph& graph, double completed_rows,
+                      const std::string& sum, SEXP progress,
+                      int checkpoint_every) {
+  const auto k = graph.k();
   const auto rows_per_block = std::max(1, 65536 / k);
   const auto start = whole_number(completed_rows, "completed_rows");
   if (start > graph.vertices() ||
@@ -4221,7 +4219,7 @@ double umap_mean_scan(const std::string& indices_path,
     const auto rows = std::min<std::uint64_t>(
       rows_per_block, graph.vertices() - first + 1);
     graph.visit(first, rows,
-                [&](std::uint64_t, std::uint32_t, float distance,
+                [&](std::uint64_t, auto, float distance,
                     std::uint64_t, int) {
       total += static_cast<long double>(distance);
       ++values;
@@ -4239,6 +4237,17 @@ double umap_mean_scan(const std::string& indices_path,
     Rcpp::checkUserInterrupt();
   }
   return values > 0 ? static_cast<double>(total / values) : 1.0;
+}
+
+double umap_mean_scan(const std::string& indices_path,
+                      const std::string& distances_path,
+                      double n_vertices, int k, double completed_rows,
+                      const std::string& sum, SEXP progress,
+                      int checkpoint_every) {
+  KnnGraphSource graph(indices_path, distances_path,
+                       n_vertices, k, "stream", "distance");
+  return umap_mean_scan(graph, completed_rows, sum, progress,
+                        checkpoint_every);
 }
 
 }  // namespace
@@ -4340,11 +4349,14 @@ struct PairRecord {
 static_assert(sizeof(PairRecord) == 12,
               "Graph pair records must occupy 12 bytes.");
 
-struct RowRecord {
-  std::uint32_t source;
-  std::uint32_t target;
+template <typename Id>
+struct GraphRowRecord {
+  Id source;
+  Id target;
   float weight;
 };
+
+using RowRecord = GraphRowRecord<std::uint32_t>;
 
 struct CoarseRowRecord {
   std::uint32_t source;
@@ -4378,13 +4390,16 @@ struct PairLess {
   }
 };
 
-struct RowLess {
-  bool operator()(const RowRecord& left,
-                  const RowRecord& right) const {
+template <typename Id>
+struct GraphRowLess {
+  bool operator()(const GraphRowRecord<Id>& left,
+                  const GraphRowRecord<Id>& right) const {
     if (left.source != right.source) return left.source < right.source;
     return left.target < right.target;
   }
 };
+
+using RowLess = GraphRowLess<std::uint32_t>;
 
 struct CoarseRowLess {
   bool operator()(const CoarseRowRecord& left,
@@ -4770,8 +4785,10 @@ class GraphBucketWriter {
 
 class GraphBucketWork {
  public:
-  explicit GraphBucketWork(const std::string& prefix)
-      : prefix_(prefix), directory_(prefix + ".work") {
+  explicit GraphBucketWork(const std::string& prefix,
+                           std::string index_suffix = ".indices.u32")
+      : prefix_(prefix), directory_(prefix + ".work"),
+        index_suffix_(std::move(index_suffix)) {
     if (!std::filesystem::create_directory(directory_)) {
       Rcpp::stop("Fuzzy graph work directory already exists.");
     }
@@ -4781,11 +4798,9 @@ class GraphBucketWork {
     if (finished_) return;
     std::error_code error;
     std::filesystem::remove_all(directory_, error);
-    for (const auto& suffix : {".offsets.u64.part",
-                               ".indices.u32.part",
-                               ".weights.f32.part",
-                               ".offsets.u64", ".indices.u32",
-                               ".weights.f32"}) {
+    for (const auto& suffix : {std::string(".offsets.u64"),
+                              index_suffix_, std::string(".weights.f32")}) {
+      std::filesystem::remove(prefix_ + suffix + ".part", error);
       std::filesystem::remove(prefix_ + suffix, error);
     }
   }
@@ -4796,6 +4811,7 @@ class GraphBucketWork {
  private:
   std::string prefix_;
   std::string directory_;
+  std::string index_suffix_;
   bool finished_ = false;
 };
 
@@ -4826,30 +4842,35 @@ void normalize_bucketed_affinity(const std::string& path,
   if (!stream) Rcpp::stop("Cannot close t-SNE affinities.");
 }
 
+template <typename Id>
 struct UmapNeighbor {
-  std::uint32_t target;
+  Id target;
   float weight;
 };
 
-static_assert(sizeof(UmapNeighbor) == 8,
-              "An outgoing UMAP edge occupies 8 bytes.");
+static_assert(sizeof(UmapNeighbor<std::uint32_t>) == 8 &&
+              sizeof(UmapNeighbor<std::uint64_t>) == 16 &&
+              sizeof(GraphRowRecord<std::uint64_t>) == 24,
+              "Unexpected UMAP graph scratch record sizes.");
 
+template <typename Id>
 struct UmapRowMerge {
   RunSink<std::uint64_t> offsets;
-  RunSink<std::uint32_t> indices;
+  RunSink<Id> indices;
   RunSink<float> weights;
   std::uint64_t edges = 0, max_degree = 0;
   std::uint64_t degree = 0;
-  std::uint32_t last_target = 0;
+  Id last_target = 0;
 
-  UmapRowMerge(const std::string& path, GraphDiskPeak& disk)
+  UmapRowMerge(const std::string& path, const std::string& index_suffix,
+               GraphDiskPeak& disk)
     : offsets(path + ".offsets.u64.part", &disk),
-      indices(path + ".indices.u32.part", &disk),
+      indices(path + index_suffix + ".part", &disk),
       weights(path + ".weights.f32.part", &disk) {
     offsets.push(0);
   }
 
-  void edge(std::uint32_t target, float weight) {
+  void edge(Id target, float weight) {
     if (target <= last_target) Rcpp::stop("Repeated UMAP graph edge.");
     last_target = target;
     if (weight <= 0.0f) return;
@@ -4873,18 +4894,19 @@ struct UmapRowMerge {
   }
 };
 
-std::size_t umap_bucket_count(const KnnGraphSource& graph,
-                              std::size_t capacity) {
+template <typename Graph>
+std::size_t umap_bucket_count(const Graph& graph, std::size_t capacity) {
   return std::min<std::uint64_t>(std::min<std::uint64_t>(64, graph.vertices()),
     std::max<std::uint64_t>(2, 1 + (graph.edges() - 1) / capacity));
 }
 
-void umap_outgoing_block(KnnGraphSource& graph, std::uint64_t first,
-    std::uint64_t rows, double mean, int workers, std::vector<float>& distances,
-    std::vector<UmapNeighbor>& outgoing) {
+template <typename Graph, typename Id>
+void umap_outgoing_block(Graph& graph, std::uint64_t first,
+    std::uint64_t rows, double mean, int workers,
+    std::vector<float>& distances, std::vector<UmapNeighbor<Id>>& outgoing) {
   const auto k = graph.k();
   graph.visit(first, rows,
-    [&](std::uint64_t, std::uint32_t target, float distance,
+    [&](std::uint64_t, Id target, float distance,
         std::uint64_t row, int column) {
       const auto position = row * k + column;
       distances[position] = distance;
@@ -4901,17 +4923,17 @@ void umap_outgoing_block(KnnGraphSource& graph, std::uint64_t first,
         edges[col].weight = d <= scale.rho ? 1.0f :
           std::exp(-(d - scale.rho) / scale.sigma);
       }
-      std::sort(edges, edges + k, [](const UmapNeighbor& a,
-                                    const UmapNeighbor& b) {
+      std::sort(edges, edges + k, [](const auto& a, const auto& b) {
         return a.target < b.target;
       });
     }
   });
 }
 
+template <typename Id>
 void umap_merge_bucket(GraphFile& outgoing,
     const std::vector<std::string>& runs, std::uint64_t first,
-    std::uint64_t count, int k, UmapRowMerge& output) {
+    std::uint64_t count, int k, UmapRowMerge<Id>& output) {
   const auto block_rows = std::max(1, 262144 / k);
   auto row = first;
   auto block_end = first;
@@ -4919,15 +4941,15 @@ void umap_merge_bucket(GraphFile& outgoing,
   const auto current = [&]() {
     if (row == block_end) {
       const auto n = std::min<std::uint64_t>(block_rows, first + count - row);
-      block = outgoing.read((row - first) * k * sizeof(UmapNeighbor),
-        n * k * sizeof(UmapNeighbor));
+      block = outgoing.read((row - first) * k * sizeof(UmapNeighbor<Id>),
+        n * k * sizeof(UmapNeighbor<Id>));
       block_end += n;
     }
     return block;
   };
   int col = 0;
   const auto at = [&](int index) {
-    UmapNeighbor value;
+    UmapNeighbor<Id> value;
     std::memcpy(&value, current() + index * sizeof(value), sizeof(value));
     return value;
   };
@@ -4937,11 +4959,12 @@ void umap_merge_bucket(GraphFile& outgoing,
       output.edge(value.target, value.weight);
     }
     output.finish_row();
-    block += k * sizeof(UmapNeighbor);
+    block += k * sizeof(UmapNeighbor<Id>);
     col = 0;
     ++row;
   };
-  merge_graph_runs<RowRecord>(runs, RowLess{}, [&](const RowRecord& edge) {
+  merge_graph_runs<GraphRowRecord<Id>>(runs, GraphRowLess<Id>{},
+      [&](const GraphRowRecord<Id>& edge) {
     if (edge.source < row || edge.source >= first + count)
       Rcpp::stop("Incoming UMAP edge is outside its row block.");
     while (row < edge.source) flush();
@@ -4962,33 +4985,38 @@ void umap_merge_bucket(GraphFile& outgoing,
   }
 }
 
-List bucketed_umap_rows(KnnGraphSource& graph, const std::string& prefix,
+template <typename Graph>
+List bucketed_umap_rows(Graph& graph, const std::string& prefix,
     const std::string& indices_path, const std::string& values_path,
     std::size_t capacity, int workers, SEXP release_input) {
-  GraphBucketWork work(prefix);
+  using Id = typename Graph::Index;
+  using Record = GraphRowRecord<Id>;
+  using Less = GraphRowLess<Id>;
+  const std::string suffix = sizeof(Id) == 8 ? ".indices.u64" : ".indices.u32";
+  GraphBucketWork work(prefix, suffix);
   const auto& directory = work.directory();
   const auto n = graph.vertices();
   const auto k = graph.k();
-  const auto input_bytes = checked_product(graph.edges(), 8);
+  const auto input_bytes = checked_product(graph.edges(), sizeof(Id) + 4);
   const auto width = (n + umap_bucket_count(graph, capacity) - 1) /
     umap_bucket_count(graph, capacity);
   const auto count = (n + width - 1) / width;
   const bool consume = Rf_isFunction(release_input);
   GraphDiskPeak disk;
   disk.external(input_bytes);
-  const auto mean = umap_mean_scan(indices_path, values_path,
-    n, k, 0, "0", R_NilValue, 1);
-  std::vector<std::unique_ptr<GraphRunSorter<RowRecord, RowLess>>> incoming;
+  const auto mean = umap_mean_scan(graph, 0, "0", R_NilValue, 1);
+  std::vector<std::unique_ptr<GraphRunSorter<Record, Less>>> incoming;
   std::vector<std::uint64_t> incoming_counts(count, 0);
   for (std::uint64_t i = 0; i < count; ++i) {
-    incoming.emplace_back(new GraphRunSorter<RowRecord, RowLess>(
+    incoming.emplace_back(new GraphRunSorter<Record, Less>(
       directory, "incoming_" + std::to_string(i), capacity / count,
-      RowLess{}, {}, &disk));
+      Less{}, {}, &disk));
   }
   const auto block_rows = std::max(1, 262144 / k);
-  workers = std::min({workers, block_rows, static_cast<int>(width)});
+  workers = std::min(block_rows,
+    static_cast<int>(std::min<std::uint64_t>(width, workers)));
   std::vector<float> distances(block_rows * k);
-  std::vector<UmapNeighbor> outgoing(distances.size());
+  std::vector<UmapNeighbor<Id>> outgoing(distances.size());
   const auto path_for = [&](std::uint64_t i) {
     return directory + "/outgoing_" + std::to_string(i) + ".bin";
   };
@@ -5012,21 +5040,22 @@ List bucketed_umap_rows(KnnGraphSource& graph, const std::string& prefix,
           const auto& edge = outgoing[local * k + j];
           const auto bucket = (edge.target - 1) / width;
           incoming[bucket]->push({edge.target,
-            static_cast<std::uint32_t>(first + local), edge.weight});
+            static_cast<Id>(first + local), edge.weight});
           ++incoming_counts[bucket];
         }
       }
-      const auto offset = (first - begin) * k * sizeof(UmapNeighbor);
-      const auto bytes = rows * k * sizeof(UmapNeighbor);
+      const auto offset = (first - begin) * k * sizeof(UmapNeighbor<Id>);
+      const auto bytes = rows * k * sizeof(UmapNeighbor<Id>);
       if (consume) sink.seekp(static_cast<std::streamoff>(offset));
       sink.write(reinterpret_cast<const char*>(outgoing.data()), bytes);
       if (!sink) Rcpp::stop("Cannot write UMAP outgoing block.");
       disk.written(path, bytes);
       if (consume) {
-        const auto retained = checked_product((first - 1) * k, 4);
-        std::filesystem::resize_file(indices_path, retained);
-        std::filesystem::resize_file(values_path, retained);
-        disk.external(2 * retained);
+        const auto retained = checked_product(first - 1, k);
+        std::filesystem::resize_file(indices_path,
+          checked_product(retained, sizeof(Id)));
+        std::filesystem::resize_file(values_path, checked_product(retained, 4));
+        disk.external(checked_product(retained, sizeof(Id) + 4));
       }
       remaining -= rows;
       Rcpp::checkUserInterrupt();
@@ -5044,21 +5073,24 @@ List bucketed_umap_rows(KnnGraphSource& graph, const std::string& prefix,
   for (std::uint64_t i = 0; i < count; ++i) {
     runs[i] = incoming[i]->finish();
     const auto outgoing_count = k * std::min(width, n - i * width);
-    extra = std::max({extra, 12.0 * incoming_counts[i],
-      8.0 * (outgoing_count + incoming_counts[i])});
+    extra = std::max({extra, static_cast<double>(sizeof(Record)) *
+      incoming_counts[i], static_cast<double>(sizeof(Id) + 4) *
+      (outgoing_count + incoming_counts[i])});
   }
   incoming.clear();
-  const double disk_budget = 20.0 * graph.edges() + extra + 8.0 * (n + 1);
+  const double disk_budget = static_cast<double>(
+    sizeof(UmapNeighbor<Id>) + sizeof(Record)) * graph.edges() +
+    extra + 8.0 * (n + 1);
   check_graph_sort_space(directory, disk, disk_budget, false);
-  UmapRowMerge output(prefix, disk);
+  UmapRowMerge<Id> output(prefix, suffix, disk);
   for (std::uint64_t i = 0; i < count; ++i) {
     const auto path = path_for(i);
     const auto rows = std::min(width, n - i * width);
     const auto label = "incoming_" + std::to_string(i);
-    auto sources = reduce_graph_runs<RowRecord>(std::move(runs[i]),
-      directory, label, RowLess{}, &disk);
+    auto sources = reduce_graph_runs<Record>(std::move(runs[i]),
+      directory, label, Less{}, &disk);
     {
-      GraphFile forward(path, rows * k * sizeof(UmapNeighbor), "stream");
+      GraphFile forward(path, rows * k * sizeof(UmapNeighbor<Id>), "stream");
       umap_merge_bucket(forward, sources, i * width + 1, rows, k, output);
     }
     disk.remove(path);
@@ -5068,8 +5100,9 @@ List bucketed_umap_rows(KnnGraphSource& graph, const std::string& prefix,
   output.finish();
   if (disk.peak() > disk_budget || !std::filesystem::is_empty(directory))
     Rcpp::stop("UMAP row merge exceeded its disk budget or left work files.");
-  for (const auto& suffix : {".offsets.u64", ".indices.u32", ".weights.f32"}) {
-    std::filesystem::rename(prefix + suffix + ".part", prefix + suffix);
+  for (const auto& path : {prefix + ".offsets.u64", prefix + suffix,
+                           prefix + ".weights.f32"}) {
+    std::filesystem::rename(path + ".part", path);
   }
   std::filesystem::remove(directory);
   work.finish();
@@ -5371,9 +5404,6 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
       (!tsne && !bucketed && n_threads != 1)) {
     Rcpp::stop("Invalid graph-sorting worker count.");
   }
-  KnnGraphSource graph(indices_path, values_path, n_vertices,
-                       k, "stream", tsne || bucketed ?
-                       "distance" : "weight");
   if (!std::isfinite(memory_limit_bytes) ||
       memory_limit_bytes < 64.0 * 1024 * 1024) {
     Rcpp::stop("Fuzzy graph sorting needs at least 64 MB RAM budget.");
@@ -5389,19 +5419,25 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
       Rcpp::stop("Bucketed graph sort does not support checkpointing.");
     }
     for (const auto& suffix : {".offsets.u64", ".indices.u32",
-                               ".weights.f32"}) {
+                               ".indices.u64", ".weights.f32"}) {
       if (std::filesystem::exists(output_prefix + suffix) ||
           std::filesystem::exists(output_prefix + suffix + ".part")) {
         Rcpp::stop("Fuzzy graph output or partial file already exists.");
       }
     }
     if (!tsne) {
-      const auto row_capacity = static_cast<std::size_t>(
-        std::min(memory_limit_bytes * 0.375, 2048.0 * 1024 * 1024) /
-        sizeof(RowRecord));
-      return bucketed_umap_rows(graph, output_prefix, indices_path, values_path,
-        row_capacity, n_threads, release_input);
+      return with_fixed_knn_source(indices_path, values_path, n_vertices, k,
+        "stream", "distance", [&](auto& graph, auto) {
+          using Id = typename std::decay_t<decltype(graph)>::Index;
+          const auto row_capacity = static_cast<std::size_t>(
+            std::min(memory_limit_bytes * 0.375, 2048.0 * 1024 * 1024) /
+            sizeof(GraphRowRecord<Id>));
+          return bucketed_umap_rows(graph, output_prefix, indices_path,
+            values_path, row_capacity, n_threads, release_input);
+        });
     }
+    KnnGraphSource graph(indices_path, values_path, n_vertices,
+                         k, "stream", "distance");
     return bucketed_tsne_affinities(graph, output_prefix,
       indices_path, values_path, capacity, perplexity, n_threads,
       release_input);
@@ -5409,6 +5445,8 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
   if (Rf_isFunction(release_input)) {
     Rcpp::stop("KNN consumption requires bucketed graph sorting.");
   }
+  KnnGraphSource graph(indices_path, values_path, n_vertices,
+                       k, "stream", tsne ? "distance" : "weight");
   const auto directory = output_prefix + ".work";
   const auto offsets_path = output_prefix + ".offsets.u64";
   const auto indices_out = output_prefix + ".indices.u32";

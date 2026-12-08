@@ -306,8 +306,8 @@ massive_weighted_graph <- function(prefix, n_vertices, k,
 #' @param x Directed memberships from [massive_umap_memberships()] for the
 #'   global sort, or KNN distances from [massive_knn_graph()] for the
 #'   bucketed sort.
-#' @param output New prefix for `.offsets.u64`, `.indices.u32`, and
-#'   `.weights.f32` output files.
+#' @param output New prefix for `.offsets.u64`, `.indices.u32` (or
+#'   `.indices.u64` for uint64 input), and `.weights.f32` output files.
 #' @param memory_limit RAM budget for external sorting, at least 64 MB. When
 #'   omitted, uses `options(memory_limit = ...)`, or detected available RAM.
 #' @param backend Only `"cpu"` is currently supported.
@@ -412,8 +412,10 @@ massive_fuzzy_sort_input <- function(x, method, checkpoint, resume) {
         "umap_directed_membership")
     distances <- identical(x$edge_value, "distance")
     if (!inherits(x, "fastEmbedR_massive_graph") ||
-        !identical(x$storage, "fixed_knn") ||
-        !(if (method == "global") weighted else distances)) stop(
+        !(if (method == "global") {
+            identical(x$storage, "fixed_knn") && weighted
+        } else x$storage %in% c("fixed_knn", "wide_fixed_knn") &&
+            distances)) stop(
         "Global sorting needs directed UMAP memberships; ",
         "bucketed sorting needs KNN distances.", call. = FALSE)
     if (method == "bucketed" && (checkpoint || resume)) stop(
@@ -444,9 +446,10 @@ massive_graph_sort_resources <- function(peak, budget) {
 
 massive_graph_manifest_knn_bytes <- function(manifest, graph) {
     bytes <- manifest$consumed_knn_bytes %||% 0
+    width <- if (identical(graph$index_dtype, "uint64")) 12 else 8
     if (!is.numeric(bytes) || length(bytes) != 1L ||
         !is.finite(bytes) ||
-        !bytes %in% c(0, 8 * graph$n_vertices * manifest$source_k)) {
+        !bytes %in% c(0, width * graph$n_vertices * manifest$source_k)) {
         stop("Invalid consumed KNN byte count in graph manifest.",
             call. = FALSE)
     }
@@ -457,7 +460,8 @@ massive_graph_manifest_stage_peak <- function(manifest, graph) {
     peak <- manifest$peak_graph_stage_bytes
     if (is.null(peak)) return(NULL)
     lower <- graph$sort_resources$peak_payload_bytes
-    upper <- lower + 8 * graph$n_vertices * manifest$source_k
+    width <- if (identical(graph$index_dtype, "uint64")) 12 else 8
+    upper <- lower + width * graph$n_vertices * manifest$source_k
     if (!is.numeric(peak) || length(peak) != 1L ||
         !is.finite(peak) || peak < lower || peak > upper) stop(
         "Invalid graph-stage peak in manifest.", call. = FALSE)
@@ -635,7 +639,7 @@ massive_umap_fuzzy_preflight <- function(x, output, memory_limit,
     prefix <- file.path(normalizePath(dirname(output),
         mustWork = TRUE), basename(output))
     outputs <- paste0(prefix, c(".offsets.u64", ".indices.u32",
-        ".weights.f32", manifest_suffix))
+        ".indices.u64", ".weights.f32", manifest_suffix))
     work <- paste0(prefix, ".work")
     sidecar <- paste0(prefix, ".sort-checkpoint.rds")
     pending <- c(paste0(outputs, ".part"), work, sidecar)
@@ -646,7 +650,10 @@ massive_umap_fuzzy_preflight <- function(x, output, memory_limit,
         "Graph output or work files already exist.", call. = FALSE)
     staging <- if (!bucketed) 19 else {
         direct <- identical(manifest_suffix, ".fuzzy.rds")
-        (if (direct) 20 else 12) - if (consume_knn) 8 else 0
+        wide <- identical(x$index_dtype, "uint64")
+        if (!direct) 12 - if (consume_knn) 8 else 0
+        else (if (wide) 40 else 20) -
+            if (consume_knn) (if (wide) 12 else 8) else 0
     }
     needed <- staging * x$n_edges + 8 * (x$n_vertices + 1) +
         (if (bucketed && consume_knn) 12 * 65536 else 0)
@@ -842,7 +849,8 @@ massive_graph_sort_run <- function(x, plan, method, perplexity,
     if (!is.null(release_input)) on.exit({
         paths <- c(x$indices_path, x$values_path)
         sizes <- file.info(paths)$size
-        if (any(!is.na(sizes) & sizes != x$file_bytes_each)) {
+        expected <- x$file_identity$bytes %||% x$file_bytes_each
+        if (any(!is.na(sizes) & sizes != expected)) {
             unlink(paths)
         }
     }, add = TRUE)

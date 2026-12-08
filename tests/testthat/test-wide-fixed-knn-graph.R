@@ -184,6 +184,40 @@ test_that("public CPU UMAP preserves narrow fits with uint64 graph IDs", {
     }
 })
 
+test_that("bucketed UMAP construction preserves both row ID widths", {
+    work <- tempfile("umap-wide-builder-")
+    dir.create(work)
+    on.exit(unlink(work, recursive = TRUE), add = TRUE)
+    n <- 17L
+    k <- 3L
+    ids <- vapply(seq_len(n), function(row) {
+        (row + c(-2L, 0L, 3L)) %% n + 1L
+    }, integer(k))
+    distances <- rep(c(0.25, 0.5, 2), n) +
+        rep(seq_len(n) / n, each = k)
+    build <- function(width) {
+        input <- file.path(work, paste0("knn-", width))
+        output <- file.path(work, paste0("fuzzy-", width))
+        write_fixed_graph_ids(paste0(input, ".indices.u", width), c(ids),
+            width / 8L)
+        writeBin(distances, paste0(input, ".distances.f32"), size = 4L,
+            endian = "little")
+        knn <- massive_knn_graph(input, n, k)
+        graph <- suppressMessages(massive_umap_fuzzy_graph(knn, output,
+            sort_method = "bucketed", memory_limit = "128MB", n.cores = 2L))
+        expect_identical(graph$index_dtype, paste0("uint", width))
+        expect_identical(graph$row_merge, "outgoing_incoming_row_blocks")
+        expect_identical(massive_fuzzy_graph(output, n)$file_identity,
+            graph$file_identity)
+        massive_read_graph_edges(graph, 1, n)
+    }
+    narrow <- build(32L)
+    wide <- build(64L)
+    expect_identical(as.numeric(wide$to), as.numeric(narrow$to))
+    expect_identical(wide[c("from", "weight")],
+        narrow[c("from", "weight")])
+})
+
 test_that("bounded CSR reads preserve wide sources and edge offsets together", {
     skip_if_not(Sys.info()[["sysname"]] == "Linux")
     work <- tempfile("csr-high-")

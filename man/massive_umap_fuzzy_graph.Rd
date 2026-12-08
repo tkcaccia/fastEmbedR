@@ -22,8 +22,8 @@ massive_umap_fuzzy_graph(
 global sort, or KNN distances from \code{\link[=massive_knn_graph]{massive_knn_graph()}} for the
 bucketed sort.}
 
-\item{output}{New prefix for \code{.offsets.u64}, \code{.indices.u32}, and
-\code{.weights.f32} output files.}
+\item{output}{New prefix for \code{.offsets.u64}, \code{.indices.u32} (or
+\code{.indices.u64} for uint64 input), and \code{.weights.f32} output files.}
 
 \item{memory_limit}{RAM budget for external sorting, at least 64 MB. When
 omitted, uses \code{options(memory_limit = ...)}, or detected available RAM.}
