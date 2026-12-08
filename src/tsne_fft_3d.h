@@ -449,10 +449,10 @@ void compute_gradient_fft_3d_f(const SparseProbabilitiesF* p,
   const float inv_sum = static_cast<float>(
     1.0 / std::max(ws.sum_q, static_cast<double>(FLT_MIN))
   );
-  parallel_for(static_cast<int>(grad.size()), n_threads,
-               [&](int begin, int end, int) {
-    for (int pos = begin; pos < end; ++pos) {
-      grad[static_cast<std::size_t>(pos)] *= inv_sum;
+  parallel_for(n, n_threads, [&](int begin, int end, int) {
+    const auto last = static_cast<std::size_t>(end) * 3;
+    for (auto pos = static_cast<std::size_t>(begin) * 3; pos < last; ++pos) {
+      grad[pos] *= inv_sum;
     }
   });
   ws.correction_elapsed_sec += std::chrono::duration<double>(

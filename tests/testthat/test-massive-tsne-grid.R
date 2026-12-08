@@ -161,3 +161,21 @@ test_that("the single CUDA planner uses wide 2D and 3D coordinate counts", {
     graph$n_vertices <- 2^31
     expect_error(plan(2L, 0L), "row count")
 })
+
+test_that("CPU t-SNE admits wide coordinate counts in 2D and 3D", {
+    local_mocked_bindings(
+        massive_available_ram_bytes = function() 240 * 1024^3,
+        massive_disk_available_cpp = function(...) 1e12,
+        .package = "fastEmbedR")
+    for (dims in 2:3) {
+        rows <- ceiling(2^31 / dims)
+        graph <- list(n_vertices = rows, n_edges = rows * 30)
+        plan <- fastEmbedR:::massive_tsne_resource_plan(
+            graph, list(ncol = dims), "output.f32", "96GB", "cpu", NULL)
+        expect_equal(plan$state_bytes, rows * dims * 12)
+        expect_error(fastEmbedR:::massive_tsne_optimize_cpp(
+            "", "", "", "stream", tempfile(), tempfile(),
+            as.integer(rows), dims, 1L, 1L, 12, 1, 1, TRUE,
+            .5, .8, .01, 5, 2L), "input or output file is invalid")
+    }
+})

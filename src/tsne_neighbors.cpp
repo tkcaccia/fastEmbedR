@@ -168,7 +168,7 @@ class ParallelExecutor {
       return;
     }
 
-    const int chunk = (n + active_threads - 1) / active_threads;
+    const int chunk = 1 + (n - 1) / active_threads;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       task_ = [&fn](const int begin, const int end, const int thread_id) {
@@ -221,8 +221,9 @@ class ParallelExecutor {
         task = task_;
         active = thread_id < active_threads_;
         if (active) {
-          begin = thread_id * chunk_;
-          end = std::min(n_, begin + chunk_);
+          const auto first = static_cast<std::int64_t>(thread_id) * chunk_;
+          begin = static_cast<int>(std::min<std::int64_t>(n_, first));
+          end = static_cast<int>(std::min<std::int64_t>(n_, first + chunk_));
           active = begin < end;
         }
       }
@@ -292,10 +293,11 @@ void parallel_for(const int n, const int n_threads, Function fn) {
   }
   std::vector<std::thread> workers;
   workers.reserve(static_cast<std::size_t>(threads - 1));
-  const int chunk = (n + threads - 1) / threads;
+  const int chunk = 1 + (n - 1) / threads;
   for (int t = 1; t < threads; ++t) {
-    const int begin = t * chunk;
-    const int end = std::min(n, begin + chunk);
+    const auto first = static_cast<std::int64_t>(t) * chunk;
+    const int begin = static_cast<int>(std::min<std::int64_t>(n, first));
+    const int end = static_cast<int>(std::min<std::int64_t>(n, first + chunk));
     if (begin < end) {
       workers.emplace_back([=, &fn]() { fn(begin, end, t); });
     }
@@ -2656,7 +2658,6 @@ List massive_tsne_optimize_cpp(std::string offsets_path,
     int checkpoint_every = 0,
     SEXP checkpoint_callback = R_NilValue) {
   if (n < 2 || (dims != 2 && dims != 3) ||
-      static_cast<double>(n) * dims > INT_MAX ||
       early_iter < 0 || normal_iter < 0 ||
       static_cast<double>(early_iter) + normal_iter > INT_MAX ||
       early_iter + normal_iter < 1 ||
@@ -2679,7 +2680,14 @@ List massive_tsne_optimize_cpp(std::string offsets_path,
       (checkpoint_every == 0 && checkpoint_callback != R_NilValue)) {
     Rcpp::stop("Invalid massive t-SNE optimizer controls.");
   }
-  const std::size_t elements = static_cast<std::size_t>(n) * dims;
+  const auto coordinates = static_cast<std::uint64_t>(n) * dims;
+  if (coordinates > std::numeric_limits<std::size_t>::max() /
+      sizeof(float) / 3 ||
+      coordinates > static_cast<std::uint64_t>(
+        std::numeric_limits<std::streamsize>::max()) / sizeof(float)) {
+    Rcpp::stop("Massive t-SNE layout or checkpoint is too large.");
+  }
+  const auto elements = static_cast<std::size_t>(coordinates);
   const auto bytes = elements * sizeof(float);
   if (!std::filesystem::exists(init_path) ||
       std::filesystem::file_size(init_path) != bytes ||
