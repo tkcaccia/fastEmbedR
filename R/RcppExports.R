@@ -665,8 +665,12 @@ massive_umap_memberships_cpp <- function(indices_path, distances_path, n_vertice
     invisible(.Call(`_fastEmbedR_massive_umap_memberships_cpp`, indices_path, distances_path, n_vertices, k, output_path, global_mean, start_row, progress, resume, checkpoint_every, n_threads))
 }
 
-massive_symmetrize_graph_cpp <- function(indices_path, values_path, n_vertices, k, output_prefix, memory_limit_bytes, method, perplexity, n_threads, resume, completed_rows, resume_runs, resume_phase, resume_mass, checkpoint_every, progress, release_input = NULL) {
-    .Call(`_fastEmbedR_massive_symmetrize_graph_cpp`, indices_path, values_path, n_vertices, k, output_prefix, memory_limit_bytes, method, perplexity, n_threads, resume, completed_rows, resume_runs, resume_phase, resume_mass, checkpoint_every, progress, release_input)
+massive_symmetrize_graph_cpp <- function(indices_path, values_path, n_vertices, k, output_prefix, memory_limit_bytes, method, perplexity, n_threads, resume, completed_rows, resume_runs, resume_phase, resume_mass, checkpoint_every, progress, release_input = NULL, defer_publication = FALSE) {
+    .Call(`_fastEmbedR_massive_symmetrize_graph_cpp`, indices_path, values_path, n_vertices, k, output_prefix, memory_limit_bytes, method, perplexity, n_threads, resume, completed_rows, resume_runs, resume_phase, resume_mass, checkpoint_every, progress, release_input, defer_publication)
+}
+
+massive_graph_publication_identity_cpp <- function(paths) {
+    .Call(`_fastEmbedR_massive_graph_publication_identity_cpp`, paths)
 }
 
 massive_contract_louvain_cpp <- function(offsets_path, indices_path, weights_path, membership_path, n_vertices, n_communities, output_path, memory_limit_bytes, chunk_rows, edge_budget, contracted) {

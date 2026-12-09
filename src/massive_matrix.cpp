@@ -1112,9 +1112,9 @@ decltype(auto) with_graph_encoding(const std::string& indices, double vertices,
 }
 
 template <typename Function>
-List with_fixed_knn_source(const std::string& indices, const std::string& values,
-    double vertices, int k, const std::string& access, const std::string& kind,
-    Function use) {
+decltype(auto) with_fixed_knn_source(const std::string& indices,
+    const std::string& values, double vertices, int k,
+    const std::string& access, const std::string& kind, Function use) {
   return with_graph_encoding(indices, vertices, [&](auto id, auto wide) {
     FixedKnnGraphSource<decltype(id), decltype(wide)::value> graph(
       indices, values, vertices, k, access, kind);
@@ -4245,10 +4245,11 @@ double umap_mean_scan(const std::string& indices_path,
                       double n_vertices, int k, double completed_rows,
                       const std::string& sum, SEXP progress,
                       int checkpoint_every) {
-  KnnGraphSource graph(indices_path, distances_path,
-                       n_vertices, k, "stream", "distance");
-  return umap_mean_scan(graph, completed_rows, sum, progress,
-                        checkpoint_every);
+  return with_fixed_knn_source(indices_path, distances_path, n_vertices, k,
+    "stream", "distance", [&](auto& graph, auto) {
+      return umap_mean_scan(graph, completed_rows, sum, progress,
+                            checkpoint_every);
+    });
 }
 
 }  // namespace
@@ -4274,19 +4275,14 @@ double massive_umap_global_mean_resume_cpp(
                         checkpoint_every);
 }
 
-// [[Rcpp::export]]
-void massive_umap_memberships_cpp(std::string indices_path,
-                                  std::string distances_path,
-                                  double n_vertices, int k,
-                                  std::string output_path,
-                                  double global_mean,
-                                  double start_row = 0,
-                                  SEXP progress = R_NilValue,
-                                  bool resume = false,
-                                  int checkpoint_every = 100,
-                                  int n_threads = 1) {
-  KnnGraphSource graph(indices_path, distances_path,
-                       n_vertices, k, "stream", "distance");
+namespace {
+
+template <typename Graph>
+void write_umap_memberships(Graph& graph, const std::string& output_path,
+                            double global_mean, double start_row,
+                            SEXP progress, bool resume, int checkpoint_every,
+                            int n_threads) {
+  const int k = graph.k();
   const auto start = whole_number(start_row, "start_row");
   const auto rows_per_block = std::max(1, 65536 / k);
   if (!std::isfinite(global_mean) || global_mean < 0 ||
@@ -4298,7 +4294,7 @@ void massive_umap_memberships_cpp(std::string indices_path,
     Rcpp::stop("Invalid UMAP membership resume state or controls.");
   }
   const auto expected = checked_product(graph.edges(), 4);
-  Float32Sink output(output_path, checked_product(start * k, 4),
+  Float32Sink output(output_path, checked_product(checked_product(start, k), 4),
                      expected, resume);
   std::vector<float> distances(65536 + static_cast<std::size_t>(k));
   std::vector<float> weights(65536 + static_cast<std::size_t>(k));
@@ -4309,7 +4305,7 @@ void massive_umap_memberships_cpp(std::string indices_path,
     const auto rows = std::min<std::uint64_t>(
       rows_per_block, graph.vertices() - first + 1);
     graph.visit(first, rows,
-                [&](std::uint64_t, std::uint32_t, float distance,
+                [&](std::uint64_t, auto, float distance,
                     std::uint64_t row, int col) {
       distances[row * k + col] = distance;
     });
@@ -4339,16 +4335,27 @@ void massive_umap_memberships_cpp(std::string indices_path,
   output.finish(expected);
 }
 
+}  // namespace
+
+// [[Rcpp::export]]
+void massive_umap_memberships_cpp(std::string indices_path,
+                                  std::string distances_path,
+                                  double n_vertices, int k,
+                                  std::string output_path,
+                                  double global_mean,
+                                  double start_row = 0,
+                                  SEXP progress = R_NilValue,
+                                  bool resume = false,
+                                  int checkpoint_every = 100,
+                                  int n_threads = 1) {
+  with_fixed_knn_source(indices_path, distances_path, n_vertices, k,
+    "stream", "distance", [&](auto& graph, auto) {
+      write_umap_memberships(graph, output_path, global_mean, start_row,
+                             progress, resume, checkpoint_every, n_threads);
+    });
+}
+
 namespace {
-
-struct PairRecord {
-  std::uint32_t low;
-  std::uint32_t high;
-  float weight;
-};
-
-static_assert(sizeof(PairRecord) == 12,
-              "Graph pair records must occupy 12 bytes.");
 
 template <typename Id>
 struct GraphRowRecord {
@@ -4357,7 +4364,18 @@ struct GraphRowRecord {
   float weight;
 };
 
+template <>
+struct GraphRowRecord<std::uint64_t> {
+  std::uint64_t source;
+  std::uint64_t target;
+  float weight;
+  std::uint32_t reserved = 0;
+};
+
 using RowRecord = GraphRowRecord<std::uint32_t>;
+using PairRecord = RowRecord;
+static_assert(sizeof(RowRecord) == 12,
+              "Narrow graph scratch records must occupy 12 bytes.");
 
 struct CoarseRowRecord {
   std::uint32_t source;
@@ -4382,14 +4400,17 @@ struct CoarseLess {
   }
 };
 
-struct PairLess {
-  bool operator()(const PairRecord& left,
-                  const PairRecord& right) const {
-    if (left.low != right.low) return left.low < right.low;
-    if (left.high != right.high) return left.high < right.high;
+template <typename Id>
+struct GraphPairLess {
+  bool operator()(const GraphRowRecord<Id>& left,
+                  const GraphRowRecord<Id>& right) const {
+    if (left.source != right.source) return left.source < right.source;
+    if (left.target != right.target) return left.target < right.target;
     return std::signbit(left.weight) < std::signbit(right.weight);
   }
 };
+
+using PairLess = GraphPairLess<std::uint32_t>;
 
 template <typename Id>
 struct GraphRowLess {
@@ -4672,16 +4693,27 @@ std::vector<std::string> reduce_graph_runs(
   return runs;
 }
 
-double graph_sort_budget(std::uint64_t directed,
-                         std::uint64_t pairs,
+template <typename Id>
+double graph_sort_row_budget(std::uint64_t pairs) {
+  // The smallest 32-run merge group is at most 32/63 of all rows.
+  // Final output retains the row runs, both endpoint IDs and both weights.
+  const double scratch = 2.0 * sizeof(GraphRowRecord<Id>);
+  const double merge = std::ceil(scratch * (1.0 + 32.0 / 63.0));
+  const double output = scratch + 2.0 * (sizeof(Id) + sizeof(float));
+  return std::max(merge, output) * static_cast<double>(pairs);
+}
+
+template <typename Id>
+double graph_sort_budget(std::uint64_t directed, std::uint64_t pairs,
                          std::uint64_t vertices) {
   const double input = static_cast<double>(directed);
   const double unique = static_cast<double>(pairs);
+  const double record = sizeof(GraphRowRecord<Id>);
   const double offsets = 8.0 * (vertices + 1);
-  // At most 32 of 63 runs merge at once: the smallest group is <= 32/63
-  // of its phase's payload. CSR writing overlaps row runs by 16 bytes/pair.
-  return std::max({19.0 * input, 12.0 * input + 24.0 * unique,
-                   40.0 * unique}) + offsets;
+  // Preserve the narrow input allowance and scale it by the record size.
+  return std::max({(19.0 / 12.0) * record * input,
+                   record * (input + 2.0 * unique),
+                   graph_sort_row_budget<Id>(pairs)}) + offsets;
 }
 
 void check_graph_sort_space(const std::string& directory,
@@ -5268,19 +5300,19 @@ List bucketed_tsne_affinities(KnnGraphSource& graph,
         if (!seen) return;
         const float weight = forward + backward;
         if (weight <= 0.0f) return;
-        rows.push({current.low, current.high, weight});
-        if (bucket(current.high) == i) {
-          rows.push({current.high, current.low, weight});
+        rows.push({current.source, current.target, weight});
+        if (bucket(current.target) == i) {
+          rows.push({current.target, current.source, weight});
         } else {
-          row_buckets.push(bucket(current.high),
-            {current.high, current.low, weight});
+          row_buckets.push(bucket(current.target),
+            {current.target, current.source, weight});
         }
         total_mass += weight;
       };
       merge_graph_runs<PairRecord>(runs, PairLess{},
         [&](const PairRecord& edge) {
-          if (seen && (edge.low != current.low ||
-                       edge.high != current.high)) {
+          if (seen && (edge.source != current.source ||
+                       edge.target != current.target)) {
             emit();
             seen = 0;
             forward = backward = 0.0f;
@@ -5368,89 +5400,32 @@ List bucketed_tsne_affinities(KnnGraphSource& graph,
     Rcpp::Named("released_input_bytes") = released_input_bytes);
 }
 
-}  // namespace
-
-// [[Rcpp::export]]
-List massive_symmetrize_graph_cpp(std::string indices_path,
-                                 std::string values_path,
-                                 double n_vertices, int k,
-                                 std::string output_prefix,
-                                 double memory_limit_bytes,
-                                 std::string method,
-                                 double perplexity,
-                                 int n_threads,
-                                 bool resume,
-                                 double completed_rows,
-                                 Rcpp::CharacterVector resume_runs,
-                                 std::string resume_phase,
-                                 double resume_mass,
-                                 int checkpoint_every,
-                                 SEXP progress,
-                                 SEXP release_input = R_NilValue) {
-  require_little_endian();
-  if (!Rf_isNull(release_input) && !Rf_isFunction(release_input)) {
-    Rcpp::stop("KNN release callback must be a function or NULL.");
-  }
-  const bool tsne = method == "tsne" || method == "tsne_bucketed";
-  const bool bucketed = method == "umap_bucketed" ||
-    method == "tsne_bucketed";
-  if (!tsne && method != "umap" && !bucketed) {
-    Rcpp::stop("Unsupported graph sort method.");
-  }
-  if (tsne && (!std::isfinite(perplexity) || perplexity <= 0.0 ||
-               perplexity > k)) {
-    Rcpp::stop("t-SNE perplexity must be positive and at most k.");
-  }
-  if (n_threads < 1 || n_threads > 256 ||
-      (!tsne && !bucketed && n_threads != 1)) {
-    Rcpp::stop("Invalid graph-sorting worker count.");
-  }
-  if (!std::isfinite(memory_limit_bytes) ||
-      memory_limit_bytes < 64.0 * 1024 * 1024) {
-    Rcpp::stop("Fuzzy graph sorting needs at least 64 MB RAM budget.");
-  }
-  const double sort_limit = tsne && bucketed
-    ? 4096.0 * 1024 * 1024 : 512.0 * 1024 * 1024;
+template <typename Graph>
+List restartable_graph_sort(Graph& graph, const std::string& output_prefix,
+    double memory_limit_bytes, bool tsne, double perplexity, int n_threads,
+    bool resume, double completed_rows,
+    const Rcpp::CharacterVector& resume_runs, const std::string& resume_phase,
+    double resume_mass, int checkpoint_every, SEXP progress,
+    bool defer_publication) {
+  using Id = typename Graph::Index;
+  using Record = GraphRowRecord<Id>;
+  const auto k = graph.k();
   const auto capacity = static_cast<std::size_t>(
-    std::min(memory_limit_bytes * 0.25, sort_limit) / sizeof(PairRecord));
-  if (bucketed) {
-    if (resume || completed_rows != 0 || resume_runs.size() ||
-        resume_phase != "pairs_input" || resume_mass != 0 ||
-        Rf_isFunction(progress)) {
-      Rcpp::stop("Bucketed graph sort does not support checkpointing.");
-    }
-    for (const auto& suffix : {".offsets.u64", ".indices.u32",
-                               ".indices.u64", ".weights.f32"}) {
-      if (std::filesystem::exists(output_prefix + suffix) ||
-          std::filesystem::exists(output_prefix + suffix + ".part")) {
-        Rcpp::stop("Fuzzy graph output or partial file already exists.");
-      }
-    }
-    if (!tsne) {
-      return with_fixed_knn_source(indices_path, values_path, n_vertices, k,
-        "stream", "distance", [&](auto& graph, auto) {
-          using Id = typename std::decay_t<decltype(graph)>::Index;
-          const auto row_capacity = static_cast<std::size_t>(
-            std::min(memory_limit_bytes * 0.375, 2048.0 * 1024 * 1024) /
-            sizeof(GraphRowRecord<Id>));
-          return bucketed_umap_rows(graph, output_prefix, indices_path,
-            values_path, row_capacity, n_threads, release_input);
-        });
-    }
-    KnnGraphSource graph(indices_path, values_path, n_vertices,
-                         k, "stream", "distance");
-    return bucketed_tsne_affinities(graph, output_prefix,
-      indices_path, values_path, capacity, perplexity, n_threads,
-      release_input);
-  }
-  if (Rf_isFunction(release_input)) {
-    Rcpp::stop("KNN consumption requires bucketed graph sorting.");
-  }
-  KnnGraphSource graph(indices_path, values_path, n_vertices,
-                       k, "stream", tsne ? "distance" : "weight");
+    std::min(memory_limit_bytes * 0.25, 512.0 * 1024 * 1024) /
+      sizeof(Record));
   const auto directory = output_prefix + ".work";
   const auto offsets_path = output_prefix + ".offsets.u64";
-  const auto indices_out = output_prefix + ".indices.u32";
+  const auto indices_out = output_prefix +
+    (sizeof(Id) == 8 ? ".indices.u64" : ".indices.u32");
+  const auto other_indices = output_prefix +
+    (sizeof(Id) == 8 ? ".indices.u32" : ".indices.u64");
+  if (std::filesystem::exists(other_indices) ||
+      std::filesystem::exists(other_indices + ".part")) {
+    Rcpp::stop("Fuzzy graph output or partial file already exists.");
+  }
+  constexpr auto max_exact = UINT64_C(9007199254740991);
+  if (graph.edges() > max_exact)
+    Rcpp::stop("Graph input edge count exceeds exact R numeric range.");
   const auto weights_out = output_prefix + ".weights.f32";
   for (const auto& path : {offsets_path, indices_out, weights_out}) {
     if (std::filesystem::exists(path) ||
@@ -5536,7 +5511,13 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
       std::filesystem::remove(path);
     }
     for (const auto& path : {offsets_path, indices_out, weights_out}) {
-      std::filesystem::remove(path + ".part");
+      const auto part = path + ".part";
+      if (std::filesystem::is_symlink(part) ||
+          (std::filesystem::exists(part) &&
+           !std::filesystem::is_regular_file(part))) {
+        Rcpp::stop("Graph sort output draft is not an owned regular file.");
+      }
+      std::filesystem::remove(part);
     }
   } else if (!std::filesystem::create_directory(directory)) {
     Rcpp::stop("Fuzzy graph work directory already exists.");
@@ -5551,12 +5532,12 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
   double total_mass = resume_mass;
   double disk_budget = 0;
   if (!resume_rows) {
-  GraphRunSorter<PairRecord, PairLess> pairs(
-    directory, "pairs", capacity, PairLess{}, saved_runs, &disk);
+  GraphRunSorter<Record, GraphPairLess<Id>> pairs(
+    directory, "pairs", capacity, GraphPairLess<Id>{}, saved_runs, &disk);
   const auto block_items = static_cast<std::size_t>(rows_per_block) * k;
   std::vector<float> distances(tsne ? block_items : 0);
   std::vector<float> probabilities(tsne ? block_items : 0);
-  std::vector<std::uint32_t> targets(tsne ? block_items : 0);
+  std::vector<Id> targets(tsne ? block_items : 0);
   std::uint64_t block = 0;
   for (std::uint64_t first =
        static_cast<std::uint64_t>(completed_rows) + 1;
@@ -5564,7 +5545,7 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
     const auto count = std::min<std::uint64_t>(
       rows_per_block, graph.vertices() - first + 1);
     graph.visit(first, count,
-      [&](std::uint64_t source, std::uint32_t target,
+      [&](std::uint64_t source, Id target,
           float weight, std::uint64_t row, int column) {
       if (tsne) {
         const auto pos = static_cast<std::size_t>(row) * k + column;
@@ -5572,9 +5553,9 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
         targets[pos] = target;
         return;
       }
-      const auto low = static_cast<std::uint32_t>(
+      const auto low = static_cast<Id>(
         std::min<std::uint64_t>(source, target));
-      const auto high = static_cast<std::uint32_t>(
+      const auto high = static_cast<Id>(
         std::max<std::uint64_t>(source, target));
       pairs.push({low, high, std::copysign(weight,
         source == low ? 1.0f : -1.0f)});
@@ -5592,9 +5573,9 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
         const auto source = first + row;
         const auto pos = static_cast<std::size_t>(row) * k;
         for (int j = 0; j < k; ++j) {
-          const auto low = static_cast<std::uint32_t>(
+          const auto low = static_cast<Id>(
             std::min<std::uint64_t>(source, targets[pos + j]));
-          const auto high = static_cast<std::uint32_t>(
+          const auto high = static_cast<Id>(
             std::max<std::uint64_t>(source, targets[pos + j]));
           pairs.push({low, high, std::copysign(
             probabilities[pos + j],
@@ -5624,11 +5605,11 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
                Rcpp::wrap(runs), "pairs_reduced");
     };
   }
-  auto pair_runs = reduce_graph_runs<PairRecord>(
-    original_runs, directory, "pairs", PairLess{}, &disk,
+  auto pair_runs = reduce_graph_runs<Record>(
+    original_runs, directory, "pairs", GraphPairLess<Id>{}, &disk,
     pair_checkpoint);
   std::uint64_t unique_pairs = 0;
-  PairRecord previous_pair{};
+  Record previous_pair{};
   bool have_pair = false;
   float first_weight = 0.0f;
   float second_weight = 0.0f;
@@ -5641,10 +5622,10 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
       ++unique_pairs;
     }
   };
-  merge_graph_runs<PairRecord>(pair_runs, PairLess{},
-    [&](const PairRecord& edge) {
-      if (!have_pair || edge.low != previous_pair.low ||
-          edge.high != previous_pair.high) {
+  merge_graph_runs<Record>(pair_runs, GraphPairLess<Id>{},
+    [&](const Record& edge) {
+      if (!have_pair || edge.source != previous_pair.source ||
+          edge.target != previous_pair.target) {
         count_pair();
         first_weight = second_weight = 0.0f;
         directions = 0;
@@ -5669,16 +5650,19 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
   count_pair();
   report_graph_progress("Distinct pair count", counted_edges,
                         graph.edges(), next_count_report);
-  disk_budget = graph_sort_budget(graph.edges(), unique_pairs,
-                                  graph.vertices());
-  check_graph_sort_space(directory, disk, std::max({
-    12.0 * graph.edges() + 24.0 * unique_pairs,
-    40.0 * unique_pairs}) + 8.0 * (graph.vertices() + 1),
-    !Rf_isFunction(progress));
+  if (unique_pairs > max_exact / 2)
+    Rcpp::stop("Graph output edge count exceeds exact R numeric range.");
+  disk_budget = graph_sort_budget<Id>(graph.edges(), unique_pairs,
+                                      graph.vertices());
+  check_graph_sort_space(directory, disk, std::max(
+    sizeof(Record) * (static_cast<double>(graph.edges()) +
+                       2.0 * unique_pairs),
+    graph_sort_row_budget<Id>(unique_pairs)) +
+      8.0 * (graph.vertices() + 1), !Rf_isFunction(progress));
   Rcpp::Rcout << "  Graph pair sorting: 100%\n";
-  GraphRunSorter<RowRecord, RowLess> rows(
-    directory, "rows", capacity, RowLess{}, {}, &disk);
-  PairRecord current{};
+  GraphRunSorter<Record, GraphRowLess<Id>> rows(
+    directory, "rows", capacity, GraphRowLess<Id>{}, {}, &disk);
+  Record current{};
   float forward = 0.0f;
   float backward = 0.0f;
   std::uint32_t seen = 0;
@@ -5687,15 +5671,15 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
     const float weight = tsne ? forward + backward :
       std::min(1.0f, forward + backward - forward * backward);
     if (weight > 0.0f) {
-      rows.push({current.low, current.high, weight});
-      rows.push({current.high, current.low, weight});
+      rows.push({current.source, current.target, weight});
+      rows.push({current.target, current.source, weight});
       if (tsne) total_mass += weight;
     }
   };
-  merge_graph_runs<PairRecord>(pair_runs, PairLess{},
-    [&](const PairRecord& edge) {
-      if (seen != 0 && (edge.low != current.low ||
-                        edge.high != current.high)) {
+  merge_graph_runs<Record>(pair_runs, GraphPairLess<Id>{},
+    [&](const Record& edge) {
+      if (seen != 0 && (edge.source != current.source ||
+                        edge.target != current.target)) {
         emit_pair();
         seen = 0;
         forward = backward = 0.0f;
@@ -5730,15 +5714,17 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
     for (const auto& path : row_runs) {
       row_bytes += std::filesystem::file_size(path);
     }
-    if (row_bytes % (2 * sizeof(RowRecord)) != 0) {
+    if (row_bytes % (2 * sizeof(Record)) != 0) {
       Rcpp::stop("Graph row runs have invalid pair count.");
     }
-    disk_budget = graph_sort_budget(graph.edges(),
-      row_bytes / (2 * sizeof(RowRecord)), graph.vertices());
-    const double unique = static_cast<double>(
-      row_bytes / (2 * sizeof(RowRecord)));
+    const auto unique = row_bytes / (2 * sizeof(Record));
+    if (unique > max_exact / 2 || unique > graph.edges())
+      Rcpp::stop("Graph row runs exceed their expected edge count.");
+    disk_budget = graph_sort_budget<Id>(graph.edges(), unique,
+                                        graph.vertices());
     check_graph_sort_space(directory, disk,
-      40.0 * unique + 8.0 * (graph.vertices() + 1), false);
+      graph_sort_row_budget<Id>(unique) + 8.0 * (graph.vertices() + 1),
+      false);
   }
   std::function<void(const std::vector<std::string>&)> row_checkpoint;
   if (Rf_isFunction(progress)) {
@@ -5748,21 +5734,21 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
                Rcpp::wrap(runs), "rows_reduced", total_mass);
     };
   }
-  row_runs = reduce_graph_runs<RowRecord>(
-    row_runs, directory, "rows", RowLess{}, &disk,
+  row_runs = reduce_graph_runs<Record>(
+    row_runs, directory, "rows", GraphRowLess<Id>{}, &disk,
     row_checkpoint);
   Rcpp::Rcout << "  Graph symmetrization and row sorting: 100%\n";
   RunSink<std::uint64_t> offsets(offsets_path + ".part", &disk);
-  RunSink<std::uint32_t> indices(indices_out + ".part", &disk);
+  RunSink<Id> indices(indices_out + ".part", &disk);
   RunSink<float> weights(weights_out + ".part", &disk);
   offsets.push(0);
   std::uint64_t source_row = 1;
   std::uint64_t edge_count = 0;
   std::uint64_t degree = 0;
   std::uint64_t max_degree = 0;
-  std::uint32_t last_target = 0;
-  merge_graph_runs<RowRecord>(row_runs, RowLess{},
-    [&](const RowRecord& edge) {
+  Id last_target = 0;
+  merge_graph_runs<Record>(row_runs, GraphRowLess<Id>{},
+    [&](const Record& edge) {
       if (edge.source < source_row || edge.source > graph.vertices() ||
           edge.target < 1 || edge.target > graph.vertices() ||
           edge.source == edge.target) {
@@ -5795,23 +5781,168 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
   offsets.finish();
   indices.finish();
   weights.finish();
-  for (const auto& path : row_runs) disk.remove(path);
-  for (const auto& path : {offsets_path, indices_out, weights_out}) {
-    std::filesystem::rename(path + ".part", path);
+  if (disk.peak() > disk_budget)
+    Rcpp::stop("Graph sort exceeded its disk budget.");
+  if (!defer_publication) {
+    for (const auto& path : row_runs) disk.remove(path);
+    for (const auto& path : {offsets_path, indices_out, weights_out}) {
+      std::filesystem::rename(path + ".part", path);
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(directory))
+      Rcpp::stop("Graph sort left a work file: " +
+                 entry.path().filename().string());
+    std::filesystem::remove(directory);
   }
-  for (const auto& entry :
-       std::filesystem::directory_iterator(directory)) {
-    Rcpp::stop("Graph sort left a work file: " +
-               entry.path().filename().string());
-  }
-  std::filesystem::remove(directory);
   Rcpp::Rcout << "  Graph CSR output: 100%\n";
   return List::create(
     Rcpp::Named("n_vertices") = static_cast<double>(graph.vertices()),
     Rcpp::Named("n_edges") = static_cast<double>(edge_count),
     Rcpp::Named("max_degree") = static_cast<double>(max_degree),
     Rcpp::Named("disk_budget_bytes") = disk_budget,
-    Rcpp::Named("peak_sort_payload_bytes") = disk.peak());
+    Rcpp::Named("peak_sort_payload_bytes") = disk.peak(),
+    Rcpp::Named("scratch_record_bytes") = static_cast<int>(sizeof(Record)));
+}
+
+}  // namespace
+
+// [[Rcpp::export]]
+List massive_symmetrize_graph_cpp(std::string indices_path,
+                                 std::string values_path,
+                                 double n_vertices, int k,
+                                 std::string output_prefix,
+                                 double memory_limit_bytes,
+                                 std::string method,
+                                 double perplexity,
+                                 int n_threads,
+                                 bool resume,
+                                 double completed_rows,
+                                 Rcpp::CharacterVector resume_runs,
+                                 std::string resume_phase,
+                                 double resume_mass,
+                                 int checkpoint_every,
+                                 SEXP progress,
+                                 SEXP release_input = R_NilValue,
+                                 bool defer_publication = false) {
+  require_little_endian();
+  if (!Rf_isNull(release_input) && !Rf_isFunction(release_input)) {
+    Rcpp::stop("KNN release callback must be a function or NULL.");
+  }
+  const bool tsne = method == "tsne" || method == "tsne_bucketed";
+  const bool bucketed = method == "umap_bucketed" ||
+    method == "tsne_bucketed";
+  if (!tsne && method != "umap" && !bucketed) {
+    Rcpp::stop("Unsupported graph sort method.");
+  }
+  if (defer_publication && (bucketed || !Rf_isFunction(progress)))
+    Rcpp::stop("Deferred graph publication requires a global checkpoint.");
+  if (tsne && (!std::isfinite(perplexity) || perplexity <= 0.0 ||
+               perplexity > k)) {
+    Rcpp::stop("t-SNE perplexity must be positive and at most k.");
+  }
+  if (n_threads < 1 || n_threads > 256 ||
+      (!tsne && !bucketed && n_threads != 1)) {
+    Rcpp::stop("Invalid graph-sorting worker count.");
+  }
+  if (!std::isfinite(memory_limit_bytes) ||
+      memory_limit_bytes < 64.0 * 1024 * 1024) {
+    Rcpp::stop("Fuzzy graph sorting needs at least 64 MB RAM budget.");
+  }
+  if (bucketed) {
+    if (resume || completed_rows != 0 || resume_runs.size() ||
+        resume_phase != "pairs_input" || resume_mass != 0 ||
+        Rf_isFunction(progress)) {
+      Rcpp::stop("Bucketed graph sort does not support checkpointing.");
+    }
+    for (const auto& suffix : {".offsets.u64", ".indices.u32",
+                               ".indices.u64", ".weights.f32"}) {
+      if (std::filesystem::exists(output_prefix + suffix) ||
+          std::filesystem::exists(output_prefix + suffix + ".part")) {
+        Rcpp::stop("Fuzzy graph output or partial file already exists.");
+      }
+    }
+    if (!tsne) {
+      return with_fixed_knn_source(indices_path, values_path, n_vertices, k,
+        "stream", "distance", [&](auto& graph, auto) {
+          using Id = typename std::decay_t<decltype(graph)>::Index;
+          const auto row_capacity = static_cast<std::size_t>(
+            std::min(memory_limit_bytes * 0.375, 2048.0 * 1024 * 1024) /
+            sizeof(GraphRowRecord<Id>));
+          return bucketed_umap_rows(graph, output_prefix, indices_path,
+            values_path, row_capacity, n_threads, release_input);
+        });
+    }
+    if (std::filesystem::path(indices_path).extension() == ".u64" ||
+        n_vertices > std::numeric_limits<std::int32_t>::max()) {
+      Rcpp::stop("Wide t-SNE affinities require the global sort.");
+    }
+    const auto capacity = static_cast<std::size_t>(
+      std::min(memory_limit_bytes * 0.25, 4096.0 * 1024 * 1024) /
+        sizeof(PairRecord));
+    KnnGraphSource graph(indices_path, values_path, n_vertices,
+                         k, "stream", "distance");
+    return bucketed_tsne_affinities(graph, output_prefix,
+      indices_path, values_path, capacity, perplexity, n_threads,
+      release_input);
+  }
+  if (Rf_isFunction(release_input)) {
+    Rcpp::stop("KNN consumption requires bucketed graph sorting.");
+  }
+  return with_fixed_knn_source(indices_path, values_path, n_vertices, k,
+    "stream", tsne ? "distance" : "weight", [&](auto& graph, auto) {
+      return restartable_graph_sort(graph, output_prefix, memory_limit_bytes,
+        tsne, perplexity, n_threads, resume, completed_rows, resume_runs,
+        resume_phase, resume_mass, checkpoint_every, progress,
+        defer_publication);
+    });
+}
+
+// [[Rcpp::export]]
+Rcpp::CharacterVector massive_graph_publication_identity_cpp(
+    Rcpp::CharacterVector paths) {
+  Rcpp::CharacterVector result(paths.size(), NA_STRING);
+  for (R_xlen_t i = 0; i < paths.size(); ++i) {
+    const auto path = Rcpp::as<std::string>(paths[i]);
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(path, error);
+    if (status.type() == std::filesystem::file_type::not_found) continue;
+    if (error || !std::filesystem::is_regular_file(status))
+      Rcpp::stop("Graph publication needs regular files: " + path);
+    std::ostringstream identity;
+#if defined(__unix__) || defined(__APPLE__)
+    struct stat info {};
+    if (lstat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode))
+      Rcpp::stop("Cannot identify graph publication file: " + path);
+    identity << info.st_dev << '/' << info.st_ino << '/' << info.st_size;
+#ifdef __APPLE__
+    const auto modified = info.st_mtimespec;
+#else
+    const auto modified = info.st_mtim;
+#endif
+    identity << '/' << modified.tv_sec << '/' << modified.tv_nsec;
+#elif defined(_WIN32)
+    const auto wide = std::filesystem::u8path(path).wstring();
+    const HANDLE file = CreateFileW(wide.c_str(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+      Rcpp::stop("Cannot open graph publication file: " + path);
+    BY_HANDLE_FILE_INFORMATION info {};
+    const bool ok = GetFileInformationByHandle(file, &info);
+    CloseHandle(file);
+    if (!ok || (info.dwFileAttributes &
+        (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+      Rcpp::stop("Cannot identify graph publication file: " + path);
+    identity << info.dwVolumeSerialNumber << '/' << info.nFileIndexHigh
+      << '/' << info.nFileIndexLow << '/' << info.nFileSizeHigh
+      << '/' << info.nFileSizeLow << '/' << info.ftLastWriteTime.dwHighDateTime
+      << '/' << info.ftLastWriteTime.dwLowDateTime;
+#else
+    Rcpp::stop("Graph publication file identities are unavailable.");
+#endif
+    // Changing the hard-link count may change ctime, not this identity.
+    result[i] = identity.str();
+  }
+  return result;
 }
 
 // [[Rcpp::export]]

@@ -14,7 +14,8 @@ massive_umap_fuzzy_graph(
   checkpoint_every = 100L,
   sort_method = c("global", "bucketed"),
   consume_knn = FALSE,
-  n.cores = NULL
+  n.cores = NULL,
+  .retain_publication = FALSE
 )
 }
 \arguments{
@@ -33,6 +34,8 @@ omitted, uses \code{options(memory_limit = ...)}, or detected available RAM.}
 \item{checkpoint}{Save completed sorted-pair runs for resume.}
 
 \item{resume}{Continue a matching interrupted graph sort.}
+
+\item{.retain_publication}{Internal one-call checkpoint coordination.}
 
 \item{checkpoint_every}{Save progress after this many input blocks.}
 
@@ -55,7 +58,7 @@ content-hashed manifest. With \code{sort_method = "bucketed"}, distances
 from a KNN graph are converted to memberships in parallel. The bucketed
 path merges outgoing and incoming neighbors in bounded row blocks and
 uses temporary files. Only the global sort supports checkpoints.
-Both sorts are CPU-only.
+Both sorts are CPU-only and preserve the stored endpoint width.
 Use \code{\link[=massive_fuzzy_graph]{massive_fuzzy_graph()}} after a restart.
 }
 \keyword{internal}

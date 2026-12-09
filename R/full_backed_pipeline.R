@@ -1,3 +1,17 @@
+full_backed_artifact_paths <- function(prefix, manifest = NULL,
+        wide = NULL) {
+    indices <- c(".indices.u32", ".indices.u64")
+    if (!is.null(wide)) indices <- indices[[if (wide) 2L else 1L]]
+    suffix <- if (is.null(manifest)) c(indices, ".distances.f32") else
+        c(".offsets.u64", indices, ".weights.f32", manifest)
+    paste0(prefix, suffix)
+}
+
+full_backed_artifact_exists <- function(paths) {
+    links <- Sys.readlink(paths)
+    file.exists(paths) | (!is.na(links) & nzchar(links))
+}
+
 full_backed_pipeline_paths <- function(data, output, dimensions,
         memory_limit, init = NULL, resume = FALSE) {
     if (!fastembedr_file_backed_input(data) ||
@@ -22,11 +36,11 @@ full_backed_pipeline_paths <- function(data, output, dimensions,
         graph = paste0(stem, ".graph"), pca = paste0(stem, ".pca.f32"),
         spectral = paste0(stem, ".spectral.f32"),
         checkpoint = paste0(stem, ".pipeline.rds"))
-    knn_files <- paste0(paths$knn, c(".indices.u32", ".distances.f32"))
-    graph_files <- paste0(paths$graph,
-        c(".offsets.u64", ".indices.u32", ".weights.f32",
-            ".fuzzy.rds", ".affinity.rds", ".work",
-            ".sort-checkpoint.rds"))
+    knn_files <- c(full_backed_artifact_paths(paths$knn),
+        paste0(paths$knn, ".weights.f32"))
+    graph_files <- c(full_backed_artifact_paths(paths$graph,
+        c(".fuzzy.rds", ".affinity.rds")),
+        paste0(paths$graph, c(".work", ".sort-checkpoint.rds")))
     pca_files <- if (is.null(init)) c(paths$pca,
         paste0(paths$pca, ".manifest.rds"),
         paste0(paths$pca, ".checkpoint.rds"),
@@ -36,10 +50,9 @@ full_backed_pipeline_paths <- function(data, output, dimensions,
     occupied <- c(created, paths$checkpoint, paste0(created, ".part"),
         paste0(paths$spectral, c(".basis.chk", ".basis.chk.tmp")),
         paste0(paths$knn, c(".checkpoint.rds",
-            ".checkpoint.rds.part", ".weights.f32",
-            ".weights.f32.part", ".weights.f32.checkpoint.rds",
+            ".checkpoint.rds.part", ".weights.f32.checkpoint.rds",
             ".weights.f32.checkpoint.rds.part")))
-    if (!resume && any(file.exists(occupied))) stop(
+    if (!resume && any(full_backed_artifact_exists(occupied))) stop(
         "One-call intermediate output already exists; choose a new output.",
         call. = FALSE)
     inputs <- c(data$path, if (!is.null(init)) init$path)

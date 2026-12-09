@@ -317,3 +317,34 @@ test_that("bounded CSR reads preserve wide sources and edge offsets together", {
         expect_false(file.exists(layout))
     }
 })
+
+test_that("global fuzzy and affinity sorts preserve stored endpoint widths", {
+    work <- tempfile("global-graph-width-")
+    dir.create(work)
+    on.exit(unlink(work, recursive = TRUE), add = TRUE)
+    n <- 12L
+    k <- 4L
+    ids <- as.numeric(t(outer(seq_len(n), seq_len(k),
+        function(i, j) (i + j - 1L) %% n + 1L)))
+    fits <- lapply(c(4L, 8L), function(width) {
+        prefix <- file.path(work, paste0("knn-", width))
+        write_fixed_graph_ids(paste0(prefix, ".indices.u", width * 8L),
+            ids, width)
+        writeBin(rep(seq_len(k) / k, n), paste0(prefix, ".distances.f32"),
+            size = 4L, endian = "little")
+        knn <- massive_knn_graph(prefix, n, k)
+        directed <- massive_umap_memberships(knn)
+        graphs <- list(
+            massive_umap_fuzzy_graph(directed, paste0(prefix, "-fuzzy"),
+                memory_limit = "64MB"),
+            massive_tsne_affinities(knn, 2, paste0(prefix, "-affinity"),
+                memory_limit = "64MB"))
+        lapply(graphs, function(graph) {
+            expect_identical(graph$index_dtype, paste0("uint", width * 8L))
+            expect_lte(graph$sort_resources$peak_payload_bytes,
+                graph$sort_resources$budget_bytes)
+            massive_read_graph_edges(graph, 1L, n)
+        })
+    })
+    expect_equal(fits[[1L]], fits[[2L]])
+})

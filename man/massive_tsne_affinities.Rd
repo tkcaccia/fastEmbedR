@@ -15,7 +15,8 @@ massive_tsne_affinities(
   resume = FALSE,
   checkpoint_every = 100L,
   sort_method = c("global", "bucketed"),
-  consume_knn = FALSE
+  consume_knn = FALSE,
+  .retain_publication = FALSE
 )
 }
 \arguments{
@@ -36,6 +37,8 @@ omitted, uses \code{options(memory_limit = ...)}, or detected available RAM.}
 
 \item{resume}{Continue a matching interrupted graph sort.}
 
+\item{.retain_publication}{Internal one-call checkpoint coordination.}
+
 \item{checkpoint_every}{Save progress after this many input blocks.}
 
 \item{sort_method}{Global restartable sort or lower-SSD bucketed sort.}
@@ -53,5 +56,6 @@ directed pairs, and writes symmetric normalized CSR affinities. The
 complete graph is never materialized in memory. A content-hashed manifest
 permits \code{\link[=massive_affinity_graph]{massive_affinity_graph()}} to reload the result. The saved graph
 can feed the experimental CPU \code{\link[=massive_tsne_optimize]{massive_tsne_optimize()}} route.
+Wide graphs require the global sort, which preserves endpoint width.
 }
 \keyword{internal}

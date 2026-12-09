@@ -51,10 +51,25 @@ full_backed_checkpoint_get <- function(state, name, files) {
 
 full_backed_checkpoint_finish <- function(state) {
     if (is.null(state)) return(invisible(NULL))
-    if (unlink(state$path) != 0L || file.exists(state$path)) stop(
+    if (unlink(state$path, expand = FALSE) != 0L ||
+        full_backed_artifact_exists(state$path)) stop(
         "Could not retire completed one-call checkpoint.",
         call. = FALSE)
     invisible(NULL)
+}
+
+full_backed_stage_files <- function(prefix, object, manifest = NULL) {
+    index <- object$indices_path
+    if (!is.character(index) || length(index) != 1L || is.na(index))
+        stop("One-call stage lacks an index file descriptor.", call. = FALSE)
+    files <- full_backed_artifact_paths(prefix, manifest,
+        wide = endsWith(index, ".indices.u64"))
+    recorded <- if (is.null(manifest)) c(index, object$values_path) else
+        c(object$offsets_path, index, object$weights_path, object$manifest_path)
+    if (!massive_checkpoint_same_names(recorded, files)) stop(
+        "One-call stage returned files outside its artifact inventory.",
+        call. = FALSE)
+    files
 }
 
 full_backed_knn_route <- function(backend, workers) {
@@ -64,12 +79,12 @@ full_backed_knn_route <- function(backend, workers) {
 
 full_backed_knn_stage <- function(data, k, backend, workers,
         paths, memory_limit, devices, state, target_recall = 0.99) {
-    files <- paste0(paths$knn,
-        c(".indices.u32", ".distances.f32"))
-    saved <- full_backed_checkpoint_get(state, "knn", files)
+    saved <- full_backed_checkpoint_get(state, "knn",
+        full_backed_stage_files(paths$knn, state$stages$knn$object))
     if (!is.null(saved)) return(list(object = saved$object,
         seconds = saved$seconds, state = state))
-    if (any(file.exists(files))) stop(
+    if (any(full_backed_artifact_exists(
+            full_backed_artifact_paths(paths$knn)))) stop(
         "Completed one-call KNN lacks a stage checkpoint.",
         call. = FALSE)
     sidecar <- paste0(paths$knn, ".checkpoint.rds")
@@ -84,7 +99,7 @@ full_backed_knn_stage <- function(data, k, backend, workers,
         resume = !is.null(state) && file.exists(sidecar))
     seconds <- proc.time()[[3L]] - started
     state <- full_backed_checkpoint_stage(state, "knn",
-        neighbors, files, seconds)
+        neighbors, full_backed_stage_files(paths$knn, neighbors), seconds)
     list(object = neighbors, seconds = seconds, state = state)
 }
 
@@ -120,7 +135,7 @@ full_backed_umap_graph_stage <- function(neighbors, paths,
             massive_umap_fuzzy_graph(membership,
                 output = paths$graph, memory_limit = memory_limit,
                 sort_method = "global", checkpoint = TRUE,
-                resume = resume)
+                resume = resume, .retain_publication = TRUE)
         })
     list(object = result$object,
         seconds = membership_seconds + result$seconds,
@@ -129,39 +144,55 @@ full_backed_umap_graph_stage <- function(neighbors, paths,
 
 full_backed_checkpoint_graph <- function(state, stage, prefix,
         manifest_suffix, build) {
-    files <- paste0(prefix, c(".offsets.u64", ".indices.u32",
-        ".weights.f32", manifest_suffix))
-    saved <- full_backed_checkpoint_get(state, stage, files)
-    if (!is.null(saved)) return(list(object = saved$object,
-        seconds = saved$seconds, state = state))
+    saved <- full_backed_checkpoint_get(state, stage,
+        full_backed_stage_files(prefix, state$stages[[stage]]$object,
+            manifest_suffix))
     sidecar <- paste0(prefix, ".sort-checkpoint.rds")
-    if (any(file.exists(files))) stop(
+    if (!is.null(saved)) {
+        massive_graph_publication_retire(sidecar, saved$object)
+        return(list(object = saved$object, seconds = saved$seconds,
+            state = state))
+    }
+    inner_resume <- !is.null(state) && file.exists(sidecar)
+    if (!inner_resume && any(full_backed_artifact_exists(
+            full_backed_artifact_paths(prefix, manifest_suffix)))) stop(
         "Completed one-call graph lacks a stage checkpoint.",
         call. = FALSE)
     started <- proc.time()[[3L]]
-    graph <- build(file.exists(sidecar))
+    graph <- build(inner_resume)
     seconds <- proc.time()[[3L]] - started
-    state <- full_backed_checkpoint_stage(state, stage,
-        graph, files, seconds)
+    state <- full_backed_checkpoint_stage(state, stage, graph,
+        full_backed_stage_files(prefix, graph, manifest_suffix), seconds)
+    massive_graph_publication_retire(sidecar, graph)
     list(object = graph, seconds = seconds, state = state)
 }
 
 full_backed_tsne_graph_stage <- function(neighbors, perplexity,
         paths, memory_limit, workers, keep_knn, state) {
     started <- proc.time()[[3L]]
-    if (is.null(state)) return(list(
-        object = massive_tsne_affinities(neighbors,
+    if (is.null(state)) {
+        bucketed <- !identical(neighbors$storage, "wide_fixed_knn")
+        files <- if (!bucketed && !keep_knn)
+            full_backed_stage_files(paths$knn, neighbors)
+        owned <- if (length(files)) list(identity =
+            massive_checkpoint_validated_graph_identity(neighbors, files))
+        graph <- massive_tsne_affinities(neighbors,
             perplexity = perplexity, output = paths$graph,
             memory_limit = memory_limit, n.cores = workers,
-            sort_method = "bucketed", consume_knn = !keep_knn),
-        seconds = proc.time()[[3L]] - started, state = NULL))
+            sort_method = if (bucketed) "bucketed" else "global",
+            consume_knn = bucketed && !keep_knn)
+        if (length(files)) full_backed_remove_knn(
+            full_backed_retirable_files(owned, files))
+        return(list(object = graph,
+            seconds = proc.time()[[3L]] - started, state = NULL))
+    }
     result <- full_backed_checkpoint_graph(state, "graph",
         paths$graph, ".affinity.rds", function(resume) {
             massive_tsne_affinities(neighbors,
                 perplexity = perplexity, output = paths$graph,
                 memory_limit = memory_limit, n.cores = workers,
                 sort_method = "global", checkpoint = TRUE,
-                resume = resume)
+                resume = resume, .retain_publication = TRUE)
         })
     list(object = result$object,
         seconds = result$seconds,
@@ -217,22 +248,53 @@ full_backed_checkpoint_completed <- function(state, paths,
         paths, keep_knn)
 }
 
+full_backed_retirable_files <- function(stage, files, retire = files) {
+    owned <- stage$identity
+    if (!massive_checkpoint_same_names(owned$paths, files)) stop(
+        "One-call cleanup does not own the requested artifact paths.",
+        call. = FALSE)
+    present <- files %in% retire & full_backed_artifact_exists(files)
+    existing <- files[present]
+    if (!length(existing)) return(existing)
+    links <- Sys.readlink(existing)
+    if (any(!is.na(links) & nzchar(links)) ||
+        any(file.info(existing)$isdir %in% TRUE) ||
+        !identical(massive_checkpoint_input_files_identity(existing),
+            lapply(owned, `[`, present))) stop(
+        "One-call cleanup artifact changed since its checkpoint.",
+        call. = FALSE)
+    existing
+}
+
+full_backed_checkpoint_retire_knn <- function(state, prefix) {
+    knn <- state$stages$knn
+    if (is.null(knn)) return(invisible(NULL))
+    files <- full_backed_stage_files(prefix, knn$object)
+    existing <- full_backed_retirable_files(knn, files)
+    membership <- state$stages$membership
+    if (!is.null(membership)) {
+        weight <- paste0(prefix, ".weights.f32")
+        existing <- c(existing, full_backed_retirable_files(
+            membership, c(files[[1L]], weight), weight))
+    }
+    full_backed_remove_knn(existing)
+}
+
+full_backed_remove_knn <- function(existing) {
+    if (length(existing) && unlink(existing, expand = FALSE) != 0L) stop(
+        "Could not retire one-call KNN files.", call. = FALSE)
+    if (any(full_backed_artifact_exists(existing))) stop(
+        "One-call KNN files remain after cleanup.", call. = FALSE)
+    invisible(NULL)
+}
+
 full_backed_checkpoint_finalize <- function(state, fit, paths,
         keep_knn) {
     if (is.null(state)) return(fit)
     if (is.null(state$stages$fit)) state <-
         full_backed_checkpoint_stage(state, "fit", fit,
             paths$output, NA_real_)
-    if (!keep_knn) {
-        generated <- paste0(paths$knn,
-            c(".indices.u32", ".distances.f32",
-                ".weights.f32"))
-        existing <- generated[file.exists(generated)]
-        if (length(existing) && unlink(existing) != 0L) stop(
-            "Could not retire one-call KNN files.", call. = FALSE)
-        if (any(file.exists(generated))) stop(
-            "One-call KNN files remain after cleanup.", call. = FALSE)
-    }
+    if (!keep_knn) full_backed_checkpoint_retire_knn(state, paths$knn)
     full_backed_checkpoint_finish(state)
     fit
 }

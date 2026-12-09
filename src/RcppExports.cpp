@@ -2845,8 +2845,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // massive_symmetrize_graph_cpp
-List massive_symmetrize_graph_cpp(std::string indices_path, std::string values_path, double n_vertices, int k, std::string output_prefix, double memory_limit_bytes, std::string method, double perplexity, int n_threads, bool resume, double completed_rows, Rcpp::CharacterVector resume_runs, std::string resume_phase, double resume_mass, int checkpoint_every, SEXP progress, SEXP release_input);
-RcppExport SEXP _fastEmbedR_massive_symmetrize_graph_cpp(SEXP indices_pathSEXP, SEXP values_pathSEXP, SEXP n_verticesSEXP, SEXP kSEXP, SEXP output_prefixSEXP, SEXP memory_limit_bytesSEXP, SEXP methodSEXP, SEXP perplexitySEXP, SEXP n_threadsSEXP, SEXP resumeSEXP, SEXP completed_rowsSEXP, SEXP resume_runsSEXP, SEXP resume_phaseSEXP, SEXP resume_massSEXP, SEXP checkpoint_everySEXP, SEXP progressSEXP, SEXP release_inputSEXP) {
+List massive_symmetrize_graph_cpp(std::string indices_path, std::string values_path, double n_vertices, int k, std::string output_prefix, double memory_limit_bytes, std::string method, double perplexity, int n_threads, bool resume, double completed_rows, Rcpp::CharacterVector resume_runs, std::string resume_phase, double resume_mass, int checkpoint_every, SEXP progress, SEXP release_input, bool defer_publication);
+RcppExport SEXP _fastEmbedR_massive_symmetrize_graph_cpp(SEXP indices_pathSEXP, SEXP values_pathSEXP, SEXP n_verticesSEXP, SEXP kSEXP, SEXP output_prefixSEXP, SEXP memory_limit_bytesSEXP, SEXP methodSEXP, SEXP perplexitySEXP, SEXP n_threadsSEXP, SEXP resumeSEXP, SEXP completed_rowsSEXP, SEXP resume_runsSEXP, SEXP resume_phaseSEXP, SEXP resume_massSEXP, SEXP checkpoint_everySEXP, SEXP progressSEXP, SEXP release_inputSEXP, SEXP defer_publicationSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -2867,7 +2867,19 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< int >::type checkpoint_every(checkpoint_everySEXP);
     Rcpp::traits::input_parameter< SEXP >::type progress(progressSEXP);
     Rcpp::traits::input_parameter< SEXP >::type release_input(release_inputSEXP);
-    rcpp_result_gen = Rcpp::wrap(massive_symmetrize_graph_cpp(indices_path, values_path, n_vertices, k, output_prefix, memory_limit_bytes, method, perplexity, n_threads, resume, completed_rows, resume_runs, resume_phase, resume_mass, checkpoint_every, progress, release_input));
+    Rcpp::traits::input_parameter< bool >::type defer_publication(defer_publicationSEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_symmetrize_graph_cpp(indices_path, values_path, n_vertices, k, output_prefix, memory_limit_bytes, method, perplexity, n_threads, resume, completed_rows, resume_runs, resume_phase, resume_mass, checkpoint_every, progress, release_input, defer_publication));
+    return rcpp_result_gen;
+END_RCPP
+}
+// massive_graph_publication_identity_cpp
+Rcpp::CharacterVector massive_graph_publication_identity_cpp(Rcpp::CharacterVector paths);
+RcppExport SEXP _fastEmbedR_massive_graph_publication_identity_cpp(SEXP pathsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< Rcpp::CharacterVector >::type paths(pathsSEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_graph_publication_identity_cpp(paths));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -3773,7 +3785,8 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_massive_umap_global_mean_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_global_mean_cpp, 4},
     {"_fastEmbedR_massive_umap_global_mean_resume_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_global_mean_resume_cpp, 8},
     {"_fastEmbedR_massive_umap_memberships_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_memberships_cpp, 11},
-    {"_fastEmbedR_massive_symmetrize_graph_cpp", (DL_FUNC) &_fastEmbedR_massive_symmetrize_graph_cpp, 17},
+    {"_fastEmbedR_massive_symmetrize_graph_cpp", (DL_FUNC) &_fastEmbedR_massive_symmetrize_graph_cpp, 18},
+    {"_fastEmbedR_massive_graph_publication_identity_cpp", (DL_FUNC) &_fastEmbedR_massive_graph_publication_identity_cpp, 1},
     {"_fastEmbedR_massive_contract_louvain_cpp", (DL_FUNC) &_fastEmbedR_massive_contract_louvain_cpp, 11},
     {"_fastEmbedR_massive_coarse_csr_cpp", (DL_FUNC) &_fastEmbedR_massive_coarse_csr_cpp, 5},
     {"_fastEmbedR_massive_remap_louvain_cpp", (DL_FUNC) &_fastEmbedR_massive_remap_louvain_cpp, 4},
