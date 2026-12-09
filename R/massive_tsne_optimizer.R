@@ -454,7 +454,7 @@ massive_tsne_prepare_saved_knn <- function(knn, perplexity, output,
     if (knn$k == 30L && perplexity == knn$k &&
         backend %in% c("cuda", "metal"))
         return(massive_tsne_direct_ids(knn$indices_path,
-            knn$n_vertices, knn$k, perplexity))
+            knn$n_vertices, knn$k, perplexity, knn$index_dtype))
     massive_tsne_affinities(knn, perplexity, output, memory_limit,
         n.cores = n.cores, sort_method = "bucketed")
 }

@@ -59,6 +59,15 @@ massive_matrix <- function(x, nrow = NULL, ncol = NULL,
 }
 
 massive_auto_materialize <- function(source) {
+    if (source$nrow > .Machine$integer.max ||
+        source$ncol > .Machine$integer.max) {
+        stop("Use file-backed storage for dimensions above R's matrix limit.",
+            call. = FALSE)
+    }
+    if (!requireNamespace("float", quietly = TRUE)) {
+        stop("The float package is required to materialize a float32 matrix.",
+            call. = FALSE)
+    }
     massive_read_rows_cpp(source, 1, as.integer(source$nrow),
         4 * source$nrow * source$ncol, float32 = TRUE)
 }

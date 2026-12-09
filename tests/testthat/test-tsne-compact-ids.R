@@ -232,6 +232,27 @@ resident_cpu_tsne_graph_fixture <- function(root, dims) {
         init = massive_matrix(coordinates, n, dims), n = n)
 }
 
+test_that("compact t-SNE preserves the width of a saved KNN graph", {
+    root <- tempfile("saved-tsne-width-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE), add = TRUE)
+    input <- resident_cpu_tsne_graph_fixture(root, 3L)
+    coordinates <- file.path(root, "init-2d.f32")
+    writeBin(rep(0, input$n * 2), coordinates, size = 4L, endian = "little")
+    init <- massive_matrix(coordinates, input$n, 2L)
+    for (backend in c("cuda", "metal")) {
+        compact <- massive_tsne_prepare_saved_knn(input$graph, 30L,
+            NULL, "1GB", 1L, backend)
+        expect_identical(compact$index_dtype, "uint64")
+        expect_equal(massive_tsne_graph_bytes(compact), input$n * 30 * 8)
+        expect_equal(massive_read_graph_edges(compact, 1, 1L)$to, 2:31)
+        expect_error(tsne(input$graph, perplexity = 30, backend = backend,
+            Y_init = init, storage = "file_backed",
+            output = file.path(root, "output.f32")),
+            "signed 32-bit rows and uint32 IDs")
+    }
+})
+
 test_that("public resident CPU t-SNE consumes a saved rank-30 graph", {
     root <- tempfile("public-resident-tsne-")
     dir.create(root)
