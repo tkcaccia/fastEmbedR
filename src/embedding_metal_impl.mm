@@ -995,15 +995,16 @@ void metal_parallel_for(const int n, const int n_threads, Function fn) {
   }
   std::vector<std::thread> workers;
   workers.reserve(static_cast<std::size_t>(n_threads - 1));
-  const int chunk = (n + n_threads - 1) / n_threads;
+  const auto chunk = 1 + (static_cast<std::int64_t>(n) - 1) / n_threads;
   for (int t = 1; t < n_threads; ++t) {
-    const int begin = t * chunk;
-    const int end = std::min(n, begin + chunk);
-    if (begin < end) {
-      workers.emplace_back([=, &fn]() { fn(begin, end, t); });
-    }
+    const auto first = t * chunk;
+    if (first >= n) break;
+    const auto end = std::min<std::int64_t>(n, first + chunk);
+    workers.emplace_back([=, &fn]() {
+      fn(static_cast<int>(first), static_cast<int>(end), t);
+    });
   }
-  fn(0, std::min(n, chunk), 0);
+  fn(0, static_cast<int>(std::min<std::int64_t>(n, chunk)), 0);
   for (auto& worker : workers) worker.join();
 }
 

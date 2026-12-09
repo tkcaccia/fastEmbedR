@@ -1,0 +1,44 @@
+test_that("t-SNE and UMAP check snapshot extent before hashing", {
+    root <- tempfile("checkpoint-extent-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    output <- file.path(root, "layout.f32")
+    tsne <- paste0(output, ".iter_1.state.f32")
+    umap <- paste0(output, ".epoch_1.f32")
+    tstate <- file.path(root, "tsne.rds")
+    ustate <- file.path(root, "umap.rds")
+    writeBin(as.raw(1:24), tsne)
+    writeBin(as.raw(1:8), umap)
+    hash <- "734dab3e63d116aa024d83918ae2d034"
+    saveRDS(list(signature = "controls", iteration = 1L, state_path = tsne,
+        state_identity = massive_checkpoint_file_identity(tsne),
+        state_md5 = hash, elapsed_seconds = 0), tstate)
+    saveRDS(list(signature = "controls", epoch = 1L, snapshot = umap,
+        snapshot_identity = massive_checkpoint_file_identity(umap),
+        snapshot_md5 = hash, positive = 0, negative = 0, edge_visits = 0),
+        ustate)
+    calls <- 0L
+    local_mocked_bindings(md5sum = function(...) {
+        calls <<- calls + 1L
+        hash
+    }, .package = "tools")
+
+    rows <- 2^32 + 1
+    test_tsne <- list(output = output, early_iter = 2L, normal_iter = 1L,
+        state_bytes = 3 * rows * 3 * 4)
+    test_umap <- list(output = output, n_epochs = 2L,
+        layout_bytes = rows * 3 * 4)
+    expect_error(massive_tsne_checkpoint_load(test_tsne, tstate, "controls"),
+        "checkpoint does not match")
+    expect_error(massive_umap_checkpoint_load(test_umap, ustate, "controls"),
+        "checkpoint does not match")
+    expect_identical(calls, 0L)
+
+    test_tsne$state_bytes <- 24
+    test_umap$layout_bytes <- 8
+    expect_identical(massive_tsne_checkpoint_load(test_tsne, tstate,
+        "controls")$iteration, 1L)
+    expect_identical(massive_umap_checkpoint_load(test_umap, ustate,
+        "controls")$epoch, 1L)
+    expect_identical(calls, 2L)
+})

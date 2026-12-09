@@ -493,11 +493,9 @@ massive_umap_checkpoint_load <- function(plan, sidecar, signature) {
         !valid_count(saved$negative) ||
         !valid_count(saved$edge_visits) ||
         !file.exists(saved$snapshot) ||
-        !identical(saved$snapshot_identity,
-            massive_checkpoint_file_identity(saved$snapshot)) ||
-        !identical(saved$snapshot_md5,
-            unname(tools::md5sum(saved$snapshot))) ||
-        file.info(saved$snapshot)$size != plan$layout_bytes) {
+        !massive_checkpoint_payload_matches(saved$snapshot,
+            saved$snapshot_identity, plan$layout_bytes,
+            saved$snapshot_md5)) {
         stop("UMAP checkpoint does not match inputs or controls.",
             call. = FALSE)
     }

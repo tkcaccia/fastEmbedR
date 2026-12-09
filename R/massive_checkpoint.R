@@ -8,6 +8,12 @@ massive_checkpoint_file_identity <- function(paths) {
         modified = as.numeric(details$mtime))
 }
 
+massive_checkpoint_payload_matches <- function(path, identity, bytes, hash) {
+    actual <- massive_checkpoint_file_identity(path)
+    identical(actual, identity) && isTRUE(actual$bytes == bytes) &&
+        identical(hash, unname(tools::md5sum(path)))
+}
+
 massive_checkpoint_input_files_identity <- function(paths) {
     files <- massive_checkpoint_file_identity(paths)
     changed <- file.info(files$paths)$ctime

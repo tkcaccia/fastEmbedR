@@ -361,11 +361,8 @@ massive_tsne_checkpoint_load <- function(plan, sidecar,
         !is.finite(saved$elapsed_seconds) ||
         saved$elapsed_seconds < 0 ||
         !file.exists(saved$state_path) ||
-        !identical(saved$state_identity,
-            massive_checkpoint_file_identity(saved$state_path)) ||
-        !identical(saved$state_md5,
-            unname(tools::md5sum(saved$state_path))) ||
-        file.info(saved$state_path)$size != plan$state_bytes) stop(
+        !massive_checkpoint_payload_matches(saved$state_path,
+            saved$state_identity, plan$state_bytes, saved$state_md5)) stop(
         "t-SNE checkpoint does not match inputs or controls.",
         call. = FALSE)
     snapshots <- normalizePath(Sys.glob(paste0(plan$output,
