@@ -171,6 +171,9 @@ use_cuda=$(normalize_switch "${FASTEMBEDR_USE_CUDA:-auto}" \
 use_nccl=$(normalize_switch "${FASTEMBEDR_USE_NCCL:-auto}" \
   FASTEMBEDR_USE_NCCL)
 require_cuda=${FASTEMBEDR_REQUIRE_CUDA:-${PACKAGE_REQUIRE_CUDA:-0}}
+use_packed_tsne=$(normalize_switch "${FASTEMBEDR_USE_PACKED_TSNE:-0}" \
+  FASTEMBEDR_USE_PACKED_TSNE)
+packed_tsne_rule=""
 diagnostic_only=${FASTEMBEDR_DIAGNOSTIC_ONLY:-0}
 
 r_binary="${R_HOME:+$R_HOME/bin/R}"
@@ -434,6 +437,12 @@ if [ "$use_nccl" = "1" ] && [ "$cuda_probe_ok" != "1" ]; then
   fatal "NCCL was required, but CUDA is unavailable."
 fi
 
+if [ "$use_packed_tsne" != "0" ] && {
+  [ "$os_name" != "Linux" ] || [ "$cuda_probe_ok" != "1" ];
+}; then
+  fatal "FASTEMBEDR_USE_PACKED_TSNE requires a Linux CUDA build."
+fi
+
 if [ "$cuda_probe_ok" = "1" ]; then
   cuda_enabled=1
   build_mode=cuda
@@ -467,6 +476,33 @@ if [ "$cuda_probe_ok" = "1" ]; then
   cppflags="$cppflags $cuda_cpp_flags $cuda_include_flags"
   libs="$libs $cuda_lib_flags $cuda_rpath_flags"
   libs="$libs -lcudart -lcufft -lcublas -lcusolver -lcurand"
+
+  if [ "$use_packed_tsne" != "0" ]; then
+    if ! command -v pkg-config >/dev/null 2>&1 ||
+       ! pkg-config --exists libcrypto; then
+      fatal "FASTEMBEDR_USE_PACKED_TSNE requires libcrypto development files."
+    fi
+    packed_crypto_flags=$(pkg-config --cflags libcrypto)
+    packed_crypto_libs=$(pkg-config --libs libcrypto)
+    packed_macro=-DFASTEMBEDR_HAS_PACKED_TSNE
+    cppflags="$cppflags $packed_macro $packed_crypto_flags"
+    cuda_include_flags="$cuda_include_flags $packed_macro $packed_crypto_flags"
+    libs="$libs $packed_crypto_libs"
+    packed_objects="pair_attraction_cuda pair_prefix_cuda pair_stage_cuda"
+    packed_objects="$packed_objects unary_prefix_cuda"
+    for object in $packed_objects; do
+      cuda_objects="$cuda_objects tsne_packed/$object.o"
+    done
+    packed_tsne_rule='
+embedding_cuda_kernels.o: $(wildcard tsne_packed/*.hpp) \
+  $(wildcard tsne_packed/*.cuh) $(wildcard tsne_packed/*.h)
+
+tsne_packed/%.o: tsne_packed/%.cu $(wildcard tsne_packed/*.hpp) \
+  $(wildcard tsne_packed/*.h)
+	$(NVCC) $(CUDA_NVCCFLAGS) -c $< -o $@
+'
+  fi
+
 
   if [ "$use_nccl" != "0" ]; then
     nccl_home=${NCCL_HOME:-$cuda_home}
@@ -611,6 +647,7 @@ fi
   if [ "$cuda_enabled" = "1" ]; then
     echo "NVCC = $nvcc"
     printf "%s" "$cuda_rule"
+    printf "%s" "$packed_tsne_rule"
   fi
   echo "OBJECTS = RcppExports.o tsne_neighbors.o embedding_utils.o massive_matrix.o fast_knn_umap.o graph_clustering.o graph_clustering_cuda_bridge.o graph_clustering_metal_bridge.o faissr_hnsw_bridge.o $graph_cuda_object $metal_objects embedding_cuda_bridge.o $cuda_objects"
 } > src/Makevars

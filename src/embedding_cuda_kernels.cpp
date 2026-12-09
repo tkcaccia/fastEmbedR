@@ -2109,7 +2109,7 @@ __global__ void silhouette_rows_kernel(const double* layout,
 __global__ void tsne_finalize_mean_kernel(const double* partial,
                                           double* stats,
                                           int n_blocks,
-                                          int n) {
+                                          std::uint64_t n) {
   extern __shared__ double shared[];
   double* sx = shared;
   double* sy = sx + blockDim.x;
@@ -2132,7 +2132,7 @@ __global__ void tsne_finalize_mean_kernel(const double* partial,
     __syncthreads();
   }
   if (tid == 0) {
-    const double dn = static_cast<double>(max(n, 1));
+    const double dn = static_cast<double>((n > 0 ? n : 1));
     stats[0] = sx[0] / dn;
     stats[1] = sy[0] / dn;
   }
@@ -2140,8 +2140,8 @@ __global__ void tsne_finalize_mean_kernel(const double* partial,
 
 __global__ void tsne_center_kernel(float* current,
                                    const double* stats,
-                                   int n) {
-  const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+                                   std::uint64_t n) {
+  const auto row = std::uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (row >= n) return;
   const std::size_t base = static_cast<std::size_t>(row) * 2u;
   current[base] -= static_cast<float>(stats[0]);
@@ -2253,7 +2253,7 @@ __global__ void opentsne_affinity_sparse_kernel(const int* indices,
 
 __global__ void opentsne_layout_stats_blocks_kernel(const float* current,
                                                     double* partial,
-                                                    int n) {
+                                                    std::uint64_t n) {
   extern __shared__ double shared[];
   double* min_x = shared;
   double* max_x = min_x + blockDim.x;
@@ -2390,10 +2390,10 @@ __global__ void opentsne_fft_scatter_kernel(const float* current,
                                             cufftComplex* mass_x,
                                             cufftComplex* mass_y,
                                             const double* stats,
-                                            int n,
+                                            std::uint64_t n,
                                             int grid_size,
                                             int fft_size) {
-  const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  const auto row = std::uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (row >= n) return;
   const std::size_t base = static_cast<std::size_t>(row) * 2u;
   const float x = current[base];
@@ -2484,7 +2484,7 @@ __global__ void opentsne_fft_sum_q_kernel(const cufftComplex* q_grid,
                                           const float* current,
                                           const double* stats,
                                           double* partial,
-                                          int n,
+                                          std::uint64_t n,
                                           int fft_size,
                                           int grid_size,
                                           float fft_scale) {
@@ -2534,16 +2534,18 @@ __global__ void opentsne_fft_repulsive_gradient_kernel(const float* current,
                                                        const cufftComplex* xq2_grid,
                                                        const cufftComplex* yq2_grid,
                                                        const double* stats,
-                                                       int n,
+                                                       std::uint64_t n,
                                                        int fft_size,
                                                        int grid_size,
-                                                       float fft_scale) {
-  const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+                                                       float fft_scale,
+                                            std::uint64_t normalization_n = 0) {
+  const auto row = std::uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (row >= n) return;
   const std::size_t base = static_cast<std::size_t>(row) * 2u;
   const float x = current[base], y = current[base + 1u];
   const auto gp = tsne_fft_grid_point(x, y, stats, grid_size);
-  const double sum_q = fmax(stats[2] - static_cast<double>(n), 1.0e-12);
+  const auto count = normalization_n ? normalization_n : n;
+  const double sum_q = fmax(stats[2] - static_cast<double>(count), 1.0e-12);
   const float inv_sum_q = static_cast<float>(1.0 / sum_q);
   const float q2 = fft_scale * bilinear_grid_complex_real(q2_grid, fft_size, grid_size, gp.x, gp.y);
   const float xq2 = fft_scale * bilinear_grid_complex_real(xq2_grid, fft_size, grid_size, gp.x, gp.y);
@@ -2699,7 +2701,7 @@ __global__ void opentsne_update_reduce_kernel(float* current,
                                               float* gains,
                                               float* update,
                                               double* partial,
-                                              int n,
+                                              std::uint64_t n,
                                               float learning_rate,
                                               float momentum,
                                               float min_gain,
@@ -2708,7 +2710,7 @@ __global__ void opentsne_update_reduce_kernel(float* current,
   double* sx = shared;
   double* sy = sx + blockDim.x;
   const int tid = static_cast<int>(threadIdx.x);
-  const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  const auto row = std::uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   double x_sum = 0.0;
   double y_sum = 0.0;
   if (row < n) {
@@ -7674,7 +7676,7 @@ struct TsneFft2dIteration {
   cufftHandle forward;
   cufftHandle inverse;
   cudaStream_t stream;
-  int n;
+  std::uint64_t n;
   int grid_size;
   int fft_size;
   int layout_blocks;
@@ -7734,6 +7736,7 @@ struct TsneFft2dIteration {
       partial, stats, point_blocks);
     if (check_launches && check_cuda(cudaGetLastError(),
         "opentsne_fft_finalize_sum_q_kernel launch")) return 1;
+    if (!gradient) return 0;  // Paired attraction interpolates by update tile.
     opentsne_fft_repulsive_gradient_kernel<<<point_blocks,
       threads, 0, stream>>>(
       current, gradient, q2, xq2, yq2, stats, n, fft_size, grid_size, scale);
@@ -8266,7 +8269,7 @@ extern "C" int fastembedr_massive_tsne_cuda_begin(void* raw) {
     const TsneFft2dIteration repulsion = {
       ctx->current, ctx->gradient, ctx->slab,
       ctx->partial, ctx->stats, ctx->forward, ctx->inverse,
-      ctx->stream, ctx->n, ctx->grid_size, ctx->fft_size,
+      ctx->stream, std::uint64_t(ctx->n), ctx->grid_size, ctx->fft_size,
       ctx->layout_blocks, ctx->point_blocks, ctx->fft_blocks, 256
     };
     status = repulsion.repulsion(true);
@@ -9617,7 +9620,7 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
   const TsneFft2dIteration repulsion = {
     d_current, d_grad, d_fft_slab,
     d_partial, d_stats, plan_forward, plan_inverse,
-    stream, n, grid_size, fft_size, layout_stat_blocks,
+    stream, std::uint64_t(n), grid_size, fft_size, layout_stat_blocks,
     point_blocks, fft_blocks, threads
   };
 
@@ -10347,3 +10350,7 @@ extern "C" int fastembedr_cuda_matrix_multiply(const double* left,
 }
 
 #include "wide-csr-cuda-diffusion.cuh"
+
+#ifdef FASTEMBEDR_HAS_PACKED_TSNE
+#include "tsne_packed/pair_fit_native.cuh"
+#endif

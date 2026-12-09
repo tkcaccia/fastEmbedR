@@ -90,6 +90,8 @@ massive_tsne_optimize <- function(graph, init, output,
 }
 
 massive_tsne_native_fit <- function(args, plan, saved, backend) {
+    if (!is.null(plan$packed_graph))
+        return(massive_tsne_optimize_cuda_packed_cpp(plan, saved, args[[5L]]))
     if (backend == "cuda") {
         args[[4L]] <- plan$graph_access
         previous_grid <- Sys.getenv("FASTEMBEDR_TSNE_FFT_GRID", NA_character_)
@@ -201,6 +203,8 @@ massive_tsne_result <- function(plan, graph, init, fit, saved) {
 }
 
 massive_tsne_cuda_resources <- function(resources, plan, fit) {
+    if (isTRUE(fit$packed_ids))
+        return(massive_tsne_packed_result(resources, fit))
     resources$graph_access <- plan$graph_access
     resources$graph_feeder <-
         if (length(plan$devices) > 1L) "concurrent_owner" else "serial"
@@ -542,6 +546,8 @@ massive_tsne_graph_access <- function(graph, backend,
     if (massive_tsne_is_direct(graph)) {
         if (!identical(graph_access, "auto") || !is.null(edge_chunk_capacity))
             stop("Compact t-SNE chooses its own graph access.", call. = FALSE)
+        if (!is.null(graph$packed_graph))
+            return(list(mode = "packed_direct", capacity = 262144L))
         return(massive_tsne_direct_access(graph, backend, memory_limit))
     }
     explicit_capacity <- !is.null(edge_chunk_capacity)
@@ -610,22 +616,35 @@ massive_tsne_optimize_plan <- function(graph, init, output,
         controls$parameters$graph_access <- access$mode
     if (backend == "metal")
         controls$parameters$edge_chunk_capacity <- access$capacity
-    resources <- massive_tsne_resource_plan(graph, init, path,
-        memory_limit, backend, selected, access$mode, access$capacity)
-    controls$parameters$fft_grid_size <- resources$fft_grid_size
-    controls$parameters$device_memory_limit <- resources$device_memory_limit
-    if (backend == "cuda") controls$parameters$host_cache_budget <-
-        resources$host_cache_budget
-    controls$parameters$graph_offset_dtype <- graph$offset_dtype
-    controls$parameters$graph_index_dtype <- graph$index_dtype
-    controls$parameters$graph_edge_positions <- as.double(graph$n_edges)
-    paths <- massive_tsne_plan_sources(graph, init)
+    resources <- if (is.null(graph$packed_graph))
+        massive_tsne_resource_plan(graph, init, path, memory_limit,
+            backend, selected, access$mode, access$capacity)
+    else massive_tsne_packed_resources(graph, init, path, memory_limit,
+        backend, selected, controls$workers)
+    controls$parameters <- massive_tsne_plan_parameters(
+        controls$parameters, resources, graph, backend)
+    paths <- c(massive_tsne_plan_sources(graph, init),
+        resources$packed_graph$path)
     c(list(output = path, source_paths = paths,
         source_identity = massive_checkpoint_input_files_identity(paths),
         n_vertices = graph$n_vertices, dimensions = init$ncol,
         devices = selected, gpu_identity = identity,
         backend = backend, graph_access = access$mode,
         edge_chunk_capacity = access$capacity), resources, controls)
+}
+
+massive_tsne_plan_parameters <- function(parameters, resources, graph,
+        backend) {
+    parameters$fft_grid_size <- resources$fft_grid_size
+    parameters$device_memory_limit <- resources$device_memory_limit
+    if (backend == "cuda")
+        parameters$host_cache_budget <- resources$host_cache_budget
+    parameters$graph_offset_dtype <- graph$offset_dtype
+    parameters$graph_index_dtype <- graph$index_dtype
+    parameters$graph_edge_positions <- as.double(graph$n_edges)
+    if (!is.null(resources$packed_graph))
+        parameters$packed_graph_sha256 <- resources$packed_graph$payload_sha256
+    parameters
 }
 
 massive_tsne_output_path <- function(output) {

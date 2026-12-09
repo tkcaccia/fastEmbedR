@@ -42,6 +42,11 @@
 #include "massive_umap_sampling.h"
 #include "csr_edge_tiles.h"
 #include "massive_tsne_cuda.h"
+#ifdef FASTEMBEDR_HAS_PACKED_TSNE
+#include "tsne_packed/pair_fit_native.hpp"
+#include "tsne_packed/pair_initializer.hpp"
+#include "tsne_packed/pair_direct_budget.hpp"
+#endif
 #include "louvain_objective.h"
 #include "float_matrix_common.h"
 #include "tsne_affinity_common.h"
@@ -8073,18 +8078,17 @@ int massive_tsne_cuda_download(void* context, bool multi, int field,
     context, field, first, rows, values);
 }
 
-void massive_tsne_cuda_write(void* context,
-                             const std::string& path,
-                             int n, int dims, int fields,
-                             bool multi) {
+template <typename Download>
+void massive_tsne_write_state(Download download, const std::string& path,
+                              std::uint64_t n, int dims, int fields) {
   constexpr int block_rows = 8192;
   std::vector<float> buffer(block_rows * dims);
   Float32Sink sink(path);
   for (int field = 0; field < fields; ++field) {
-    for (int first = 0; first < n;) {
-      const int rows = std::min(block_rows, n - first);
-      massive_tsne_cuda_check(massive_tsne_cuda_download(context,
-        multi, field, first, rows, buffer.data()));
+    for (std::uint64_t first = 0; first < n;) {
+      const auto rows = static_cast<int>(
+        std::min<std::uint64_t>(block_rows, n - first));
+      download(field, first, rows, buffer.data());
       for (int i = 0; i < rows * dims; ++i) {
         if (!std::isfinite(buffer[i]) ||
             (field == 2 && buffer[i] <= 0.0f)) {
@@ -8100,10 +8104,10 @@ void massive_tsne_cuda_write(void* context,
     checked_product(n, fields * dims), sizeof(float)));
 }
 
-void massive_tsne_cuda_load(void* context, FileMatrixSource& init,
-                            int n, int dims, int start_iter,
-                            const std::string& state_path,
-                            bool multi) {
+template <typename Upload>
+void massive_tsne_load_state(Upload upload, FileMatrixSource& init,
+                             std::uint64_t n, int dims, int start_iter,
+                             const std::string& state_path) {
   constexpr int block_rows = 8192;
   std::vector<float> buffer(block_rows * dims);
   const auto layout_bytes = checked_product(
@@ -8116,8 +8120,9 @@ void massive_tsne_cuda_load(void* context, FileMatrixSource& init,
     }
     std::ifstream input(state_path, std::ios::binary);
     for (int field = 0; field < 3; ++field) {
-      for (int first = 0; first < n;) {
-        const int rows = std::min(block_rows, n - first);
+      for (std::uint64_t first = 0; first < n;) {
+        const auto rows = static_cast<int>(
+          std::min<std::uint64_t>(block_rows, n - first));
         const auto bytes_read = static_cast<std::streamsize>(
           rows * dims * sizeof(float));
         input.read(reinterpret_cast<char*>(buffer.data()), bytes_read);
@@ -8129,16 +8134,16 @@ void massive_tsne_cuda_load(void* context, FileMatrixSource& init,
             Rcpp::stop("Massive CUDA t-SNE checkpoint is invalid.");
           }
         }
-        massive_tsne_cuda_check(massive_tsne_cuda_upload(context,
-          multi, field, first, rows, buffer.data()));
+        upload(field, first, rows, buffer.data());
         first += rows;
       }
     }
     return;
   }
   double sums[3] = {0.0, 0.0, 0.0};
-  for (int first = 0; first < n;) {
-    const int rows = std::min(block_rows, n - first);
+  for (std::uint64_t first = 0; first < n;) {
+    const auto rows = static_cast<int>(
+        std::min<std::uint64_t>(block_rows, n - first));
     init.read_rows(first, rows, buffer.data());
     for (int i = 0; i < rows; ++i) {
       for (int axis = 0; axis < dims; ++axis) {
@@ -8154,18 +8159,37 @@ void massive_tsne_cuda_load(void* context, FileMatrixSource& init,
   for (int axis = 0; axis < dims; ++axis) {
     means[axis] = static_cast<float>(sums[axis] / n);
   }
-  for (int first = 0; first < n;) {
-    const int rows = std::min(block_rows, n - first);
+  for (std::uint64_t first = 0; first < n;) {
+    const auto rows = static_cast<int>(
+        std::min<std::uint64_t>(block_rows, n - first));
     init.read_rows(first, rows, buffer.data());
     for (int i = 0; i < rows; ++i) {
       for (int axis = 0; axis < dims; ++axis) {
         buffer[dims * i + axis] -= means[axis];
       }
     }
-    massive_tsne_cuda_check(massive_tsne_cuda_upload(context,
-      multi, 0, first, rows, buffer.data()));
+    upload(0, first, rows, buffer.data());
     first += rows;
   }
+}
+
+void massive_tsne_cuda_write(void* context, const std::string& path,
+                             int n, int dims, int fields, bool multi) {
+  massive_tsne_write_state(
+    [&](int field, int first, int rows, float* data) {
+      massive_tsne_cuda_check(massive_tsne_cuda_download(context,
+        multi, field, first, rows, data));
+    }, path, n, dims, fields);
+}
+
+void massive_tsne_cuda_load(void* context, FileMatrixSource& init,
+                            int n, int dims, int start_iter,
+                            const std::string& state_path, bool multi) {
+  massive_tsne_load_state(
+    [&](int field, int first, int rows, const float* data) {
+      massive_tsne_cuda_check(massive_tsne_cuda_upload(context,
+        multi, field, first, rows, data));
+    }, init, n, dims, start_iter, state_path);
 }
 
 #ifdef FASTEMBEDR_HAS_NCCL
@@ -8323,6 +8347,169 @@ class TsneSymmetricCsr {
 
 }  // namespace
 #endif
+
+// [[Rcpp::export]]
+bool massive_tsne_packed_cuda_available_cpp() {
+#ifdef FASTEMBEDR_HAS_PACKED_TSNE
+  return true;
+#else
+  return false;
+#endif
+}
+
+// [[Rcpp::export]]
+List massive_tsne_optimize_cuda_packed_cpp(List plan, List saved,
+                                           std::string init_path) {
+#ifndef FASTEMBEDR_HAS_PACKED_TSNE
+  Rcpp::stop("Packed t-SNE requires a Linux CUDA build with libcrypto.");
+#else
+  require_little_endian();
+  const List artifact = plan["packed_graph"];
+  const List parameters = plan["parameters"];
+  const Rcpp::IntegerVector devices = plan["devices"];
+  const auto n = whole_number(Rcpp::as<double>(plan["n_vertices"]), "row count");
+  const auto ram = whole_number(Rcpp::as<double>(plan["packed_ram_cap"]),
+                                "host cap");
+  const auto vram = whole_number(Rcpp::as<double>(plan["device_memory_limit"]),
+                                 "device cap");
+  const int workers = Rcpp::as<int>(plan["workers"]);
+  const int early = Rcpp::as<int>(plan["early_iter"]);
+  const int normal = Rcpp::as<int>(plan["normal_iter"]);
+  const int start = Rcpp::as<int>(saved["iteration"]);
+  const int every = Rcpp::as<int>(saved["every"]);
+  const SEXP progress = saved["progress"];
+  if (n <= 30 || devices.size() != 1 || devices[0] < 0 ||
+      Rcpp::as<int>(plan["dimensions"]) != 2 || early < 0 || normal < 0 ||
+      normal > INT_MAX - early || early + normal == 0 ||
+      start < 0 || start > early + normal || every < 0 ||
+      (every == 0 && start > 0) ||
+      (every > 0 && progress == R_NilValue) ||
+      workers < int(pairtiles::direct_read_workers) + 1)
+    Rcpp::stop("Invalid packed CUDA t-SNE plan.");
+
+  const auto graph = Rcpp::as<std::string>(artifact["path"]);
+  const auto output = Rcpp::as<std::string>(plan["output"]);
+  const auto start_time = std::chrono::steady_clock::now();
+  const auto elapsed = [&] {
+    return std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - start_time).count();
+  };
+  const auto grid = Rcpp::as<int>(plan["fft_grid_size"]);
+  pairtiles::File packed(graph);
+  pairtiles::Header header{};
+  packed.read(&header, sizeof(header));
+  if (header.signature != pairtiles::packed_magic || header.n != n ||
+      header.k != 30 || header.edges != checked_product(n, 30) ||
+      pairtiles::hex(header.source_sha) !=
+        Rcpp::as<std::string>(artifact["source_sha256"]) ||
+      pairtiles::hex(header.payload_sha) !=
+        Rcpp::as<std::string>(artifact["payload_sha256"]))
+    Rcpp::stop("Packed CUDA t-SNE graph or receipt does not match.");
+  if (std::filesystem::exists(output) ||
+      std::filesystem::exists(output + ".part"))
+    Rcpp::stop("Packed CUDA t-SNE output already exists.");
+
+  struct RestoreDevice {
+    int id;
+    ~RestoreDevice() { fastembedr_massive_cuda_select_device(id); }
+  } restore{Rcpp::as<int>(massive_cuda_memory_cpp()["device"])};
+  const auto checked_initializer = start == 0
+    ? pairtiles::inspect_init(init_path, n) : pairtiles::Initialization{};
+  constexpr std::uint64_t chunk = 262144;
+  pairtiles::NativeFit fit(graph, header, grid, chunk, ram, vram,
+    devices[0], false, true, true, true,
+    pairtiles::MomentPlacement::device_prefix, 0, true);
+  const auto upload = [&](int field, std::uint64_t from, int rows,
+                           const float* value) {
+    fit.upload(field, from, rows, value);
+  };
+  const auto download = [&](int field, std::uint64_t from, int rows,
+                             float* value) {
+    fit.download(field, from, rows, value);
+  };
+  if (start == 0) {
+    pairtiles::load_initial(fit, init_path, n, checked_initializer);
+  } else {
+    FileMatrixSource init(init_path, "f32", "stream", double(n), 2);
+    massive_tsne_load_state(upload, init, n, 2, start,
+      Rcpp::as<std::string>(saved["state_path"]));
+  }
+  const auto prepared = elapsed();
+  const float early_exag = Rcpp::as<float>(parameters["early_exaggeration"]);
+  const float normal_exag = Rcpp::as<float>(parameters["exaggeration"]);
+  const float initial_momentum = Rcpp::as<float>(parameters["initial_momentum"]);
+  const float final_momentum = Rcpp::as<float>(parameters["final_momentum"]);
+  const float min_gain = Rcpp::as<float>(parameters["min_gain"]);
+  const float max_step = Rcpp::as<float>(parameters["max_step_norm"]);
+  const bool auto_rate = Rcpp::as<bool>(plan["learning_rate_auto"]);
+  const float learning_rate = Rcpp::as<float>(plan["learning_rate"]);
+  double fft = 0, attraction = 0, update = 0;
+  double visits = 0, reads = 0, gradients = 0, moments = 0;
+  const int total = early + normal;
+  int next_percent = 10;
+  for (int iter = start; iter < total; ++iter) {
+    Rcpp::checkUserInterrupt();
+    const bool is_early = iter < early;
+    const float exag = is_early ? early_exag : normal_exag;
+    const float rate = auto_rate ? static_cast<float>(double(n) / exag) :
+      learning_rate;
+    const float momentum = is_early ? initial_momentum : final_momentum;
+    const auto step = fit.step(exag, rate, momentum, min_gain, max_step);
+    fft += step.fft;
+    attraction += step.attraction;
+    update += step.update;
+    visits += double(step.traffic[0]);
+    reads += double(step.direct_traffic[1]);
+    gradients += double(step.traffic[4]);
+    moments += double(step.moment_h2d_bytes) + double(step.moment_d2h_bytes);
+    if (every > 0 && ((iter + 1) % every == 0 || iter + 1 == total)) {
+      const auto snapshot = output + ".iter_" +
+        std::to_string(iter + 1) + ".state.f32";
+      massive_tsne_write_state(download, snapshot, n, 2, 3);
+      Rcpp::Function callback(progress);
+      callback(iter + 1, snapshot, elapsed());
+    }
+    report_graph_progress("Packed CUDA t-SNE iterations", iter + 1,
+                          total, next_percent);
+  }
+  const auto expected = double(header.edges) * (total - start);
+  if (visits != expected)
+    Rcpp::stop("Packed CUDA t-SNE missed graph edges.");
+  const auto output_start = elapsed();
+  massive_tsne_write_state(download, output, n, 2, 1);
+  const auto output_seconds = elapsed() - output_start;
+  const auto& placed = fit.plan();
+  return List::create(
+    Rcpp::Named("backend_used") = "native_cuda_fft_compact_knn_ids",
+    Rcpp::Named("repulsion") = "fft_grid_cuda_cufft",
+    Rcpp::Named("packed_ids") = true,
+    Rcpp::Named("fft_grid_size") = grid,
+    Rcpp::Named("iterations") = total,
+    Rcpp::Named("resumed_from_iteration") = start,
+    Rcpp::Named("per_device_attraction_edges") = visits,
+    Rcpp::Named("per_device_expected_edges") = expected,
+    Rcpp::Named("packed_prepare_seconds") = prepared,
+    Rcpp::Named("initializer_cache_release_advised_bytes") =
+      double(checked_initializer.advised_bytes),
+    Rcpp::Named("packed_graph_bytes") = double(packed.info().st_size),
+    Rcpp::Named("packed_graph_physical_read_bytes") = reads,
+    Rcpp::Named("packed_owner_tiles") = double(placed.owner_tiles),
+    Rcpp::Named("gradient_download_bytes") = gradients,
+    Rcpp::Named("state_transfer_bytes") = moments,
+    Rcpp::Named("optimizer_state_device_prefix_rows") =
+      double(placed.device_moment_rows),
+    Rcpp::Named("admitted_ram_bytes") = double(placed.host_total),
+    Rcpp::Named("admitted_vram_bytes") = double(placed.device_total),
+    Rcpp::Named("effective_cpu_workers") =
+      int(pairtiles::direct_read_workers) + 1,
+    Rcpp::Named("stage_seconds") = List::create(
+      Rcpp::Named("fft") = fft,
+      Rcpp::Named("attraction_sync") = attraction,
+      Rcpp::Named("update_sync") = update,
+      Rcpp::Named("output_write") = output_seconds),
+    Rcpp::Named("elapsed_seconds") = elapsed());
+#endif
+}
 
 // [[Rcpp::export]]
 List massive_tsne_optimize_cuda_cpp(

@@ -1,5 +1,9 @@
 # fastEmbedR 0.1
 
+* Add an opt-in Linux CUDA build for file-backed 2D t-SNE with an audited,
+  losslessly packed rank-30 graph. The optimizer keeps the FP32 layout on
+  the GPU and groups gradient tiles within the RAM and VRAM limits.
+
 * Stream saved rank-30 t-SNE graph IDs ahead of the single CUDA device
   with `fastEmbedR.experimental_cuda_tsne_id_prefetch`. The optional
   `fastEmbedR.experimental_cuda_tsne_id_prefetch_workers` sets one to

@@ -99,6 +99,14 @@ and link test during configuration. Installation fails if the
 test fails; it cannot produce a CPU fallback build. Verify that the installed
 faissR build provides its CUDA backend before running a CUDA matrix workflow.
 
+Set `FASTEMBEDR_USE_PACKED_TSNE=1` alongside the strict CUDA settings to
+build the optional packed-graph t-SNE route on Linux. Install the system
+`libcrypto` development files and `pkg-config` before configuring. The
+route uses one CUDA device, a verified packed rank-30 graph, a file-backed
+2D initializer, at least three CPU workers, and explicit RAM and VRAM caps.
+The benchmark recipe and graph preparation tools are in the
+[fastEmbedR companion repository](https://github.com/tkcaccia/fastEmbedR-extra).
+
 To enable the optional RAFT TSVD branch of CUDA PCA, also set:
 
 ```sh

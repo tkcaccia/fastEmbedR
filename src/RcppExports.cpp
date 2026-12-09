@@ -3059,6 +3059,29 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// massive_tsne_packed_cuda_available_cpp
+bool massive_tsne_packed_cuda_available_cpp();
+RcppExport SEXP _fastEmbedR_massive_tsne_packed_cuda_available_cpp() {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    rcpp_result_gen = Rcpp::wrap(massive_tsne_packed_cuda_available_cpp());
+    return rcpp_result_gen;
+END_RCPP
+}
+// massive_tsne_optimize_cuda_packed_cpp
+List massive_tsne_optimize_cuda_packed_cpp(List plan, List saved, std::string init_path);
+RcppExport SEXP _fastEmbedR_massive_tsne_optimize_cuda_packed_cpp(SEXP planSEXP, SEXP savedSEXP, SEXP init_pathSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< List >::type plan(planSEXP);
+    Rcpp::traits::input_parameter< List >::type saved(savedSEXP);
+    Rcpp::traits::input_parameter< std::string >::type init_path(init_pathSEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_tsne_optimize_cuda_packed_cpp(plan, saved, init_path));
+    return rcpp_result_gen;
+END_RCPP
+}
 // massive_tsne_optimize_cuda_cpp
 List massive_tsne_optimize_cuda_cpp(std::string offsets_path, std::string indices_path, std::string weights_path, std::string access, std::string init_path, std::string output_path, int n, int dims, int early_iter, int normal_iter, double early_exaggeration, double exaggeration, double learning_rate, bool learning_rate_auto, double initial_momentum, double final_momentum, double min_gain, double max_step_norm, int start_iter, std::string state_path, int checkpoint_every, SEXP checkpoint_callback, int edge_capacity, Rcpp::IntegerVector devices, double graph_cache_budget, double host_cache_budget, int validation_workers);
 RcppExport SEXP _fastEmbedR_massive_tsne_optimize_cuda_cpp(SEXP offsets_pathSEXP, SEXP indices_pathSEXP, SEXP weights_pathSEXP, SEXP accessSEXP, SEXP init_pathSEXP, SEXP output_pathSEXP, SEXP nSEXP, SEXP dimsSEXP, SEXP early_iterSEXP, SEXP normal_iterSEXP, SEXP early_exaggerationSEXP, SEXP exaggerationSEXP, SEXP learning_rateSEXP, SEXP learning_rate_autoSEXP, SEXP initial_momentumSEXP, SEXP final_momentumSEXP, SEXP min_gainSEXP, SEXP max_step_normSEXP, SEXP start_iterSEXP, SEXP state_pathSEXP, SEXP checkpoint_everySEXP, SEXP checkpoint_callbackSEXP, SEXP edge_capacitySEXP, SEXP devicesSEXP, SEXP graph_cache_budgetSEXP, SEXP host_cache_budgetSEXP, SEXP validation_workersSEXP) {
@@ -3797,6 +3820,8 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_massive_umap_optimize_metal_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_optimize_metal_cpp, 24},
     {"_fastEmbedR_massive_nccl_available_cpp", (DL_FUNC) &_fastEmbedR_massive_nccl_available_cpp, 0},
     {"_fastEmbedR_massive_umap_optimize_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_optimize_cuda_cpp, 25},
+    {"_fastEmbedR_massive_tsne_packed_cuda_available_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_packed_cuda_available_cpp, 0},
+    {"_fastEmbedR_massive_tsne_optimize_cuda_packed_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_optimize_cuda_packed_cpp, 3},
     {"_fastEmbedR_massive_tsne_optimize_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_optimize_cuda_cpp, 27},
     {"_fastEmbedR_massive_read_compact_tsne_edges_cpp", (DL_FUNC) &_fastEmbedR_massive_read_compact_tsne_edges_cpp, 5},
     {"_fastEmbedR_massive_read_graph_edges_cpp", (DL_FUNC) &_fastEmbedR_massive_read_graph_edges_cpp, 9},
