@@ -46,6 +46,10 @@
 #include "float_matrix_common.h"
 #include "tsne_affinity_common.h"
 #include "tsne_compact_ids.h"
+#ifdef FASTEMBEDR_HAS_CUDA
+#include "tsne_id_prefetch.h"
+#include "tsne_positioned_file.h"
+#endif
 #include "umap_membership.h"
 #include "umap_optimizer_common.h"
 #include "umap_csr_cache.h"
@@ -1004,12 +1008,12 @@ class GraphFile {
  private:
   void check_range(std::uint64_t offset, std::uint64_t bytes) const {
     if (offset > size_ || bytes > size_ - offset)
-      Rcpp::stop("Massive graph read exceeds file size.");
+      throw std::out_of_range("Massive graph read exceeds file size.");
     if (offset > static_cast<std::uint64_t>(
           std::numeric_limits<std::streamoff>::max()) ||
         bytes > static_cast<std::uint64_t>(
           std::numeric_limits<std::streamsize>::max()))
-      Rcpp::stop("Massive graph offset exceeds stream limits.");
+      throw std::out_of_range("Massive graph offset exceeds stream limits.");
   }
 
   void read_stream(std::uint64_t offset, std::uint64_t bytes, void* target) {
@@ -1017,7 +1021,8 @@ class GraphFile {
     stream_.seekg(static_cast<std::streamoff>(offset));
     stream_.read(static_cast<char*>(target),
                  static_cast<std::streamsize>(bytes));
-    if (!stream_) Rcpp::stop("Massive graph read was incomplete.");
+    if (!stream_)
+      throw std::runtime_error("Massive graph read was incomplete.");
   }
 
   std::ifstream stream_;
@@ -8383,14 +8388,42 @@ List massive_tsne_optimize_cuda_cpp(
   const auto compact_edges = checked_product(n, kTsneCompactDegree);
   std::unique_ptr<CsrGraphSource> graph;
   std::unique_ptr<GraphFile> compact;
+  std::unique_ptr<TsnePositionedFile> positioned_ids;
+  int cached_rows = 0;
+  unsigned io_workers = 0;
   if (direct) {
     if (multi || dims != 2 || n <= kTsneCompactDegree ||
         validation_workers < 1 ||
         edge_capacity < kTsneCompactDegree ||
         !std::isfinite(graph_cache_budget) || graph_cache_budget < 0)
       Rcpp::stop("Invalid CUDA compact-ID t-SNE plan.");
-    compact = std::make_unique<GraphFile>(indices_path, 4 * compact_edges,
-      access);
+    constexpr auto row_bytes = 4 * kTsneCompactDegree;
+    cached_rows = static_cast<int>(std::min<double>(n,
+      std::floor(graph_cache_budget / row_bytes)));
+    const auto prefetch_option = Rf_GetOption1(
+      Rf_install("fastEmbedR.experimental_cuda_tsne_id_prefetch"));
+    if (access == "stream" && cached_rows < n && validation_workers > 1 &&
+        Rf_isLogical(prefetch_option) && Rf_xlength(prefetch_option) == 1 &&
+        LOGICAL(prefetch_option)[0] == TRUE) {
+      io_workers = static_cast<unsigned>(std::min(3, validation_workers - 1));
+      const auto requested = Rf_GetOption1(
+        Rf_install("fastEmbedR.experimental_cuda_tsne_id_prefetch_workers"));
+      if (!Rf_isNull(requested)) {
+        if ((!Rf_isInteger(requested) && !Rf_isReal(requested)) ||
+            Rf_xlength(requested) != 1)
+          Rcpp::stop("CUDA t-SNE prefetch workers must be a single integer.");
+        const double count = Rf_asReal(requested);
+        if (!std::isfinite(count) || count != std::floor(count) ||
+            count < 1 || count > io_workers)
+          Rcpp::stop("CUDA t-SNE prefetch exceeds the available workers.");
+        io_workers = static_cast<unsigned>(count);
+      }
+      positioned_ids = std::make_unique<TsnePositionedFile>(
+        indices_path, 4 * compact_edges);
+    } else {
+      compact = std::make_unique<GraphFile>(
+        indices_path, 4 * compact_edges, access);
+    }
   } else {
     graph = std::make_unique<CsrGraphSource>(
       offsets_path, indices_path, weights_path, n, access);
@@ -8450,13 +8483,12 @@ List massive_tsne_optimize_cuda_cpp(
 #endif
   const auto started = std::chrono::steady_clock::now();
   const auto graph_edges = direct ? compact_edges : graph->edges();
-  int cached_rows = 0;
   constexpr int validation_rows = 65536;
   double compact_prepare_seconds = 0.0;
   double graph_upload_bytes = 0.0;
   if (direct) {
-    cached_rows = static_cast<int>(std::min<double>(n,
-      std::floor(graph_cache_budget / (4 * kTsneCompactDegree))));
+    std::vector<unsigned char> validation_buffer(positioned_ids ?
+      std::min(n, validation_rows) * kTsneCompactDegree * 4 : 0);
     massive_tsne_cuda_check(fastembedr_massive_tsne_cuda_ids_prepare(
       context.get(), cached_rows));
     for (int first = 0; first < n;) {
@@ -8464,7 +8496,13 @@ List massive_tsne_optimize_cuda_cpp(
       const auto rows = std::min(validation_rows, end - first);
       const auto pos = std::uint64_t(first) * kTsneCompactDegree;
       const auto bytes = std::uint64_t(rows) * kTsneCompactDegree * 4;
-      const auto* ids = compact->read(4 * pos, bytes);
+      const unsigned char* ids = nullptr;
+      if (positioned_ids) {
+        positioned_ids->read_at(4 * pos, bytes, validation_buffer.data());
+        ids = validation_buffer.data();
+      } else {
+        ids = compact->read(4 * pos, bytes);
+      }
       std::atomic<bool> valid{true};
       parallel_rows(rows, validation_workers,
         [&](std::uint64_t begin, std::uint64_t end, int) {
@@ -8484,6 +8522,14 @@ List massive_tsne_optimize_cuda_cpp(
     compact_prepare_seconds = std::chrono::duration<double>(
       std::chrono::steady_clock::now() - started).count();
   }
+  std::unique_ptr<TsneIdPrefetch> prefetch;
+  if (positioned_ids) {
+    prefetch = std::make_unique<TsneIdPrefetch>([&](const TsneIdRead& read) {
+      positioned_ids->read_at(read.offset, read.bytes, read.pointer);
+    }, io_workers);
+  }
+  double compact_read_wait = 0.0, compact_slot_wait = 0.0;
+  double compact_stream_bytes = 0.0;
   constexpr double cache_bytes_per_edge = 12;
   const bool cache_fits_budget = graph_cache_budget < 0 ||
     graph_edges <= graph_cache_budget / cache_bytes_per_edge;
@@ -8583,16 +8629,49 @@ List massive_tsne_optimize_cuda_cpp(
     if (direct) {
       const auto began = std::chrono::steady_clock::now();
       const auto streamed_rows = edge_capacity / kTsneCompactDegree;
+      constexpr auto row_bytes = 4 * kTsneCompactDegree;
+      int next_read = cached_rows;
+      const auto queue_read = [&](unsigned slot, int ahead) {
+        if (next_read == n) return;
+        const auto rows = std::min(streamed_rows, n - next_read);
+        void* host = nullptr;
+        const auto wait = std::chrono::steady_clock::now();
+        massive_tsne_cuda_check(fastembedr_massive_tsne_cuda_ids_host_slot(
+          context.get(), ahead, &host));
+        compact_slot_wait += std::chrono::duration<double>(
+          std::chrono::steady_clock::now() - wait).count();
+        prefetch->submit({std::uint64_t(next_read) * row_bytes,
+          std::uint64_t(rows) * row_bytes, host, slot});
+        next_read += rows;
+      };
+      if (prefetch) {
+        queue_read(0, 0);
+        queue_read(1, 1);
+      }
+      unsigned slot = 0;
       for (int first = 0; first < n;) {
         const bool cached = first < cached_rows;
         const int rows = cached ? std::min(1048576, cached_rows - first) :
           std::min(streamed_rows, n - first);
-        const auto bytes = std::uint64_t(rows) * kTsneCompactDegree * 4;
-        const auto* ids = cached ? nullptr : compact->read(
-          std::uint64_t(first) * kTsneCompactDegree * 4, bytes);
+        const auto bytes = std::uint64_t(rows) * row_bytes;
+        const void* ids = nullptr;
+        if (!cached) {
+          const auto wait = std::chrono::steady_clock::now();
+          ids = prefetch ? prefetch->take(slot) :
+            compact->read(std::uint64_t(first) * row_bytes, bytes);
+          compact_read_wait += std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - wait).count();
+        }
         massive_tsne_cuda_check(fastembedr_massive_tsne_cuda_ids_attract(
           context.get(), first, rows, ids, phase_exag));
-        if (!cached) graph_upload_bytes += bytes;
+        if (!cached) {
+          graph_upload_bytes += bytes;
+          compact_stream_bytes += bytes;
+          if (prefetch) {
+            queue_read(slot, 1);
+            slot = 1 - slot;
+          }
+        }
         attraction_edges[0] += static_cast<double>(rows) * kTsneCompactDegree;
         first += rows;
         Rcpp::checkUserInterrupt();
@@ -8797,6 +8876,18 @@ List massive_tsne_optimize_cuda_cpp(
     Rcpp::Named("compact_ids") = direct,
     Rcpp::Named("compact_cached_rows") = cached_rows,
     Rcpp::Named("compact_prepare_seconds") = compact_prepare_seconds,
+    Rcpp::Named("compact_graph_io") = List::create(
+      Rcpp::Named("prefetch") = prefetch != nullptr,
+      Rcpp::Named("streamed_bytes") = compact_stream_bytes,
+      Rcpp::Named("workers") = io_workers,
+      Rcpp::Named("read_requests") = prefetch ?
+        double(prefetch->requests()) : 0.0,
+      Rcpp::Named("max_in_flight") = prefetch ?
+        double(prefetch->max_in_flight()) : 0.0,
+      Rcpp::Named("read_wait_seconds") = compact_read_wait,
+      Rcpp::Named("read_seconds") = prefetch ?
+        prefetch->read_seconds() : compact_read_wait,
+      Rcpp::Named("host_slot_wait_seconds") = compact_slot_wait),
     Rcpp::Named("cached_csr_edges") = static_cast<double>(csr_uploaded),
     Rcpp::Named("symmetric_csr") = symmetric != nullptr,
     Rcpp::Named("host_graph_cache_bytes") =

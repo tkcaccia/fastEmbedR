@@ -1,5 +1,11 @@
 # fastEmbedR 0.1
 
+* Stream saved rank-30 t-SNE graph IDs ahead of the single CUDA device
+  with `fastEmbedR.experimental_cuda_tsne_id_prefetch`. The optional
+  `fastEmbedR.experimental_cuda_tsne_id_prefetch_workers` sets one to
+  three readers within the caller's `n.cores` allowance. Fit metadata
+  reports streamed bytes, read requests, and wait times.
+
 * Eligible automatic file-backed GPU KNN calls now use faissR's
   direct-file CUDA CAGRA routing or Metal tiled NN-descent. Results
   identify the CUDA route or the Metal builder and report its stage timings.

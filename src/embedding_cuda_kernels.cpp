@@ -8123,6 +8123,22 @@ extern "C" int fastembedr_massive_tsne_cuda_ids_upload(
     check_cuda(cudaStreamSynchronize(ctx.stream), "CUDA compact cache ready");
 }
 
+extern "C" int fastembedr_massive_tsne_cuda_ids_host_slot(
+    void* raw, int ahead, void** output) {
+  auto& ctx = *static_cast<MassiveTsneCudaContext*>(raw);
+  if (ahead < 0 || ahead > 1 || !output || !ctx.compact_transfer) {
+    set_embedding_error("Invalid CUDA compact t-SNE host slot");
+    return 1;
+  }
+  const auto index = (ctx.compact_slot + ahead) % ctx.compact_uploads.size();
+  auto& slot = ctx.compact_uploads[index];
+  // ready fences the host write; done fences the device allocation.
+  if (slot.used && check_cuda(cudaEventSynchronize(slot.ready),
+        "CUDA compact t-SNE host slot ready")) return 1;
+  *output = slot.host;
+  return 0;
+}
+
 extern "C" int fastembedr_massive_tsne_cuda_ids_attract(
     void* raw, int first, int rows, const void* ids, float exaggeration) {
   auto& ctx = *static_cast<MassiveTsneCudaContext*>(raw);
@@ -8142,7 +8158,7 @@ extern "C" int fastembedr_massive_tsne_cuda_ids_attract(
     if (slot->used && check_cuda(cudaEventSynchronize(slot->done),
           "CUDA compact t-SNE reuse slot")) return 1;
     const auto bytes = std::size_t(rows) * kTsneCompactDegree * sizeof(int);
-    std::memcpy(slot->host, ids, bytes);
+    if (slot->host != ids) std::memcpy(slot->host, ids, bytes);
     if (check_cuda(cudaMemcpyAsync(targets, slot->host, bytes,
           cudaMemcpyHostToDevice, ctx.compact_transfer), "CUDA compact IDs") ||
         check_cuda(cudaEventRecord(slot->ready, ctx.compact_transfer),

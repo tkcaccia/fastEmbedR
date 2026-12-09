@@ -232,6 +232,7 @@ massive_tsne_cuda_resources <- function(resources, plan, fit) {
         resources$graph_feeder <- "compact_ids_device_and_host"
         resources$compact_cached_rows <- fit$compact_cached_rows
         resources$compact_prepare_seconds <- fit$compact_prepare_seconds
+        resources$compact_graph_io <- fit$compact_graph_io
         resources$graph_upload_payload_bytes <- fit$graph_upload_payload_bytes
         resources$pinned_batch_bytes <- 8 * plan$edge_capacity
     }
@@ -697,6 +698,9 @@ massive_tsne_cuda_buffers <- function(graph, dimensions, grid, access,
     host_per_edge <- per_edge * feeders + if (direct) 8 else 0
     mapped <- if (access == "mmap") massive_tsne_graph_bytes(graph) else 0
     fixed_ram <- 64 * 1024^2 + mapped
+    if (direct && access == "stream" && isTRUE(getOption(
+        "fastEmbedR.experimental_cuda_tsne_id_prefetch")))
+        fixed_ram <- fixed_ram + 24 * 1024^2
     fft_bytes <- if (dimensions == 3L)
         2 * (2 * grid)^3 * 8 else 9 * (2 * grid)^2 * 8
     row_bytes <- dimensions * 16 + if (dimensions == 3L) 8 else 0
