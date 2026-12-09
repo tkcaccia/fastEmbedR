@@ -47,11 +47,11 @@ FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
 
 extern "C" {
 void* fastembedr_massive_umap_metal_create(const float* init,
-    int vertices, int dimensions, int epochs, int negatives,
+    std::uint64_t vertices, int dimensions, int epochs, int negatives,
     double learning_rate, double a, double b, double repulsion,
-    int seed);
+    int seed, std::uint32_t endpoint_bytes = 0);
 std::uint64_t fastembedr_massive_umap_metal_step(void* context,
-    const int* heads, const int* tails, const int* negative_counts,
+    const void* heads, const void* tails, const int* negative_counts,
     const std::uint64_t* edge_ordinals, int count, int epoch);
 void fastembedr_massive_umap_metal_download(void* context,
     float* output);

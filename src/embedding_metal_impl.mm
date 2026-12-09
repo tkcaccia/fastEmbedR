@@ -40,6 +40,7 @@
 #include <vector>
 #include "csr_edge_tiles.h"
 #include "massive_umap_metal.h"
+#include "massive_umap_metal_index.h"
 
 using Rcpp::IntegerMatrix;
 using Rcpp::IntegerVector;
@@ -248,6 +249,8 @@ struct MetalEmbeddingState {
   id<MTLComputePipelineState> massive_umap_batch_3d_pipeline;
   id<MTLComputePipelineState> massive_umap_snapshot_pipeline;
   id<MTLComputePipelineState> massive_umap_apply_pipeline;
+  id<MTLComputePipelineState> massive_umap_snapshot_wide[2];
+  id<MTLComputePipelineState> massive_umap_apply_wide[2];
   id<MTLComputePipelineState> embed_atomic_3d_pipeline;
   id<MTLComputePipelineState> embed_clean_atomic_3d_pipeline;
   id<MTLComputePipelineState> refine_prepare_pipeline;
@@ -1993,25 +1996,51 @@ kernel void massive_umap_batch_3d(
   completed[gid] = done;
 }
 
-kernel void massive_umap_batch_snapshot(
-  device const int* layout [[buffer(0)]],
-  device atomic_int* delta [[buffer(1)]],
-  device const int* heads [[buffer(2)]],
-  device const int* tails [[buffer(3)]],
-  device const int* negative_counts [[buffer(4)]],
-  device const uint* edge_ordinals [[buffer(5)]],
-  device uint* completed [[buffer(6)]],
-  constant EmbedParams& p [[buffer(7)]],
-  constant uint& epoch [[buffer(8)]],
-  constant uint& count [[buffer(9)]],
-  constant uint& dimensions [[buffer(10)]],
-  uint gid [[thread_position_in_grid]]
-) {
+uint umap_snapshot_negative(uint rows, uint seed, uint epoch,
+    uint low, uint high, uint sample) {
+  return deterministic_edge_vertex(rows, seed, epoch, low, high, sample);
+}
+
+ulong umap_snapshot_mix(ulong x) {
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ul;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebul;
+  return x ^ (x >> 31);
+}
+
+ulong umap_snapshot_negative(ulong rows, uint seed, uint epoch,
+    uint low, uint high, uint sample) {
+  if (rows <= ulong(0xffffffffu)) {
+    return umap_snapshot_negative(uint(rows), seed, epoch, low, high, sample);
+  }
+  const ulong ordinal = (ulong(high) << 32) | low;
+  const ulong run = (ulong(seed) << 32) | epoch;
+  ulong counter = umap_snapshot_mix(ordinal) ^ umap_snapshot_mix(run) ^
+    umap_snapshot_mix(ulong(sample) + 0xd1b54a32d192ed03ul);
+  const ulong threshold = (ulong(0) - rows) % rows;
+  ulong draw = umap_snapshot_mix(counter);
+  while (draw < threshold) {
+    counter += 0x9e3779b97f4a7c15ul;
+    draw = umap_snapshot_mix(counter);
+  }
+  return draw % rows;
+}
+
+template <typename Offset>
+Offset umap_snapshot_base(Offset row, uint dimensions) {
+  return row * dimensions;
+}
+
+template <typename Id, typename Offset>
+void massive_umap_snapshot_impl(device const int* layout,
+    device atomic_int* delta, device const Id* heads, device const Id* tails,
+    device const int* negative_counts, device const uint* edge_ordinals,
+    device uint* completed, constant EmbedParams& p, uint epoch, uint count,
+    uint dimensions, uint gid, Offset rows) {
   if (gid >= count) return;
-  const uint head = uint(heads[gid]);
-  const uint tail = uint(tails[gid]);
-  const uint hb = dimensions * head;
-  const uint tb = dimensions * tail;
+  const Offset head = Offset(heads[gid]);
+  const Offset tail = Offset(tails[gid]);
+  const Offset hb = umap_snapshot_base(head, dimensions);
+  const Offset tb = umap_snapshot_base(tail, dimensions);
   constexpr float scale = 1.0f / 65536.0f;
   const float alpha = p.learning_rate *
     (1.0f - float(epoch) / float(p.n_epochs));
@@ -2037,11 +2066,11 @@ kernel void massive_umap_batch_snapshot(
   }
   uint done = 0u;
   for (int sample = 0; sample < negative_counts[gid]; ++sample) {
-    const uint neg = deterministic_edge_vertex(p.n, p.seed,
+    const Offset neg = umap_snapshot_negative(rows, p.seed,
       epoch, edge_ordinals[2u * gid],
       edge_ordinals[2u * gid + 1u], uint(sample));
     if (neg == head) continue;
-    const uint nb = dimensions * neg;
+    const Offset nb = umap_snapshot_base(neg, dimensions);
     float negative_d2 = 0.0f;
     for (uint axis = 0u; axis < dimensions; ++axis) {
       diff[axis] = head_pos[axis] -
@@ -2062,6 +2091,46 @@ kernel void massive_umap_batch_snapshot(
   completed[gid] = done;
 }
 
+template <typename Id, typename Offset>
+void massive_umap_apply_impl(device atomic_int* layout,
+    device atomic_int* delta, device const Id* heads, device const Id* tails,
+    uint count, uint dimensions, uint gid) {
+  if (gid >= count) return;
+  const Offset vertices[2] = {Offset(heads[gid]), Offset(tails[gid])};
+  // Only heads and positive tails can receive updates. Exchange each
+  // accumulated value once even when many edges share the same vertex.
+  for (uint endpoint = 0; endpoint < 2u; ++endpoint) {
+    const Offset base = umap_snapshot_base(vertices[endpoint], dimensions);
+    for (uint axis = 0; axis < dimensions; ++axis) {
+      const Offset pos = base + axis;
+      const int update = atomic_exchange_explicit(&delta[pos],
+        0, memory_order_relaxed);
+      if (update != 0) {
+        atomic_fetch_add_explicit(&layout[pos], update, memory_order_relaxed);
+      }
+    }
+  }
+}
+
+kernel void massive_umap_batch_snapshot(
+  device const int* layout [[buffer(0)]],
+  device atomic_int* delta [[buffer(1)]],
+  device const int* heads [[buffer(2)]],
+  device const int* tails [[buffer(3)]],
+  device const int* negative_counts [[buffer(4)]],
+  device const uint* edge_ordinals [[buffer(5)]],
+  device uint* completed [[buffer(6)]],
+  constant EmbedParams& p [[buffer(7)]],
+  constant uint& epoch [[buffer(8)]],
+  constant uint& count [[buffer(9)]],
+  constant uint& dimensions [[buffer(10)]],
+  uint gid [[thread_position_in_grid]]
+) {
+  massive_umap_snapshot_impl<int, uint>(layout, delta, heads, tails,
+    negative_counts, edge_ordinals, completed, p, epoch, count,
+    dimensions, gid, p.n);
+}
+
 kernel void massive_umap_apply_batch_delta(
   device atomic_int* layout [[buffer(0)]],
   device atomic_int* delta [[buffer(1)]],
@@ -2071,21 +2140,74 @@ kernel void massive_umap_apply_batch_delta(
   constant uint& dimensions [[buffer(5)]],
   uint gid [[thread_position_in_grid]]
 ) {
-  if (gid >= count) return;
-  const uint vertices[2] = {uint(heads[gid]), uint(tails[gid])};
-  // Only heads and positive tails can receive updates. Exchange each
-  // accumulated value once even when many edges share the same vertex.
-  for (uint endpoint = 0; endpoint < 2u; ++endpoint) {
-    const uint base = vertices[endpoint] * dimensions;
-    for (uint axis = 0; axis < dimensions; ++axis) {
-      const uint pos = base + axis;
-      const int update = atomic_exchange_explicit(&delta[pos],
-        0, memory_order_relaxed);
-      if (update != 0) {
-        atomic_fetch_add_explicit(&layout[pos], update, memory_order_relaxed);
-      }
-    }
-  }
+  massive_umap_apply_impl<int, uint>(layout, delta, heads, tails,
+    count, dimensions, gid);
+}
+
+kernel void massive_umap_batch_snapshot_u32(
+  device const int* layout [[buffer(0)]],
+  device atomic_int* delta [[buffer(1)]],
+  device const uint* heads [[buffer(2)]],
+  device const uint* tails [[buffer(3)]],
+  device const int* negative_counts [[buffer(4)]],
+  device const uint* edge_ordinals [[buffer(5)]],
+  device uint* completed [[buffer(6)]],
+  constant EmbedParams& p [[buffer(7)]],
+  constant uint& epoch [[buffer(8)]],
+  constant uint& count [[buffer(9)]],
+  constant uint& dimensions [[buffer(10)]],
+  constant ulong& rows [[buffer(11)]],
+  uint gid [[thread_position_in_grid]]
+) {
+  massive_umap_snapshot_impl<uint, ulong>(layout, delta, heads, tails,
+    negative_counts, edge_ordinals, completed, p, epoch, count,
+    dimensions, gid, rows);
+}
+
+kernel void massive_umap_apply_batch_delta_u32(
+  device atomic_int* layout [[buffer(0)]],
+  device atomic_int* delta [[buffer(1)]],
+  device const uint* heads [[buffer(2)]],
+  device const uint* tails [[buffer(3)]],
+  constant uint& count [[buffer(4)]],
+  constant uint& dimensions [[buffer(5)]],
+  uint gid [[thread_position_in_grid]]
+) {
+  massive_umap_apply_impl<uint, ulong>(layout, delta, heads, tails,
+    count, dimensions, gid);
+}
+
+kernel void massive_umap_batch_snapshot_u64(
+  device const int* layout [[buffer(0)]],
+  device atomic_int* delta [[buffer(1)]],
+  device const ulong* heads [[buffer(2)]],
+  device const ulong* tails [[buffer(3)]],
+  device const int* negative_counts [[buffer(4)]],
+  device const uint* edge_ordinals [[buffer(5)]],
+  device uint* completed [[buffer(6)]],
+  constant EmbedParams& p [[buffer(7)]],
+  constant uint& epoch [[buffer(8)]],
+  constant uint& count [[buffer(9)]],
+  constant uint& dimensions [[buffer(10)]],
+  constant ulong& rows [[buffer(11)]],
+  uint gid [[thread_position_in_grid]]
+) {
+  massive_umap_snapshot_impl<ulong, ulong>(layout, delta, heads, tails,
+    negative_counts, edge_ordinals, completed, p, epoch, count,
+    dimensions, gid, rows);
+}
+
+kernel void massive_umap_apply_batch_delta_u64(
+  device atomic_int* layout [[buffer(0)]],
+  device atomic_int* delta [[buffer(1)]],
+  device const ulong* heads [[buffer(2)]],
+  device const ulong* tails [[buffer(3)]],
+  constant uint& count [[buffer(4)]],
+  constant uint& dimensions [[buffer(5)]],
+  uint gid [[thread_position_in_grid]]
+) {
+  massive_umap_apply_impl<ulong, ulong>(layout, delta, heads, tails,
+    count, dimensions, gid);
 }
 
 void embed_epoch_atomic_3d_impl(
@@ -9736,6 +9858,7 @@ struct MassiveMetalUmapContext {
   id<MTLBuffer> layout;
   id<MTLBuffer> delta;
   EmbedParams params;
+  FastembedrMetalUmapShape shape;
   int dimensions;
   std::uint64_t resident_buffer_bytes;
   std::uint64_t peak_buffer_bytes;
@@ -9743,23 +9866,33 @@ struct MassiveMetalUmapContext {
 };
 
 extern "C" void* fastembedr_massive_umap_metal_create(
-    const float* init, int vertices, int dimensions, int epochs,
+    const float* init, std::uint64_t vertices, int dimensions, int epochs,
     int negatives, double learning_rate, double a, double b,
-    double repulsion, int seed) {
-  if ((dimensions != 2 && dimensions != 3) ||
-      vertices < 2 || init == nullptr) {
+    double repulsion, int seed, std::uint32_t endpoint_bytes) {
+  if (init == nullptr) {
     Rcpp::stop("Full-graph Metal UMAP needs a 2D or 3D layout.");
   }
+  const auto shape =
+    fastembedr_metal_umap_shape(vertices, dimensions, endpoint_bytes);
   @autoreleasepool {
     MetalEmbeddingState& state = metal_embedding_state();
-    const auto elements = static_cast<std::size_t>(vertices) *
-      static_cast<std::size_t>(dimensions);
-    const auto bytes = elements * sizeof(std::int32_t);
+    const auto elements = static_cast<std::size_t>(shape.elements);
+    const auto bytes = static_cast<std::size_t>(shape.bytes);
     const auto working_set = state.device.recommendedMaxWorkingSetSize;
-    if (elements > std::numeric_limits<std::uint32_t>::max() ||
-        bytes > state.device.maxBufferLength ||
+    if (bytes > state.device.maxBufferLength ||
         (working_set > 0 && bytes > 0.3 * working_set)) {
       Rcpp::stop("Metal UMAP layout exceeds device shared memory.");
+    }
+    if (shape.wide_coordinates) {
+      const auto slot = shape.endpoint_bytes == 8 ? 1 : 0;
+      if (state.massive_umap_snapshot_wide[slot] == nil)
+        state.massive_umap_snapshot_wide[slot] = make_pipeline(state,
+          slot ? "massive_umap_batch_snapshot_u64" :
+                 "massive_umap_batch_snapshot_u32");
+      if (state.massive_umap_apply_wide[slot] == nil)
+        state.massive_umap_apply_wide[slot] = make_pipeline(state,
+          slot ? "massive_umap_apply_batch_delta_u64" :
+                 "massive_umap_apply_batch_delta_u32");
     }
     auto* context = new MassiveMetalUmapContext{};
     context->layout = [state.device newBufferWithLength:bytes
@@ -9784,11 +9917,12 @@ extern "C" void* fastembedr_massive_umap_metal_create(
       fixed[i] = static_cast<std::int32_t>(init[i] * 65536.0f);
     }
     context->dimensions = dimensions;
+    context->shape = shape;
     context->resident_buffer_bytes =
       [context->layout length] + [context->delta length];
     context->peak_buffer_bytes = context->resident_buffer_bytes;
     context->params = EmbedParams{
-      static_cast<std::uint32_t>(vertices), 1u,
+      vertices <= UINT32_MAX ? static_cast<std::uint32_t>(vertices) : 0u, 1u,
       static_cast<std::uint32_t>(epochs),
       static_cast<std::uint32_t>(negatives), kObjectiveUmap,
       static_cast<std::uint32_t>(seed),
@@ -9799,7 +9933,7 @@ extern "C" void* fastembedr_massive_umap_metal_create(
 }
 
 extern "C" std::uint64_t fastembedr_massive_umap_metal_step(
-    void* raw, const int* heads, const int* tails,
+    void* raw, const void* heads, const void* tails,
     const int* negative_counts, const std::uint64_t* edge_ordinals,
     int count, int epoch) {
   if (raw == nullptr || count < 0) {
@@ -9809,11 +9943,20 @@ extern "C" std::uint64_t fastembedr_massive_umap_metal_step(
   @autoreleasepool {
     auto* context = static_cast<MassiveMetalUmapContext*>(raw);
     MetalEmbeddingState& state = metal_embedding_state();
+    const auto count_u = static_cast<std::uint32_t>(count);
+    const auto rows = context->shape.rows;
+    const bool sparse = rows / 8u >= count_u;
+    const bool wide = context->shape.wide_coordinates;
+    if (!sparse && context->shape.elements > UINT32_MAX)
+      Rcpp::stop("Wide Metal UMAP requires bounded sparse edge batches.");
+    const auto slot = context->shape.endpoint_bytes == 8 ? 1 : 0;
     const auto bytes = static_cast<std::size_t>(count) * sizeof(int);
+    const auto endpoints = static_cast<std::size_t>(count) *
+      context->shape.endpoint_bytes;
     id<MTLBuffer> h = [state.device newBufferWithBytes:heads
-      length:bytes options:MTLResourceStorageModeShared];
+      length:endpoints options:MTLResourceStorageModeShared];
     id<MTLBuffer> t = [state.device newBufferWithBytes:tails
-      length:bytes options:MTLResourceStorageModeShared];
+      length:endpoints options:MTLResourceStorageModeShared];
     id<MTLBuffer> neg = [state.device newBufferWithBytes:negative_counts
       length:bytes options:MTLResourceStorageModeShared];
     const auto edge_bytes = static_cast<std::size_t>(count) *
@@ -9832,8 +9975,6 @@ extern "C" std::uint64_t fastembedr_massive_umap_metal_step(
     context->peak_buffer_bytes = std::max(
       context->peak_buffer_bytes, live_buffer_bytes);
     const auto epoch_u = static_cast<std::uint32_t>(epoch);
-    const auto count_u = static_cast<std::uint32_t>(count);
-    const bool sparse = context->params.n / 8u >= count_u;
     id<MTLCommandBuffer> command = [state.queue commandBuffer];
     if (!sparse || context->delta_dirty) {
       id<MTLBlitCommandEncoder> clear = [command blitCommandEncoder];
@@ -9841,7 +9982,8 @@ extern "C" std::uint64_t fastembedr_massive_umap_metal_step(
           range:NSMakeRange(0, [context->delta length]) value:0];
       [clear endEncoding];
     }
-    id<MTLComputePipelineState> pipeline =
+    id<MTLComputePipelineState> pipeline = wide ?
+      state.massive_umap_snapshot_wide[slot] :
       state.massive_umap_snapshot_pipeline;
     id<MTLComputeCommandEncoder> encoder =
       [command computeCommandEncoder];
@@ -9861,11 +10003,14 @@ extern "C" std::uint64_t fastembedr_massive_umap_metal_step(
       static_cast<std::uint32_t>(context->dimensions);
     [encoder setBytes:&dimensions_u length:sizeof(dimensions_u)
       atIndex:10];
+    if (wide) [encoder setBytes:&rows length:sizeof(rows) atIndex:11];
     dispatch_rows(encoder, pipeline, count);
     [encoder endEncoding];
     id<MTLComputeCommandEncoder> apply =
       [command computeCommandEncoder];
-    const auto apply_pipeline = sparse ? state.massive_umap_apply_pipeline :
+    const auto apply_pipeline = sparse ?
+      (wide ? state.massive_umap_apply_wide[slot] :
+              state.massive_umap_apply_pipeline) :
       state.embed_apply_delta_pipeline;
     [apply setComputePipelineState:apply_pipeline];
     [apply setBuffer:context->layout offset:0 atIndex:0];
@@ -9877,7 +10022,7 @@ extern "C" std::uint64_t fastembedr_massive_umap_metal_step(
       [apply setBytes:&dimensions_u length:sizeof(dimensions_u) atIndex:5];
       dispatch_rows(apply, apply_pipeline, count);
     } else {
-      const auto n_values = context->params.n * dimensions_u;
+      const auto n_values = static_cast<std::uint32_t>(context->shape.elements);
       [apply setBytes:&n_values length:sizeof(n_values) atIndex:2];
       const auto threads = bounded_threads(apply_pipeline);
       [apply dispatchThreads:MTLSizeMake(n_values, 1, 1)
@@ -9902,8 +10047,7 @@ extern "C" void fastembedr_massive_umap_metal_download(
     Rcpp::stop("Invalid Metal UMAP layout download.");
   }
   auto* context = static_cast<MassiveMetalUmapContext*>(raw);
-  const auto elements = static_cast<std::size_t>(
-    context->params.n) * context->dimensions;
+  const auto elements = static_cast<std::size_t>(context->shape.elements);
   const auto* fixed = static_cast<const std::int32_t*>(
     [context->layout contents]);
   for (std::size_t i = 0; i < elements; ++i) {

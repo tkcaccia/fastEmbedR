@@ -17,13 +17,13 @@ FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
 }
 
 extern "C" void* fastembedr_massive_umap_metal_create(
-    const float*, int, int, int, int, double, double, double,
-    double, int) {
+    const float*, std::uint64_t, int, int, int, double, double, double,
+    double, int, std::uint32_t) {
   Rcpp::stop("Full-graph Metal UMAP requires macOS Metal.");
 }
 
 extern "C" std::uint64_t fastembedr_massive_umap_metal_step(
-    void*, const int*, const int*, const int*,
+    void*, const void*, const void*, const int*,
     const std::uint64_t*, int, int) {
   Rcpp::stop("Full-graph Metal UMAP requires macOS Metal.");
 }

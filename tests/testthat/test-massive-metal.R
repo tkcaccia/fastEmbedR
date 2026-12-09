@@ -345,6 +345,22 @@ test_that("full-graph Metal UMAP streams a prepared fuzzy graph", {
     expect_equal(dim(massive_read_rows(fit, 1L, rows)), c(rows, 2L))
     expect_true(all(is.finite(massive_read_rows(fit, 1L, rows))))
     expect_gt(sum(abs(massive_read_rows(fit, 1L, rows) - initial)), 0)
+    for (limit in c(132, 256) * 1024^2) {
+        parallel_path <- file.path(directory, paste0("tail-", limit, ".f32"))
+        parallel_fit <- massive_umap_optimize(graph, source, parallel_path,
+            backend = "metal", n.cores = 2L, n_epochs = 16L,
+            negative_sample_rate = 1L, chunk_rows = 5L,
+            memory_limit = limit)
+        expected <- if (limit < 256 * 1024^2) "serial_memory_limit"
+            else "grouped"
+        expect_identical(parallel_fit$parameters$cpu_tail_execution, expected)
+        expect_identical(parallel_fit$resources$effective_cpu_workers,
+            if (expected == "grouped") 2L else 1L)
+        expect_identical(parallel_fit$updates, fit$updates)
+        expect_identical(readBin(parallel_path, "raw", rows * 8L),
+            readBin(path, "raw", rows * 8L))
+        expect_lte(parallel_fit$resources$estimated_peak_ram_bytes, limit)
+    }
     cached <- local({
         prior <- options(fastEmbedR.metal_umap_cache_graph = TRUE)
         on.exit(options(prior))
@@ -517,6 +533,16 @@ test_that("full-graph Metal UMAP streams three-dimensional layouts", {
         expect_equal(file.info(path)$size, rows * 12L)
         expect_false(file.exists(paste0(path, ".part")))
     }
+    parallel_path <- file.path(directory, "parallel-3d.f32")
+    parallel_fit <- massive_umap_optimize(graph, source, parallel_path,
+        backend = "metal", n.cores = 2L, n_epochs = 16L,
+        negative_sample_rate = 1L, chunk_rows = 5L,
+        memory_limit = "256MB")
+    expect_identical(parallel_fit$parameters$cpu_tail_execution, "grouped")
+    expect_identical(parallel_fit$resources$effective_cpu_workers, 2L)
+    expect_identical(parallel_fit$updates, fit$updates)
+    expect_identical(readBin(parallel_path, "raw", rows * 12L),
+        readBin(file.path(directory, "memory.f32"), "raw", rows * 12L))
     restart <- file.path(directory, "restart.f32")
     commit <- fastEmbedR:::massive_umap_checkpoint_commit
     with_mocked_bindings(

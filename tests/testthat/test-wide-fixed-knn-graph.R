@@ -162,7 +162,7 @@ test_that("public CPU UMAP preserves narrow fits with uint64 graph IDs", {
         writeBin(sin(seq_len(n * dims)), path, size = 4L, endian = "little")
         init <- massive_matrix(path, n, dims)
         expect_error(massive_umap_validate_inputs(wide, init, "cuda", 1L),
-            "Wide file-backed UMAP CSR currently requires the CPU backend")
+            "Wide file-backed UMAP CSR currently requires CPU or Metal")
         for (update in c("sgd", "synchronized")) {
             fit <- function(graph, name) umap(graph, n_components = dims,
                 init = init, output = file.path(work,

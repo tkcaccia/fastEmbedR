@@ -35,8 +35,8 @@
 #'   fits cache packed edges within the budget and stream any remainder.
 #'   Snapshot fits include an ordered CPU refinement of 25 epochs in 2D
 #'   or 50 in 3D. The fit records the optimizer stages and timings.
-#' @param n.cores CPU workers for `cpu_update = "synchronized"`.
-#'   The default in-place SGD route uses one worker.
+#' @param n.cores CPU worker limit for synchronized CPU updates or
+#'   the ordered CPU tail of a snapshot Metal fit. CPU SGD uses one worker.
 #' @param cpu_update `"sgd"` (default) retains ordered in-place updates;
 #'   `"synchronized"` accumulates deterministic epoch updates on CPU.
 #'   The two optimizers have different update trajectories.
@@ -189,7 +189,7 @@ massive_umap_native_fit <- function(graph, init, plan, saved,
             learning_rate, min_dist, repulsion_strength, plan$seed,
             plan$chunk_rows, plan$edge_capacity, plan$limit,
             saved$epoch, saved$positive, saved$negative,
-            saved$every, saved$progress, layout_storage)
+            saved$every, saved$progress, layout_storage, plan$n.cores)
     } else massive_umap_optimize_cpp(graph$offsets_path,
         graph$indices_path, graph$weights_path, graph$n_vertices,
         saved$start_path, saved$format, init$ncol, plan$output,
@@ -250,7 +250,8 @@ massive_umap_result <- function(plan, graph, init, built, saved,
         optimizer_row_bits = if (plan$backend == "cpu")
             built$optimizer_row_bits else NULL,
         effective_cpu_workers = if (plan$backend == "cpu") plan$n.cores
-            else if (plan$backend == "metal") 1L else NULL,
+            else if (plan$backend == "metal") built$cpu_tail_workers %||% 0L
+            else NULL,
         delta_ram_bytes = plan$delta_bytes,
         checkpoint_disk_bytes = plan$layout_bytes *
             (2 + (layout_storage == "mmap")) * checkpoint)
@@ -295,6 +296,7 @@ massive_umap_metal_result <- function(result, plan, built) {
     result$optimizer_stage_seconds <- c(
         metal = built$metal_seconds,
         cpu_tail = built$cpu_tail_seconds)
+    result$parameters$snapshot_edge_reader <- built$snapshot_edge_reader
     if (!is.null(built$cache_prepare_seconds)) {
         result$optimizer_stage_seconds <- c(result$optimizer_stage_seconds,
             cache_prepare = built$cache_prepare_seconds)
@@ -306,11 +308,20 @@ massive_umap_metal_result <- function(result, plan, built) {
     }
     result$parameters$metal_epochs <- built$metal_epochs
     result$parameters$cpu_tail_epochs <- built$cpu_tail_epochs
+    result$parameters$cpu_tail_execution <- built$cpu_tail_execution
+    result$resources$cpu_tail_workspace_estimate_bytes <-
+        built$cpu_tail_workspace_estimate_bytes
+    result$resources$estimated_peak_ram_bytes <- max(
+        result$resources$estimated_peak_ram_bytes, plan$peak_ram_estimate +
+            max(0, built$cpu_tail_workspace_estimate_bytes))
+    result$parameters$coordinate_offset_bits <- built$coordinate_offset_bits
+    result$parameters$endpoint_index_bits <- built$endpoint_index_bits
+    edge_bytes <- if (identical(built$endpoint_index_bits, 64L)) 32 else 24
     result$resources <- c(result$resources,
         list(metal_memory_model = "unified_shared",
             metal_buffer_bytes_estimate = if (built$cpu_tail_epochs == 0)
                 built$observed_metal_owned_buffer_peak_bytes else
-                2 * plan$layout_bytes + 24 * plan$edge_capacity,
+                2 * plan$layout_bytes + edge_bytes * plan$edge_capacity,
             observed_metal_owned_buffer_peak_bytes =
                 built$observed_metal_owned_buffer_peak_bytes,
             metal_memory_measurement_scope = "peak_owned_optimizer_buffers",
@@ -533,7 +544,9 @@ massive_umap_plan_layout <- function(graph, init, controls,
         min(1e6, max(65536, graph$max_degree))) else NULL
     staged <- min(controls$chunk_rows, 8192L) * init$ncol * 4
     resident <- if (backend == "metal") {
-        2 * bytes + capacity * 36 +
+        wide <- isTRUE(endsWith(as.character(graph$indices_path), ".u64"))
+        edge_bytes <- if (wide) 52 else 36
+        2 * bytes + capacity * edge_bytes +
             if (layout_storage == "memory") bytes else staged
     } else if (layout_storage == "managed" ||
         (layout_storage == "memory" && backend == "cpu"))
@@ -699,8 +712,8 @@ massive_umap_validate_inputs <- function(graph, init, backend,
         stop("`graph` must be a symmetric fuzzy massive UMAP CSR graph.",
             call. = FALSE)
     }
-    if (identical(graph$storage, "wide_csr") && backend != "cpu") stop(
-        "Wide file-backed UMAP CSR currently requires the CPU backend.",
+    if (identical(graph$storage, "wide_csr") && backend == "cuda") stop(
+        "Wide file-backed UMAP CSR currently requires CPU or Metal.",
         call. = FALSE)
     if (!spectral && (!inherits(init, "fastEmbedR_massive_matrix") ||
         !init$format %in% c("f32", "fbin") ||

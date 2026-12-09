@@ -64,8 +64,8 @@ fits cache packed edges within the budget and stream any remainder.
 Snapshot fits include an ordered CPU refinement of 25 epochs in 2D
 or 50 in 3D. The fit records the optimizer stages and timings.}
 
-\item{n.cores}{CPU workers for \code{cpu_update = "synchronized"}.
-The default in-place SGD route uses one worker.}
+\item{n.cores}{CPU worker limit for synchronized CPU updates or
+the ordered CPU tail of a snapshot Metal fit. CPU SGD uses one worker.}
 
 \item{checkpoint}{Save a full coordinate snapshot at completed epochs.}
 

@@ -37,6 +37,9 @@
 #include "massive_graph_attraction.h"
 #include "massive_umap_cuda.h"
 #include "massive_umap_metal.h"
+#include "metal_umap_ordered_tail.h"
+#include "massive_umap_metal_index.h"
+#include "massive_umap_sampling.h"
 #include "csr_edge_tiles.h"
 #include "massive_tsne_cuda.h"
 #include "louvain_objective.h"
@@ -6277,26 +6280,6 @@ double massive_umap_clip(double value) {
   return std::max(-4.0, std::min(4.0, value));
 }
 
-bool massive_umap_due(int epoch, double period) {
-  if (epoch < 1) return false;
-  return std::floor(epoch / period) >
-    std::floor((epoch - 1) / period);
-}
-
-int massive_umap_negative_count(int epoch, double period, int rate) {
-  if (rate == 0) return 0;
-  const double sample_index = std::floor(epoch / period);
-  const int previous_epoch = sample_index <= 1.0 ? 0 :
-    static_cast<int>(std::ceil((sample_index - 1.0) * period));
-  const double negative_period = period / rate;
-  const double due = std::max(0.0,
-    std::floor(epoch / negative_period - 1.0));
-  const double previous = previous_epoch == 0 ? 0.0 :
-    std::max(0.0,
-      std::floor(previous_epoch / negative_period - 1.0));
-  return static_cast<int>(std::max(0.0, due - previous));
-}
-
 void massive_umap_attract(float* layout,
                           std::uint64_t head, std::uint64_t tail,
                           int dimensions, double a, double b,
@@ -7226,49 +7209,31 @@ List massive_umap_optimize_cpp(std::string offsets_path,
     });
 }
 
-// [[Rcpp::export]]
-List massive_umap_optimize_metal_cpp(std::string offsets_path,
-    std::string indices_path, std::string weights_path,
-    double n_vertices, std::string init_path,
-    std::string init_format, int n_components, std::string output,
-    int n_epochs, int negative_sample_rate,
-    double learning_rate, double min_dist,
-    double repulsion_strength, int seed, int chunk_rows,
-    int edge_capacity, double memory_limit_bytes,
-    int start_epoch = 0, double positive_done = 0,
-    double negative_done = 0, int checkpoint_every = 0,
-    SEXP checkpoint_callback = R_NilValue,
-    std::string layout_storage = "memory") {
-  require_little_endian();
-  if ((n_components != 2 && n_components != 3) ||
-      n_epochs < 2 || negative_sample_rate < 0 ||
-      negative_sample_rate > 1000 || chunk_rows < 1 ||
-      edge_capacity < 1 || start_epoch < 0 ||
-      start_epoch > n_epochs || checkpoint_every < 0 ||
-      (start_epoch > 0 && checkpoint_every == 0) ||
-      (checkpoint_every > 0 && checkpoint_callback == R_NilValue) ||
-      (layout_storage != "memory" && layout_storage != "mmap")) {
-    Rcpp::stop("Invalid full-graph Metal UMAP controls.");
-  }
-  const auto initial_positive = whole_number(positive_done,
-                                              "positive updates");
-  const auto initial_negative = whole_number(negative_done,
-                                              "negative updates");
-  CsrGraphSource graph(offsets_path, indices_path, weights_path,
-                       n_vertices, "stream");
+template <typename Graph>
+List massive_umap_metal_fit(Graph& graph, const std::string& init_path,
+    const std::string& init_format, int n_components, const std::string& output,
+    int n_epochs, int negative_sample_rate, double learning_rate,
+    double min_dist, double repulsion_strength, int seed, int chunk_rows,
+    int edge_capacity, double memory_limit_bytes, int start_epoch,
+    std::uint64_t initial_positive, std::uint64_t initial_negative,
+    int checkpoint_every, SEXP checkpoint_callback,
+    const std::string& layout_storage, int cpu_workers) {
+  constexpr auto endpoint_width = Graph::index_size();
+  using Endpoint = std::conditional_t<endpoint_width == 8,
+                                      std::uint64_t, std::uint32_t>;
+  const auto shape = fastembedr_metal_umap_shape(graph.vertices(),
+    n_components, endpoint_width);
   FileMatrixSource init(init_path, init_format, "stream",
-                        n_vertices, n_components);
-  const auto elements = checked_product(graph.vertices(),
-                                        n_components);
-  const auto bytes = checked_product(elements, 4);
+                        graph.vertices(), n_components);
+  const auto elements = shape.elements;
+  const auto bytes = shape.bytes;
   const auto staging_bytes = layout_storage == "memory" ? bytes :
     static_cast<std::uint64_t>(std::min(chunk_rows, 8192)) *
       n_components * 4;
   const double required = 128.0 * 1024 * 1024 +
-    bytes * 2.0 + staging_bytes + edge_capacity * 32.0;
-  if (graph.vertices() > INT_MAX ||
-      elements > std::numeric_limits<std::size_t>::max() ||
-      !std::isfinite(memory_limit_bytes) ||
+    bytes * 2.0 + staging_bytes +
+      edge_capacity * (endpoint_width == 8 ? 48.0 : 32.0);
+  if (!std::isfinite(memory_limit_bytes) ||
       required > memory_limit_bytes) {
     Rcpp::stop("Metal UMAP layout exceeds the shared-memory budget.");
   }
@@ -7292,7 +7257,7 @@ List massive_umap_optimize_metal_cpp(std::string offsets_path,
     Rf_isLogical(cached_setting) && Rf_xlength(cached_setting) == 1 &&
       LOGICAL(cached_setting)[0] == TRUE;
   const bool cached = cache_graph && n_components == 2 &&
-    checkpoint_every == 0 && start_epoch == 0;
+    checkpoint_every == 0 && start_epoch == 0 && !shape.wide_coordinates;
   if (cached) {
     const auto fill = [&](const FastembedrUmapCompactAppend& append) {
       constexpr std::size_t batch = 65536;
@@ -7404,11 +7369,11 @@ List massive_umap_optimize_metal_cpp(std::string offsets_path,
   using MetalContext = std::unique_ptr<void, decltype(
     &fastembedr_massive_umap_metal_destroy)>;
   MetalContext context(fastembedr_massive_umap_metal_create(
-    layout, static_cast<int>(graph.vertices()), n_components,
+    layout, graph.vertices(), n_components,
     n_epochs, negative_sample_rate, learning_rate,
-    curve.first, curve.second, repulsion_strength, seed),
+    curve.first, curve.second, repulsion_strength, seed, endpoint_width),
     fastembedr_massive_umap_metal_destroy);
-  std::vector<int> heads(edge_capacity), tails(edge_capacity);
+  std::vector<Endpoint> heads(edge_capacity), tails(edge_capacity);
   std::vector<int> negatives(edge_capacity);
   std::vector<std::uint64_t> edge_ordinals(edge_capacity);
   auto positive = initial_positive;
@@ -7424,23 +7389,22 @@ List massive_umap_optimize_metal_cpp(std::string offsets_path,
         context.get(), heads.data(), tails.data(),
         negatives.data(), edge_ordinals.data(), active, epoch);
       active = 0;
+      Rcpp::checkUserInterrupt();
     };
     massive_umap_scan(graph, chunk_rows, edge_capacity,
-      [&](std::uint64_t head, std::uint64_t tail,
-          float weight, std::uint64_t) {
-      if (weight < min_weight) return;
-      const auto edge = sample_edge++;
-      const double period = max_weight /
-        std::max(static_cast<double>(weight), 1e-6);
-      if (!massive_umap_due(epoch, period)) return;
-      heads[active] = static_cast<int>(head);
-      tails[active] = static_cast<int>(tail);
-      edge_ordinals[active] = edge;
-      negatives[active] = massive_umap_negative_count(
-        epoch, period, negative_sample_rate);
-      ++positive;
-      if (++active == edge_capacity) flush();
-    });
+      [&](std::uint64_t head, std::uint64_t tail, float weight, std::uint64_t) {
+        if (weight < min_weight) return;
+        const auto edge = sample_edge++;
+        const auto period = massive_umap_period(max_weight, weight);
+        if (!massive_umap_due(epoch, period)) return;
+        heads[active] = static_cast<Endpoint>(head);
+        tails[active] = static_cast<Endpoint>(tail);
+        edge_ordinals[active] = edge;
+        negatives[active] = massive_umap_negative_count(
+          epoch, period, negative_sample_rate);
+        ++positive;
+        if (++active == edge_capacity) flush();
+      });
     flush();
     report_graph_progress("Metal UMAP epochs", epoch + 1,
                           n_epochs, next_percent);
@@ -7467,11 +7431,36 @@ List massive_umap_optimize_metal_cpp(std::string offsets_path,
     std::chrono::steady_clock::now() - metal_started).count();
   const int tail_epochs = n_components == 2 ? 25 : 50;
   const auto tail_started = std::chrono::steady_clock::now();
-  const auto tail = massive_umap_ordered_tail(graph, layout,
-    n_components, chunk_rows, edge_capacity, 0, tail_epochs,
-    tail_epochs,
-    negative_sample_rate, learning_rate, curve.first,
-    curve.second, repulsion_strength, seed, max_weight);
+  const int requested_workers = std::min(cpu_workers, 32);
+  const auto workspace = fastembedr_metal_tail::workspace_bytes(
+    graph.vertices(), requested_workers, exact_tail::Actions::supported(
+      max_weight, tail_epochs, negative_sample_rate));
+  const bool grouped = requested_workers > 1 &&
+    workspace <= memory_limit_bytes - required - edge_capacity * 4.0;
+  const auto tail = grouped ? fastembedr_metal_tail::grouped(
+    [&](const auto& consume) {
+      massive_umap_scan(graph, chunk_rows, edge_capacity,
+        [&](std::uint64_t head, std::uint64_t tail, float weight,
+            std::uint64_t) { consume(head, tail, weight); });
+    },
+    [&](int epoch, std::uint64_t ordinal, int draw) {
+      return fastembedr_umap_negative_vertex(
+        graph.vertices(), seed, epoch, ordinal, draw);
+    },
+    [&](double alpha, std::uint64_t head, std::uint64_t tail) {
+      massive_umap_attract(layout, head, tail, n_components,
+                           curve.first, curve.second, alpha);
+    },
+    [&](double alpha, std::uint64_t head, std::uint64_t tail) {
+      massive_umap_repulse(layout, head, tail, n_components,
+        curve.first, curve.second, repulsion_strength, alpha);
+    },
+    layout, graph.vertices(), n_components, seed, tail_epochs,
+    negative_sample_rate, max_weight, learning_rate, requested_workers) :
+    massive_umap_ordered_tail(graph, layout,
+      n_components, chunk_rows, edge_capacity, 0, tail_epochs,
+      tail_epochs, negative_sample_rate, learning_rate, curve.first,
+      curve.second, repulsion_strength, seed, max_weight);
   positive += tail.first;
   negative += tail.second;
   const double cpu_tail_seconds = std::chrono::duration<double>(
@@ -7494,13 +7483,60 @@ List massive_umap_optimize_metal_cpp(std::string offsets_path,
     Rcpp::Named("negative_updates") =
       static_cast<double>(negative),
     Rcpp::Named("backend_used") = "metal_snapshot_cpu_ordered_tail",
+    Rcpp::Named("coordinate_offset_bits") =
+      shape.wide_coordinates ? 64 : 32,
+    Rcpp::Named("endpoint_index_bits") = static_cast<int>(endpoint_width * 8),
     Rcpp::Named("metal_epochs") = n_epochs,
     Rcpp::Named("cpu_tail_epochs") = tail_epochs,
+    Rcpp::Named("cpu_tail_execution") = grouped ? "grouped" :
+      (requested_workers > 1 ? "serial_memory_limit" : "serial"),
+    Rcpp::Named("cpu_tail_workers") = grouped ? requested_workers : 1,
+    Rcpp::Named("cpu_tail_workspace_estimate_bytes") =
+      grouped ? static_cast<double>(workspace) : 0.0,
     Rcpp::Named("metal_seconds") = metal_seconds,
+    Rcpp::Named("snapshot_edge_reader") = "csr_scan",
     Rcpp::Named("cache_budget_insufficient") = cached,
     Rcpp::Named("observed_metal_owned_buffer_peak_bytes") =
       static_cast<double>(peak_buffers),
         Rcpp::Named("cpu_tail_seconds") = cpu_tail_seconds);
+}
+
+// [[Rcpp::export]]
+List massive_umap_optimize_metal_cpp(std::string offsets_path,
+    std::string indices_path, std::string weights_path,
+    double n_vertices, std::string init_path,
+    std::string init_format, int n_components, std::string output,
+    int n_epochs, int negative_sample_rate,
+    double learning_rate, double min_dist,
+    double repulsion_strength, int seed, int chunk_rows,
+    int edge_capacity, double memory_limit_bytes,
+    int start_epoch = 0, double positive_done = 0,
+    double negative_done = 0, int checkpoint_every = 0,
+    SEXP checkpoint_callback = R_NilValue,
+    std::string layout_storage = "memory", int cpu_workers = 1) {
+  require_little_endian();
+  if ((n_components != 2 && n_components != 3) ||
+      n_epochs < 2 || negative_sample_rate < 0 ||
+      negative_sample_rate > 1000 || chunk_rows < 1 ||
+      edge_capacity < 1 || start_epoch < 0 || cpu_workers < 1 ||
+      start_epoch > n_epochs || checkpoint_every < 0 ||
+      (start_epoch > 0 && checkpoint_every == 0) ||
+      (checkpoint_every > 0 && checkpoint_callback == R_NilValue) ||
+      (layout_storage != "memory" && layout_storage != "mmap")) {
+    Rcpp::stop("Invalid full-graph Metal UMAP controls.");
+  }
+  const auto initial_positive = whole_number(positive_done,
+                                              "positive updates");
+  const auto initial_negative = whole_number(negative_done,
+                                              "negative updates");
+  return with_csr_source(offsets_path, indices_path, weights_path,
+    n_vertices, "stream", [&](auto& graph, auto) {
+      return massive_umap_metal_fit(graph, init_path, init_format,
+        n_components, output, n_epochs, negative_sample_rate, learning_rate,
+        min_dist, repulsion_strength, seed, chunk_rows, edge_capacity,
+        memory_limit_bytes, start_epoch, initial_positive, initial_negative,
+        checkpoint_every, checkpoint_callback, layout_storage, cpu_workers);
+    });
 }
 
 #ifdef FASTEMBEDR_HAS_CUDA
