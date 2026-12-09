@@ -88,12 +88,12 @@
 #' optimizer-mode sweeps should use a
 #' general-purpose UMAP implementation; fastEmbedR does not claim API or
 #' parameter interchangeability with those packages.
-#' @return Resident fits return a `fastEmbedR_embedding`; landmark fits
+#' @return Resident matrix fits return a `fastEmbedR_embedding`; landmark fits
 #'   also contain `model` for [project_landmark_model()]. File-backed full
-#'   fits return a [massive_matrix()] descriptor with output and stage
-#'   metadata. File-backed landmark projection may return a
-#'   `fastEmbedR_massive_projection`. Use [massive_read_rows()] to inspect
-#'   bounded output rows without loading the full result.
+#'   fits and resident saved-graph fits return a [massive_matrix()] descriptor
+#'   with output and stage metadata. File-backed landmark projection may
+#'   return a `fastEmbedR_massive_projection`. Use [massive_read_rows()] to
+#'   inspect bounded output rows.
 #' @examples
 #' x <- scale(as.matrix(iris[, 1:4]))
 #' fit <- umap(x, n_neighbors = 15, seed = 1)
@@ -326,6 +326,22 @@ assemble_umap_matrix_fit <- function(input, prepared, knn_state,
     )
 }
 
+umap_input_storage <- function(data, landmarks, massive, automatic,
+        memory_limit, memory_missing, storage, controls_ok) {
+    if (!inherits(data, "fastEmbedR_massive_graph") ||
+        !fastembedr_resident_file_requested(data, storage)) {
+        return(fastembedr_embedding_storage(data, landmarks, massive,
+            automatic, memory_limit, memory_missing, "UMAP", storage,
+            controls_ok))
+    }
+    if (!identical(massive, "off")) stop(
+        "Resident graph UMAP cannot use a file-backed `massive` mode.",
+        call. = FALSE)
+    list(data = data, massive = "out_of_core_graph", resident_graph = TRUE,
+        memory_limit = if (memory_missing) fastembedr_memory_option()
+            else memory_limit)
+}
+
 #' @param landmarks `FALSE` (the default) embeds all observations. A fraction
 #'   in `(0, 1)`, a positive landmark count, or explicit row indices enables
 #'   landmark embedding followed by fixed-reference projection of the remaining
@@ -337,11 +353,12 @@ assemble_umap_matrix_fit <- function(input, prepared, knn_state,
 #' @param massive `"off"` (default), experimental `"landmark"`,
 #'   or `"out_of_core_graph"`. When omitted, a prepared file-backed graph
 #'   selects full-graph mode; a file-backed matrix selects a full fit unless
-#'   landmarks are supplied. A prepared graph needs file-backed `init`.
+#'   landmarks are supplied. A file-backed graph fit needs file-backed `init`.
 #'   Build the graph with [massive_umap_fuzzy_graph()]. The experimental
 #'   CUDA full-graph route requires a device-resident 2D layout.
 #' @param init File-backed 2D or 3D initial coordinates for experimental
-#'   full-graph UMAP. Other routes do not accept this argument.
+#'   full-graph UMAP. A resident CPU graph fit can instead compute its
+#'   own spectral initialization in RAM.
 #' @param landmark_method Sampling method for experimental landmark mode:
 #'   `"reservoir"` (default) or `"random"` for fast random-access storage.
 #'   Auto mode uses ordinary UMAP when its conservative memory estimate fits;
@@ -362,13 +379,20 @@ assemble_umap_matrix_fit <- function(input, prepared, knn_state,
 #'   uses `options(storage = ...)`. Explicit `"resident"` on a
 #'   [massive_matrix()] file descriptor loads float32 input after a RAM and
 #'   `memory_limit` check; the limit does not bound the subsequent fit.
+#'   A validated symmetric fuzzy CSR graph can use `"resident"` with CPU,
+#'   `cpu_update = "synchronized"`, and a new `output`.
+#'   The optimizer loads one copy of each reciprocal edge and retains the
+#'   graph and coordinates in RAM under `memory_limit`. When `init` is
+#'   omitted, independent FP64 spectral initialization uses the resident
+#'   graph and one product column as scratch. The fit writes the coordinates
+#'   to a file. This route accepts exact row counts through `2^32 - 1`.
 #' @param target_recall Requested KNN tuning tier: `0.9`, `0.95`, or `0.99`.
 #'   `NULL` uses `options(fastEmbedR.target_recall = ...)`, then `0.99`.
 #'   Non-default tiers require resident or full file-backed input without
 #'   landmarks or supplied KNN. An exact KNN route remains exact.
 #' @param checkpoint Save file-backed workflow stages and completed batches.
-#'   Resident fits, including wide CSR fits, cannot checkpoint or resume.
-#'   An interrupted resident fit must restart from the beginning. A one-call
+#'   Resident matrix fits cannot checkpoint or resume. Resident saved-graph
+#'   fits can save completed optimizer epochs. A one-call
 #'   file-backed fit records source-identified stages and uses the
 #'   restartable global graph sort, which needs more SSD space than the
 #'   default bucketed sort.
@@ -377,8 +401,8 @@ assemble_umap_matrix_fit <- function(input, prepared, knn_state,
 #'   One-call recovery requires a committed stage or native checkpoint;
 #'   an incomplete stage with no valid checkpoint fails closed, except that
 #'   an incomplete owned spectral output is rebuilt from the verified graph.
-#'   Reusing a prepared resident graph starts a new fit; it does not resume
-#'   completed optimizer epochs.
+#'   A resident saved-graph resume reloads its verified graph into RAM and
+#'   continues from the committed optimizer epoch.
 #' @param layout_storage `"memory"` (default), `"mmap"` for a writable
 #'   CPU mapping, or `"managed"` for CUDA managed-memory coordinates in
 #'   experimental full-graph UMAP. CUDA rejects `"mmap"`.
@@ -430,23 +454,22 @@ umap <- function(data, n_neighbors = NULL, n_components = 2L,
     checkpoint = FALSE, resume = FALSE, cpu_update = "sgd", ef_search = 0L,
     storage = NULL, target_recall = NULL) {
     fit_epochs <- if (missing(refinement_epochs)) NULL else refinement_epochs
-    storage <- fastembedr_embedding_storage(data, landmarks, massive,
-        missing(massive), memory_limit, missing(memory_limit), "UMAP", storage,
-        fastembedr_resident_controls_ok(output, chunk_rows,
-            checkpoint, resume))
+    storage <- umap_input_storage(data, landmarks, massive, missing(massive),
+        memory_limit, missing(memory_limit), storage,
+        fastembedr_resident_controls_ok(output, chunk_rows, checkpoint, resume))
     data <- storage$data
-    massive <- storage$massive
-    memory_limit <- storage$memory_limit
-    massive <- massive_embedding_mode(massive, cpu_update)
+    massive <- massive_embedding_mode(storage$massive, cpu_update)
     target_recall <- fastembedr_one_call_target_recall(target_recall,
-        massive, landmarks, !is.null(nn) || is_knn_input(data))
+        massive, landmarks,
+        !is.null(nn) || is_knn_input(data) || isTRUE(storage$resident_graph))
     if (!identical(massive, "off")) return(dispatch_massive_umap(data,
         landmarks, n_neighbors, n_components, standardize, pca_dims, metric, nn,
         seed, backend, n.cores, keep_knn, graph_mode, verbose, transform_k,
-        massive, output, chunk_rows, memory_limit, refinement_epochs,
+        massive, output, chunk_rows, storage$memory_limit, refinement_epochs,
         local_refine, local_neighbors, overlap_rows, devices,
         landmark_method, init, layout_storage, checkpoint,
-        resume, cpu_update, ef_search, target_recall))
+        resume, cpu_update, ef_search, target_recall,
+        resident_graph = isTRUE(storage$resident_graph)))
     validate_resident_umap_output_controls(devices, backend,
         landmarks, output, chunk_rows, storage$control_memory_limit,
         fit_epochs, local_refine, local_neighbors,

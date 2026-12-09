@@ -7,6 +7,7 @@
 #include <climits>
 #include <cfloat>
 #include <cmath>
+#include <cfenv>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -45,6 +46,8 @@
 #include "umap_membership.h"
 #include "umap_optimizer_common.h"
 #include "umap_csr_cache.h"
+#include "resident_umap_tiles.h"
+#include "resident_umap_framed.h"
 #ifdef FASTEMBEDR_HAS_CUDA
 #include "graph_clustering_cuda_api.h"
 #endif
@@ -6342,16 +6345,20 @@ template <typename Graph, typename Function>
 void massive_umap_scan(Graph& graph, int chunk_rows,
                        std::uint64_t max_edges, Function consume);
 
-void massive_umap_delta_add(std::atomic<std::int64_t>* delta,
-                            std::uint64_t index, double value,
-                            double scale) {
+std::int64_t massive_umap_fixed_delta(double value, double scale) {
   if (!std::isfinite(value) ||
       std::abs(value) * scale >= std::ldexp(1.0, 62)) {
     throw std::runtime_error(
       "Synchronized UMAP gradient is non-finite or exceeds its budget.");
   }
-  const auto fixed = static_cast<std::int64_t>(std::llround(value * scale));
-  delta[index].fetch_add(fixed, std::memory_order_relaxed);
+  return static_cast<std::int64_t>(std::llround(value * scale));
+}
+
+void massive_umap_delta_add(std::atomic<std::int64_t>* delta,
+                            std::uint64_t index, double value,
+                            double scale) {
+  delta[index].fetch_add(massive_umap_fixed_delta(value, scale),
+                         std::memory_order_relaxed);
 }
 
 int massive_umap_synchronized_edge(const float* layout,
@@ -6405,6 +6412,153 @@ int massive_umap_synchronized_edge(const float* layout,
   return sampled;
 }
 
+// The epoch-wide bound on clipped fixed-point contributions also bounds
+// these partial integer sums, irrespective of the worker or edge order.
+int massive_umap_pair_negatives(const float* layout, std::uint64_t head,
+    int dimensions, double a, double b, double gamma, double alpha,
+    double scale, int negatives, std::uint64_t vertices, int seed,
+    int epoch, std::uint64_t ordinal, std::int64_t (&channels)[3],
+    const std::uint64_t* prefetched) {
+  const auto* row = layout + head * dimensions;
+  int sampled = 0;
+  for (int sample = 0; sample < negatives; ++sample) {
+    const auto other = prefetched ? prefetched[sample] :
+      fastembedr_umap_negative_vertex(vertices, seed, epoch, ordinal, sample);
+    if (other == head) continue;
+    ++sampled;
+    double difference[3]{};
+    double distance = 0.0;
+    const auto* neighbor = layout + other * dimensions;
+    for (int axis = 0; axis < dimensions; ++axis) {
+      difference[axis] = row[axis] - neighbor[axis];
+      distance += difference[axis] * difference[axis];
+    }
+    if (distance <= 0.0) continue;
+    const double coefficient = 2.0 * gamma * b /
+      ((0.001 + distance) * (a * fastembedr_umap_pow(distance, b) + 1.0));
+    for (int axis = 0; axis < dimensions; ++axis) {
+      const double gradient = alpha * massive_umap_clip(
+        coefficient * difference[axis]);
+      channels[axis] += massive_umap_fixed_delta(gradient, scale);
+    }
+  }
+  return sampled;
+}
+
+int massive_umap_synchronized_pair(const float* layout,
+    std::atomic<std::int64_t>* delta, std::uint64_t head,
+    std::uint64_t tail, int dimensions, double a, double b,
+    double gamma, double alpha, double scale,
+    int negatives, std::uint64_t vertices, int seed, int epoch,
+    std::uint64_t forward, std::uint64_t reverse,
+    std::int64_t (&head_delta)[3], const std::uint64_t* front,
+    const std::uint64_t* back) {
+  std::int64_t to_head[3]{};
+  std::int64_t to_tail[3]{};
+  double difference[3]{};
+  double distance = 0.0;
+  for (int axis = 0; axis < dimensions; ++axis) {
+    difference[axis] = layout[head * dimensions + axis] -
+      layout[tail * dimensions + axis];
+    distance += difference[axis] * difference[axis];
+  }
+  if (distance > 0.0) {
+    const double power = fastembedr_umap_pow(distance, b);
+    const double coefficient = -2.0 * a * b * power /
+      (distance * (a * power + 1.0));
+    for (int axis = 0; axis < dimensions; ++axis) {
+      const double gradient = alpha * massive_umap_clip(
+        coefficient * difference[axis]);
+      const auto fixed = massive_umap_fixed_delta(gradient, scale);
+      to_head[axis] = fixed * 2;
+      to_tail[axis] = -to_head[axis];
+    }
+  }
+  const int first = massive_umap_pair_negatives(layout, head, dimensions,
+    a, b, gamma, alpha, scale, negatives, vertices, seed, epoch,
+    forward, to_head, front);
+  const int second = massive_umap_pair_negatives(layout, tail, dimensions,
+    a, b, gamma, alpha, scale, negatives, vertices, seed, epoch,
+    reverse, to_tail, back);
+  for (int axis = 0; axis < dimensions; ++axis) {
+    head_delta[axis] += to_head[axis];
+    if (to_tail[axis] != 0) {
+      delta[tail * dimensions + axis].fetch_add(to_tail[axis],
+        std::memory_order_relaxed);
+    }
+  }
+  return first + second;
+}
+
+struct MassiveUmapPairBatch {
+  struct Entry {
+    std::uint64_t head, tail, forward, reverse;
+    int negatives;
+    std::uint64_t front[12], back[12];
+  };
+
+  Entry slots[12];
+  std::size_t count = 0;
+  std::uint64_t head = 0;
+  std::int64_t head_delta[3]{};
+
+  void publish(std::atomic<std::int64_t>* delta, int dimensions) {
+    for (int axis = 0; axis < dimensions; ++axis) {
+      if (head_delta[axis] != 0) {
+        delta[head * dimensions + axis].fetch_add(head_delta[axis],
+          std::memory_order_relaxed);
+        head_delta[axis] = 0;
+      }
+    }
+  }
+
+  void enqueue(const float* layout, int dimensions, std::uint64_t vertices,
+      int seed, int epoch, std::uint64_t from, std::uint64_t to,
+      int negatives, std::uint64_t forward, std::uint64_t reverse) {
+    auto& edge = slots[count++];
+    edge.head = from;
+    edge.tail = to;
+    edge.forward = forward;
+    edge.reverse = reverse;
+    edge.negatives = negatives;
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(layout + dimensions * from, 0, 1);
+    __builtin_prefetch(layout + dimensions * to, 0, 1);
+#endif
+    if (negatives > 12) return;
+    for (int sample = 0; sample < negatives; ++sample) {
+      edge.front[sample] = fastembedr_umap_negative_vertex(
+        vertices, seed, epoch, forward, sample);
+      edge.back[sample] = fastembedr_umap_negative_vertex(
+        vertices, seed, epoch, reverse, sample);
+#if defined(__GNUC__) || defined(__clang__)
+      __builtin_prefetch(layout + dimensions * edge.front[sample], 0, 1);
+      __builtin_prefetch(layout + dimensions * edge.back[sample], 0, 1);
+#endif
+    }
+  }
+
+  std::uint64_t flush(const float* layout, std::atomic<std::int64_t>* delta,
+      int dimensions, double a, double b, double gamma, double alpha,
+      double scale, std::uint64_t vertices, int seed, int epoch) {
+    std::uint64_t negatives = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+      const Entry& edge = slots[i];
+      if (head != edge.head) {
+        publish(delta, dimensions);
+        head = edge.head;
+      }
+      negatives += massive_umap_synchronized_pair(layout, delta, edge.head,
+        edge.tail, dimensions, a, b, gamma, alpha, scale, edge.negatives,
+        vertices, seed, epoch, edge.forward, edge.reverse, head_delta,
+        edge.negatives <= 12 ? edge.front : nullptr,
+        edge.negatives <= 12 ? edge.back : nullptr);
+    }
+    count = 0;
+    return negatives;
+  }
+};
+
 template <typename Graph>
 std::vector<std::uint64_t> massive_umap_worker_offsets(
     Graph& graph, int workers, int chunk_rows,
@@ -6444,36 +6598,68 @@ massive_umap_synchronized_epoch(Graph& graph,
   const double alpha = learning_rate * (1.0 -
     static_cast<double>(epoch) / n_epochs);
   const double threshold = static_cast<double>(max_weight) / n_epochs;
+  const bool round_to_nearest = std::fegetround() == FE_TONEAREST;
   std::vector<std::pair<std::uint64_t, std::uint64_t>> counts(workers);
   std::vector<std::exception_ptr> errors(workers);
   parallel_rows(graph.vertices(), workers,
     [&](std::uint64_t begin, std::uint64_t end, int worker) {
       try {
-        Graph source(offsets_path, indices_path, weights_path,
-                     graph.vertices(), "stream");
-        auto active_edge = worker_offsets[worker];
-        for (auto first = begin + 1; first <= end;) {
-          const auto rows = std::min(source.bounded_rows(first,
-            chunk_rows, max_edges, true), end - first + 1);
-          source.visit(first, rows,
-            [&](std::uint64_t head, std::uint64_t tail,
-                float weight, std::uint64_t) {
-              if (weight < threshold) return;
-              const auto sample_edge = active_edge++;
-              const double period = max_weight /
-                std::max(static_cast<double>(weight), 1e-6);
-              if (!massive_umap_due(epoch, period)) return;
-              const int negatives = massive_umap_negative_count(
-                epoch, period, negative_rate);
-              const int sampled = massive_umap_synchronized_edge(
-                layout, delta,
-                head - 1, tail - 1, dimensions, a, b, gamma,
-                alpha, scale, negatives, graph.vertices(), seed,
-                epoch, sample_edge);
-              ++counts[worker].first;
-              counts[worker].second += sampled;
-            }, false);
-          first += rows;
+        const auto update = [&](std::uint64_t head, std::uint64_t tail,
+            int negatives, std::uint64_t sample_edge) {
+          const int sampled = massive_umap_synchronized_edge(
+            layout, delta, head, tail, dimensions, a, b, gamma,
+            alpha, scale, negatives, graph.vertices(), seed,
+            epoch, sample_edge);
+          ++counts[worker].first;
+          counts[worker].second += sampled;
+        };
+        const auto due = [&](float weight) {
+          const double period = max_weight /
+            std::max(static_cast<double>(weight), 1e-6);
+          return massive_umap_due(epoch, period) ?
+            massive_umap_negative_count(epoch, period, negative_rate) : -1;
+        };
+        if constexpr (resident_umap::is_resident<Graph>::value) {
+          MassiveUmapPairBatch batch;
+          const auto apply_batch = [&] {
+            counts[worker].second += batch.flush(layout, delta, dimensions,
+              a, b, gamma, alpha, scale, graph.vertices(), seed, epoch);
+          };
+          graph.visit_active(begin, end,
+            [&](std::uint64_t head, std::uint64_t tail, float weight,
+                std::uint64_t forward, std::uint64_t reverse) {
+              const int negatives = due(weight);
+              if (negatives < 0) return;
+              if (round_to_nearest) {
+                batch.enqueue(layout, dimensions, graph.vertices(), seed,
+                  epoch, head, tail, negatives, forward, reverse);
+                if (batch.count == 12) apply_batch();
+                counts[worker].first += 2;
+              } else {
+                update(head, tail, negatives, forward);
+                update(tail, head, negatives, reverse);
+              }
+            });
+          apply_batch();
+          batch.publish(delta, dimensions);
+        } else {
+          Graph source(offsets_path, indices_path, weights_path,
+                       graph.vertices(), "stream");
+          auto active_edge = worker_offsets[worker];
+          for (auto first = begin + 1; first <= end;) {
+            const auto rows = std::min(source.bounded_rows(first,
+              chunk_rows, max_edges, true), end - first + 1);
+            source.visit(first, rows,
+              [&](std::uint64_t head, std::uint64_t tail,
+                  float weight, std::uint64_t) {
+                if (weight < threshold) return;
+                const auto sample_edge = active_edge++;
+                const int negatives = due(weight);
+                if (negatives >= 0)
+                  update(head - 1, tail - 1, negatives, sample_edge);
+              }, false);
+            first += rows;
+          }
         }
       } catch (...) {
         errors[worker] = std::current_exception();
@@ -6682,10 +6868,8 @@ List massive_umap_cpu_fit(Graph& graph, int row_bits,
     std::uint64_t initial_negative, int checkpoint_every,
     SEXP checkpoint_callback,
     const std::string& layout_storage, int n_threads,
-    const std::string& cpu_update) {
+    const std::string& cpu_update, std::vector<float> resident = {}) {
   const double n_vertices = static_cast<double>(graph.vertices());
-  FileMatrixSource init(init_path, init_format, "stream", n_vertices,
-                        dimensions);
   const auto elements = checked_product(graph.vertices(), dimensions);
   const auto bytes = checked_product(elements, 4);
   if (static_cast<std::uint64_t>(n_threads) > graph.vertices()) {
@@ -6707,27 +6891,31 @@ List massive_umap_cpu_fit(Graph& graph, int row_bits,
       delta_bytes) / 64.0));
   const auto max_edges = static_cast<std::uint64_t>(edge_capacity);
   std::unique_ptr<MappedUmapLayout> mapped;
-  std::vector<float> resident;
-  if (layout_storage == "mmap") {
-    mapped.reset(new MappedUmapLayout(output, init, graph.vertices(),
-                                     dimensions, chunk_rows, bytes,
-                                     start_epoch > 0));
-  } else {
-    resident.resize(static_cast<std::size_t>(elements));
-    for (std::uint64_t row = 0; row < graph.vertices();) {
-      const auto count = std::min<std::uint64_t>(chunk_rows,
-        graph.vertices() - row);
-      init.read_rows(row, count,
-                     resident.data() + row * dimensions);
-      row += count;
+  if (resident.empty()) {
+    FileMatrixSource init(init_path, init_format, "stream", n_vertices,
+                          dimensions);
+    if (layout_storage == "mmap") {
+      mapped = std::make_unique<MappedUmapLayout>(output, init, graph.vertices(),
+        dimensions, chunk_rows, bytes, start_epoch > 0);
+    } else {
+      resident.resize(static_cast<std::size_t>(elements));
+      for (std::uint64_t row = 0; row < graph.vertices();) {
+        const auto count = std::min<std::uint64_t>(chunk_rows,
+          graph.vertices() - row);
+        init.read_rows(row, count, resident.data() + row * dimensions);
+        row += count;
+      }
     }
   }
   float* layout = mapped ? mapped->data() : resident.data();
+  constexpr bool reciprocal =
+    resident_umap::is_resident<Graph>::value;
   float max_weight = 0.0f;
-  massive_umap_scan(graph, chunk_rows, max_edges,
+  if constexpr (reciprocal) max_weight = graph.maximum();
+  else massive_umap_scan(graph, chunk_rows, max_edges,
     [&](std::uint64_t, std::uint64_t, float weight, std::uint64_t) {
-    max_weight = std::max(max_weight, weight);
-  });
+      max_weight = std::max(max_weight, weight);
+    });
   if (!(max_weight > 0.0f)) {
     Rcpp::stop("The experimental UMAP graph has no positive edges.");
   }
@@ -6755,8 +6943,8 @@ List massive_umap_cpu_fit(Graph& graph, int row_bits,
       std::min(limit, std::ldexp(1.0, 20)))));
     delta.reset(new std::atomic<std::int64_t>[
       static_cast<std::size_t>(elements)]);
-    worker_offsets = massive_umap_worker_offsets(graph, n_threads,
-      chunk_rows, max_edges, min_sample_weight);
+    if constexpr (!reciprocal) worker_offsets = massive_umap_worker_offsets(
+      graph, n_threads, chunk_rows, max_edges, min_sample_weight);
   }
   std::uint64_t positive_updates = initial_positive;
   std::uint64_t negative_updates = initial_negative;
@@ -6772,7 +6960,7 @@ List massive_umap_cpu_fit(Graph& graph, int row_bits,
         negative_sample_rate, learning_rate, curve.first,
         curve.second, repulsion_strength, seed, max_weight,
         delta_scale, worker_offsets);
-    } else {
+    } else if constexpr (!reciprocal) {
       counts = massive_umap_ordered_tail(graph, layout,
         dimensions, chunk_rows, max_edges, epoch, epoch + 1,
         n_epochs, negative_sample_rate, learning_rate,
@@ -6812,10 +7000,58 @@ List massive_umap_cpu_fit(Graph& graph, int row_bits,
     Rcpp::Named("n_vertices") = static_cast<double>(graph.vertices()),
     Rcpp::Named("n_edges") = static_cast<double>(graph.edges()),
     Rcpp::Named("optimizer_row_bits") = row_bits,
+    Rcpp::Named("resident_update_strategy") =
+      reciprocal && std::fegetround() == FE_TONEAREST ?
+        "paired_prefetch_fixed_point" : "direct_fixed_point",
     Rcpp::Named("positive_updates") =
       static_cast<double>(positive_updates),
     Rcpp::Named("negative_updates") =
-      static_cast<double>(negative_updates));
+       static_cast<double>(negative_updates));
+}
+
+constexpr std::uint64_t kResidentUmapReserve = 128ULL * 1024 * 1024;
+constexpr int kResidentSpectralIterations = 50;
+
+int spectral_basis_columns(std::uint64_t rows, int dimensions) {
+  return static_cast<int>(std::min<std::uint64_t>(
+    rows - 1, std::max(dimensions + 6, 8)));
+}
+
+struct ResidentSpectral {
+  std::vector<float> layout;
+  std::uint64_t peak_bytes = 0;
+  int workers = 0, products = 0;
+  double reformat_seconds = 0.0;
+};
+
+template<class Vertex>
+ResidentSpectral massive_umap_resident_spectral(
+    resident_umap::ResidentPairsT<Vertex>& graph, int dimensions, int block,
+    int seed, int chunk_rows, int workers, double memory_limit);
+
+template<class Vertex, bool Wide>
+resident_umap::ResidentPairsT<Vertex> massive_umap_preload_resident(
+    const std::string& offsets, const std::string& indices,
+    const std::string& weights, double vertices, int chunk_rows,
+    std::uint64_t workspace, std::uint64_t spectral_workspace,
+    double memory_limit) {
+  using Graph = FixedCsrGraphSource<Vertex, Wide>;
+  Graph source(offsets, indices, weights, vertices, "stream");
+  const auto block = static_cast<std::uint64_t>(std::min(chunk_rows, 8192));
+  const auto reader = (block + 1) * 8 + 65536 * (Graph::index_size() + 4);
+  return resident_umap::ResidentPairsT<Vertex>(
+    source.vertices(), source.edges(), reader + kResidentUmapReserve,
+    workspace, spectral_workspace, memory_limit, [&](auto consume) {
+      for (std::uint64_t first = 1; first <= source.vertices();) {
+        const auto rows = std::min(block, source.vertices() - first + 1);
+        source.visit(first, rows, [&](std::uint64_t head, std::uint64_t tail,
+                     float weight, std::uint64_t) {
+          consume(head - 1, tail - 1, weight);
+        });
+        first += rows;
+        Rcpp::checkUserInterrupt();
+      }
+    });
 }
 
 }  // namespace
@@ -6839,9 +7075,12 @@ List massive_umap_optimize_cpp(std::string offsets_path,
                                SEXP checkpoint_callback = R_NilValue,
                                std::string layout_storage = "memory",
                                int n_threads = 1,
-                               std::string cpu_update = "sgd") {
+                               std::string cpu_update = "sgd",
+                               bool resident_graph = false) {
   require_little_endian();
-  if (dimensions < 2 || dimensions > 3 || n_epochs < 2 ||
+  const bool spectral = init_format == "spectral";
+  if ((spectral && (!resident_graph || !init_path.empty() || start_epoch != 0)) ||
+      dimensions < 2 || dimensions > 3 || n_epochs < 2 ||
       negative_sample_rate < 0 || negative_sample_rate > 1000 ||
       !std::isfinite(learning_rate) || learning_rate <= 0.0 ||
       !std::isfinite(min_dist) || min_dist < 0.0 || min_dist > 1.0 ||
@@ -6854,7 +7093,9 @@ List massive_umap_optimize_cpp(std::string offsets_path,
       (layout_storage != "memory" && layout_storage != "mmap") ||
       n_threads < 1 || n_threads > 128 ||
       (cpu_update != "sgd" && cpu_update != "synchronized") ||
-      (cpu_update == "sgd" && n_threads != 1)) {
+      (cpu_update == "sgd" && n_threads != 1) ||
+      (resident_graph && (layout_storage != "memory" ||
+                         cpu_update != "synchronized"))) {
     Rcpp::stop("Invalid experimental UMAP optimizer settings.");
   }
   const auto initial_positive = whole_number(positive_done,
@@ -6864,6 +7105,114 @@ List massive_umap_optimize_cpp(std::string offsets_path,
   if (layout_storage == "mmap" &&
       init_path == output + ".part") {
     Rcpp::stop("UMAP mapped input cannot be its output .part file.");
+  }
+  const bool framed_input = offsets_path.empty() && weights_path.empty();
+  if (framed_input && !resident_graph)
+    Rcpp::stop("A framed UMAP graph requires resident CPU optimization.");
+  if (resident_graph) {
+    const auto rows = whole_number(n_vertices, "n_vertices");
+    if (!std::isfinite(memory_limit_bytes))
+      Rcpp::stop("Resident UMAP requires a finite RAM budget.");
+    const auto workspace = kResidentUmapReserve + rows * dimensions * 12;
+    const int block = spectral ? spectral_basis_columns(rows, dimensions) : 0;
+    if (spectral && (rows <= static_cast<std::uint64_t>(dimensions) ||
+        checked_product(rows, block) > std::vector<double>().max_size()))
+      Rcpp::stop("Invalid resident UMAP spectral basis extent.");
+    // One FP64 basis, a product column, and the inverse-degree vector.
+    const auto spectral_workspace = spectral ?
+      kResidentUmapReserve + rows * (block + 2) * sizeof(double) : 0;
+    using Clock = std::chrono::steady_clock;
+    const auto elapsed_since = [](Clock::time_point start) {
+      return std::chrono::duration<double>(Clock::now() - start).count();
+    };
+    std::ifstream framed_file;
+    std::unique_ptr<resident_umap::framed::Reader> framed;
+    std::uint64_t frame_workspace = 0;
+    if (framed_input) {
+      framed_file.open(indices_path, std::ios::binary);
+      if (!framed_file) Rcpp::stop("Cannot open the framed UMAP graph.");
+      framed = std::make_unique<resident_umap::framed::Reader>(framed_file);
+      if (framed->rows() != rows)
+        Rcpp::stop("Framed UMAP graph row count differs from n_vertices.");
+      frame_workspace = framed->workspace_bytes();
+    }
+    auto fit = [&](auto id, auto wide) {
+      const auto started = Clock::now();
+      using Vertex = decltype(id);
+      auto graph = [&] {
+        if (!framed) return massive_umap_preload_resident<Vertex,
+          decltype(wide)::value>(offsets_path, indices_path, weights_path,
+          n_vertices, chunk_rows, workspace, spectral_workspace,
+          memory_limit_bytes);
+        return resident_umap::ResidentPairsT<Vertex>(
+          rows, framed->edges(), frame_workspace + kResidentUmapReserve,
+          workspace, spectral_workspace, memory_limit_bytes,
+          [&](auto consume) {
+            framed->visit(consume, [] { Rcpp::checkUserInterrupt(); });
+          });
+      }();
+      if (framed) {
+        framed.reset();
+        framed_file.close();
+      }
+      const auto spectral_started = Clock::now();
+      auto initial = spectral ? massive_umap_resident_spectral(
+        graph, dimensions, block, seed, chunk_rows, n_threads,
+        memory_limit_bytes) : ResidentSpectral{};
+      const auto spectral_peak = initial.peak_bytes;
+      const double spectral_seconds = spectral ?
+        elapsed_since(spectral_started) : 0.0;
+      graph.pack_active(n_epochs, workspace, memory_limit_bytes,
+                        [] { Rcpp::checkUserInterrupt(); });
+      const double elapsed = elapsed_since(started) - spectral_seconds;
+      auto built = massive_umap_cpu_fit(graph, 64, "", "", "", init_path,
+        init_format, output, dimensions, n_epochs, negative_sample_rate,
+        learning_rate, min_dist, repulsion_strength, seed, chunk_rows,
+        memory_limit_bytes, start_epoch, initial_positive, initial_negative,
+        checkpoint_every, checkpoint_callback, layout_storage, n_threads,
+        cpu_update, std::move(initial.layout));
+      built["backend_used"] = "native_cpu_umap_resident_reciprocal";
+      built["resident_pair_bytes"] = static_cast<double>(graph.pair_bytes());
+      built["resident_graph_bytes"] =
+        static_cast<double>(graph.retained_bytes());
+      built["resident_active_pairs"] =
+        static_cast<double>(graph.active_pairs());
+      built["resident_overflow_pairs"] =
+        static_cast<double>(graph.overflows());
+      built["resident_vertex_id_bits"] = static_cast<int>(sizeof(Vertex) * 8);
+      built["resident_rank_storage"] = graph.dense_ranks() ?
+        "separate_dense" : "packed_with_overflow";
+      built["resident_packing_peak_bytes"] = static_cast<double>(
+        graph.pack_bytes());
+      built["directed_csr_retained_bytes"] = 0.0;
+      built["resident_input_encoding"] = framed_input ?
+        "lossless_directed_frames_v3" : "raw_directed_csr";
+      if (framed_input) built["resident_frame_workspace_bytes"] =
+        static_cast<double>(frame_workspace);
+      built["resident_preparation_seconds"] = elapsed;
+      built["resident_spectral_seconds"] = spectral_seconds;
+      built["resident_spectral_peak_bytes"] =
+        static_cast<double>(spectral_peak);
+      built["resident_spectral_basis_columns"] = block;
+      built["resident_spectral_product_columns"] = initial.products;
+      built["resident_spectral_workers"] = initial.workers;
+      built["resident_spectral_reformat_seconds"] = initial.reformat_seconds;
+      built["resident_spectral_iterations"] =
+        spectral ? kResidentSpectralIterations : 0;
+      built["estimated_peak_ram_bytes"] = static_cast<double>(std::max({
+        graph.preload_bytes(), graph.pack_bytes(), spectral_peak,
+        graph.retained_bytes() + workspace
+      }));
+      return built;
+    };
+    if (framed) {
+      if (framed->endpoint_bytes() == 8)
+        return fit(std::uint64_t{}, std::true_type{});
+      if (rows > std::numeric_limits<std::int32_t>::max())
+        return fit(std::uint32_t{}, std::true_type{});
+      return fit(std::uint32_t{}, std::false_type{});
+    }
+    return with_graph_encoding(indices_path, n_vertices, fit);
   }
   return with_csr_source(offsets_path, indices_path, weights_path,
     n_vertices, "stream", [&](auto& graph, auto wide) {
@@ -8619,56 +8968,69 @@ SpectralCudaCache spectral_cuda_cache(CsrGraphSource& graph, int block,
 }
 #endif
 
-template <typename Normalize, typename Reference>
+template <bool ColumnMajor>
+std::uint64_t spectral_basis_offset(std::uint64_t row, int col,
+                                    std::uint64_t n, int block) {
+  if constexpr (ColumnMajor) return col * n + row;
+  return row * block + col;
+}
+
+template <bool ColumnMajor, typename Normalize, typename Reference>
 double spectral_stream_project(std::vector<double>& q, std::uint64_t n,
                                int block, int first, int last,
                                Normalize normalized, Reference reference) {
   std::array<double, 9> dots{};
   for (std::uint64_t row = 0; row < n; ++row) {
     const double direction = normalized(row);
-    const double* values = q.data() + row * block;
     for (int col = first; col < last; ++col) {
-      dots[col] += values[col] * direction;
+      dots[col] += q[spectral_basis_offset<ColumnMajor>(row, col, n, block)]
+        * direction;
     }
   }
   double norm = 0.0;
   for (std::uint64_t row = 0; row < n; ++row) {
     const double direction = reference(row);
-    double* values = q.data() + row * block;
     for (int col = first; col < last; ++col) {
-      values[col] -= dots[col] * direction;
+      q[spectral_basis_offset<ColumnMajor>(row, col, n, block)] -=
+        dots[col] * direction;
     }
-    norm += values[first] * values[first];
+    const double value =
+      q[spectral_basis_offset<ColumnMajor>(row, first, n, block)];
+    norm += value * value;
   }
   return norm;
 }
 
+template <bool ColumnMajor = false>
 void spectral_stream_orthogonalize(std::vector<double>& q,
                                    std::uint64_t n, int block,
                                    const std::vector<double>& inv_degree,
                                    double inv_sqrt_volume,
                                    std::mt19937& rng) {
+  const auto value = [&](std::uint64_t row, int col) -> double& {
+    return q[spectral_basis_offset<ColumnMajor>(row, col, n, block)];
+  };
   const auto trivial = [&](std::uint64_t row) {
     const double inv = inv_degree[row];
     return inv > 0.0 ? inv_sqrt_volume / inv : 0.0;
   };
   // Accumulate the next column's norm as each row is projected.
-  double norm = spectral_stream_project(q, n, block, 0, block,
-                                       trivial, trivial);
+  double norm = spectral_stream_project<ColumnMajor>(
+    q, n, block, 0, block, trivial, trivial);
   std::normal_distribution<double> normal(0.0, 1.0);
   for (int col = 0; col < block; ++col) {
     if (!std::isfinite(norm) || norm <= 1e-20) {
       for (std::uint64_t row = 0; row < n; ++row) {
-        q[row * block + col] = normal(rng);
+        value(row, col) = normal(rng);
       }
-      norm = spectral_stream_project(q, n, block, col, col + 1,
-                                     trivial, trivial);
+      norm = spectral_stream_project<ColumnMajor>(
+        q, n, block, col, col + 1, trivial, trivial);
       for (int prior = 0; prior < col; ++prior) {
         const auto reference = [&](std::uint64_t row) {
-          return q[row * block + prior];
+          return value(row, prior);
         };
-        norm = spectral_stream_project(q, n, block, col, col + 1,
-                                       reference, reference);
+        norm = spectral_stream_project<ColumnMajor>(
+          q, n, block, col, col + 1, reference, reference);
       }
       if (!std::isfinite(norm) || norm <= 1e-20) {
         Rcpp::stop("Streamed spectral basis lost rank.");
@@ -8676,11 +9038,12 @@ void spectral_stream_orthogonalize(std::vector<double>& q,
     }
     const double scale = 1.0 / std::sqrt(norm);
     const auto entry = [&](std::uint64_t row) -> double& {
-      return q[row * block + col];
+      return value(row, col);
     };
     if (col + 1 < block) {
       // Normalization precedes each dot product in the same row order.
-      norm = spectral_stream_project(q, n, block, col + 1, block,
+      norm = spectral_stream_project<ColumnMajor>(
+        q, n, block, col + 1, block,
         [&](std::uint64_t row) { return entry(row) *= scale; }, entry);
     } else {
       for (std::uint64_t row = 0; row < n; ++row) entry(row) *= scale;
@@ -8691,6 +9054,11 @@ void spectral_stream_orthogonalize(std::vector<double>& q,
 std::vector<int> spectral_stream_ritz(std::vector<double>& projected,
                                       std::vector<double>& rotation,
                                       int block) {
+  for (int a = 0; a < block; ++a) {
+    for (int b = a + 1; b < block; ++b) {
+      projected[b * block + a] = projected[a * block + b];
+    }
+  }
   rotation.assign(static_cast<std::size_t>(block) * block, 0.0);
   for (int col = 0; col < block; ++col) {
     rotation[static_cast<std::size_t>(col) * block + col] = 1.0;
@@ -8747,6 +9115,213 @@ std::vector<int> spectral_stream_ritz(std::vector<double>& projected,
   });
   return order;
 }
+
+struct SpectralRows {
+  const double* values;
+  std::uint64_t row_stride;
+  std::uint64_t column_stride;
+};
+
+double spectral_layout_coordinate(SpectralRows rows, std::uint64_t row,
+    int eigen_col,
+    const std::vector<double>& rotation, int block) {
+  double value = 0.0;
+  const auto* values = rows.values + row * rows.row_stride;
+  for (int basis = 0; basis < block; ++basis)
+    value += values[basis * rows.column_stride] *
+      rotation[basis * block + eigen_col];
+  return value;
+}
+
+template <typename BasisRows>
+double spectral_layout_scale(std::uint64_t n, int n_components, int block,
+    int chunk_rows, const BasisRows& basis_rows,
+    const std::vector<int>& order, const std::vector<double>& rotation,
+    std::vector<double>& mean) {
+  std::vector<double> minimum(n_components, std::numeric_limits<double>::max());
+  std::vector<double> maximum(n_components,
+    -std::numeric_limits<double>::max());
+  for (std::uint64_t first = 0; first < n;) {
+    const auto rows = std::min<std::uint64_t>(chunk_rows, n - first);
+    const auto basis = basis_rows(first, rows);
+    for (std::uint64_t row = 0; row < rows; ++row) {
+      for (int col = 0; col < n_components; ++col) {
+        const auto value = spectral_layout_coordinate(basis, row, order[col],
+          rotation, block);
+        if (!std::isfinite(value)) Rcpp::stop("Spectral basis is nonfinite.");
+        mean[col] += value;
+        minimum[col] = std::min(minimum[col], value);
+        maximum[col] = std::max(maximum[col], value);
+      }
+    }
+    first += rows;
+    Rcpp::checkUserInterrupt();
+  }
+  double max_abs = 0.0;
+  for (int col = 0; col < n_components; ++col) {
+    mean[col] /= static_cast<double>(n);
+    max_abs = std::max({max_abs, maximum[col] - mean[col],
+      mean[col] - minimum[col]});
+  }
+  if (!std::isfinite(max_abs) || max_abs <= 0.0) {
+    Rcpp::stop("Streamed spectral initialization collapsed.");
+  }
+  return 10.0 / max_abs;
+}
+
+void spectral_layout_block(SpectralRows basis, std::uint64_t rows,
+    int n_components, int block, const std::vector<int>& order,
+    const std::vector<double>& rotation, const std::vector<double>& mean,
+    double scale, std::normal_distribution<double>& jitter,
+    std::mt19937& rng, float* target) {
+  for (std::uint64_t row = 0; row < rows; ++row) {
+    for (int col = 0; col < n_components; ++col) {
+      const double value = (spectral_layout_coordinate(basis, row,
+        order[col], rotation, block) - mean[col]) * scale + jitter(rng);
+      if (!std::isfinite(value) ||
+          std::abs(value) > std::numeric_limits<float>::max())
+        Rcpp::stop("Streamed spectral coordinate is invalid.");
+      target[row * n_components + col] = static_cast<float>(value);
+    }
+  }
+}
+
+template<class Scan>
+std::vector<float> massive_umap_spectral_fit(std::uint64_t n,
+    int dimensions, int block, int seed, int chunk_rows, int products,
+    const Scan& scan) {
+  std::mt19937 rng(static_cast<std::uint32_t>(seed));
+  std::normal_distribution<double> normal(0.0, 1.0);
+  std::vector<double> q(checked_product(n, block));
+  std::vector<double> projected(block * block, 0.0);
+  const auto interrupt = [] { Rcpp::checkUserInterrupt(); };
+  {
+    std::vector<double> inv_degree(n, 0.0);
+    std::vector<double> product(checked_product(n, products));
+    scan([&](auto a, auto b, float weight) {
+      inv_degree[a] += weight;
+      inv_degree[b] += weight;
+    }, interrupt);
+    const double volume = std::accumulate(inv_degree.begin(),
+                                          inv_degree.end(), 0.0);
+    if (!std::isfinite(volume) || volume <= 0.0)
+      Rcpp::stop("Resident spectral graph has no positive edges.");
+    for (double& degree : inv_degree)
+      degree = degree > 0.0 ? 1.0 / std::sqrt(degree) : 0.0;
+    const double inv_sqrt_volume = 1.0 / std::sqrt(volume);
+
+    // Draw the original row-major RNG sequence into column-major storage.
+    for (std::uint64_t row = 0; row < n; ++row)
+      for (int col = 0; col < block; ++col)
+        q[col * n + row] = normal(rng);
+    spectral_stream_orthogonalize<true>(
+      q, n, block, inv_degree, inv_sqrt_volume, rng);
+    const auto multiply = [&](int col, int count) {
+      const double* basis = q.data() + col * n;
+      std::fill_n(product.begin(), n * count, 0.0);
+      // Each row receives lower then upper neighbors in increasing row order.
+      scan([&](std::uint64_t a, std::uint64_t b, float weight) {
+        const double ab = weight * inv_degree[a] * inv_degree[b];
+        const double ba = weight * inv_degree[b] * inv_degree[a];
+        product[a] += ab * basis[b];
+        product[b] += ba * basis[a];
+        if (count == 2) {
+          product[n + a] += ab * basis[n + b];
+          product[n + b] += ba * basis[n + a];
+        }
+      }, interrupt);
+    };
+    for (int iter = 0; iter < kResidentSpectralIterations; ++iter) {
+      for (int col = 0; col < block; col += products) {
+        const int count = std::min(products, block - col);
+        multiply(col, count);
+        std::copy_n(product.begin(), n * count, q.data() + col * n);
+      }
+      spectral_stream_orthogonalize<true>(
+        q, n, block, inv_degree, inv_sqrt_volume, rng);
+    }
+    for (int b = 0; b < block; b += products) {
+      const int count = std::min(products, block - b);
+      multiply(b, count);
+      for (int c = 0; c < count; ++c) {
+        for (int a = 0; a <= b + c; ++a) {
+          const double* basis = q.data() + a * n;
+          double& dot = projected[a * block + b + c];
+          for (std::uint64_t row = 0; row < n; ++row)
+            dot += basis[row] * product[c * n + row];
+        }
+      }
+    }
+  }
+  std::vector<double> rotation;
+  const auto order = spectral_stream_ritz(projected, rotation, block);
+  const auto basis_rows = [&](std::uint64_t first, std::uint64_t) {
+    return SpectralRows{q.data() + first, 1, n};
+  };
+  std::vector<double> mean(dimensions, 0.0);
+  const double scale = spectral_layout_scale(n, dimensions, block,
+    chunk_rows, basis_rows, order, rotation, mean);
+  std::vector<float> layout(checked_product(n, dimensions));
+  std::normal_distribution<double> jitter(0.0, 1e-4);
+  for (std::uint64_t first = 0; first < n;) {
+    const auto rows = std::min<std::uint64_t>(chunk_rows, n - first);
+    spectral_layout_block(basis_rows(first, rows), rows, dimensions, block,
+      order, rotation, mean, scale, jitter, rng,
+      layout.data() + first * dimensions);
+    first += rows;
+    interrupt();
+  }
+  return layout;
+}
+
+template<class Vertex>
+ResidentSpectral massive_umap_resident_spectral(
+    resident_umap::ResidentPairsT<Vertex>& graph, int dimensions, int block,
+    int seed, int chunk_rows, int workers, double memory_limit) {
+  using Clock = std::chrono::steady_clock;
+  const auto n = graph.vertices();
+  ResidentSpectral result;
+  if (graph.weighted_words_inline()) {
+    const resident_umap::SpectralTiles shape(graph, workers);
+    workers = static_cast<int>(std::min<std::uint64_t>(
+      std::min(workers, 40), (shape.tiles + 1) / 2));
+    const auto cap_peak = [&](int products) {
+      return shape.peak(block, products, dimensions, kResidentUmapReserve);
+    };
+    if (workers > 1 && cap_peak(1) <= memory_limit) {
+      result.workers = workers;
+      result.products = cap_peak(2) <= memory_limit ? 2 : 1;
+      result.peak_bytes = cap_peak(result.products);
+      const auto convert_start = Clock::now();
+      const auto interrupt = [] { Rcpp::checkUserInterrupt(); };
+      resident_umap::TiledWeights<Vertex> tiled(
+        shape, graph.move_weighted(), interrupt);
+      result.reformat_seconds =
+        std::chrono::duration<double>(Clock::now() - convert_start).count();
+      result.layout = massive_umap_spectral_fit(n, dimensions, block, seed,
+        chunk_rows, result.products, [&](const auto& apply, const auto& stop) {
+          tiled.visit(workers, apply, stop);
+        });
+      const auto restore_start = Clock::now();
+      graph.restore_weighted(std::move(tiled).restore(interrupt));
+      result.reformat_seconds +=
+        std::chrono::duration<double>(Clock::now() - restore_start).count();
+      return result;
+    }
+  }
+  result.workers = 1;
+  result.products = 1;
+  result.peak_bytes = graph.retained_bytes() +
+    n * (block + 2) * sizeof(double) + kResidentUmapReserve;
+  result.layout = massive_umap_spectral_fit(
+    n, dimensions, block, seed, chunk_rows, 1,
+    [&](const auto& apply, const auto& stop) {
+      graph.visit_weighted(apply, stop);
+    });
+
+  return result;
+}
+
 
 #ifdef FASTEMBEDR_HAS_CUDA
 int spectral_basis_load(const std::string& path, const std::string& signature,
@@ -8815,8 +9390,7 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
     bool stream_cuda, const std::string& checkpoint_signature) {
   constexpr std::size_t upload_tile = 4 * 1024 * 1024;
   const auto n = graph.vertices();
-  const int block = static_cast<int>(std::min<std::uint64_t>(
-    n - 1, std::max(n_components + 6, 8)));
+  const int block = spectral_basis_columns(n, n_components);
   if ((n_components != 2 && n_components != 3) ||
       block < n_components || spectral_n_iter < 1 ||
       spectral_n_iter > 1000 || chunk_rows < 1 || cpu_workers < 1 ||
@@ -9095,11 +9669,6 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
           projected[a * block + b] +=
             q[row * block + a] * z[row * block + b];
   }
-  for (int a = 0; a < block; ++a) {
-    for (int b = a + 1; b < block; ++b) {
-      projected[b * block + a] = projected[a * block + b];
-    }
-  }
   std::vector<double> rotation;
   const auto order = spectral_stream_ritz(projected, rotation, block);
   const auto basis_rows = [&](std::uint64_t first, std::uint64_t rows) {
@@ -9107,69 +9676,27 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
     if (cuda) {
       massive_umap_cuda_check(fastembedr_massive_spectral_cuda_basis(
         cuda.get(), first * block, rows * block, basis_buffer.data(), false));
-      return static_cast<const double*>(basis_buffer.data());
+      return SpectralRows{basis_buffer.data(),
+        static_cast<std::uint64_t>(block), 1};
     }
 #else
     (void)rows;
 #endif
-    return static_cast<const double*>(q.data() + first * block);
-  };
-  const auto coordinate = [&](const double* row, int component) {
-    double value = 0.0;
-    const int eigen_col = order[component];
-    for (int basis = 0; basis < block; ++basis)
-      value += row[basis] * rotation[basis * block + eigen_col];
-    return value;
+    return SpectralRows{q.data() + first * block,
+      static_cast<std::uint64_t>(block), 1};
   };
   std::vector<double> mean(n_components, 0.0);
-  std::vector<double> minimum(n_components, std::numeric_limits<double>::max());
-  std::vector<double> maximum(n_components,
-    -std::numeric_limits<double>::max());
-  for (std::uint64_t first = 0; first < n;) {
-    const auto rows = std::min<std::uint64_t>(chunk_rows, n - first);
-    const auto* basis = basis_rows(first, rows);
-    for (std::uint64_t row = 0; row < rows; ++row) {
-      for (int col = 0; col < n_components; ++col) {
-        const auto value = coordinate(basis + row * block, col);
-        if (!std::isfinite(value)) Rcpp::stop("Spectral basis is nonfinite.");
-        mean[col] += value;
-        minimum[col] = std::min(minimum[col], value);
-        maximum[col] = std::max(maximum[col], value);
-      }
-    }
-    first += rows;
-    Rcpp::checkUserInterrupt();
-  }
-  double max_abs = 0.0;
-  for (int col = 0; col < n_components; ++col) {
-    mean[col] /= static_cast<double>(n);
-    max_abs = std::max({max_abs, maximum[col] - mean[col],
-      mean[col] - minimum[col]});
-  }
-  if (!std::isfinite(max_abs) || max_abs <= 0.0) {
-    Rcpp::stop("Streamed spectral initialization collapsed.");
-  }
+  const double scale = spectral_layout_scale(n, n_components, block,
+    chunk_rows, basis_rows, order, rotation, mean);
   const double ritz_seconds = seconds_since(ritz_started);
   const auto write_started = Clock::now();
   Float32Sink sink(output);
   std::normal_distribution<double> jitter(0.0, 1e-4);
   std::vector<float> buffer(checked_product(chunk_rows, n_components));
-  const double scale = 10.0 / max_abs;
   for (std::uint64_t first = 0; first < n;) {
     const auto rows = std::min<std::uint64_t>(chunk_rows, n - first);
-    const auto* basis = basis_rows(first, rows);
-    for (std::uint64_t local = 0; local < rows; ++local) {
-      for (int col = 0; col < n_components; ++col) {
-        const double value = (coordinate(basis + local * block, col) -
-          mean[col]) * scale + jitter(rng);
-        if (!std::isfinite(value) ||
-            std::abs(value) > std::numeric_limits<float>::max()) {
-          Rcpp::stop("Streamed spectral coordinate is invalid.");
-        }
-        buffer[local * n_components + col] =
-          static_cast<float>(value);
-      }
-    }
+    spectral_layout_block(basis_rows(first, rows), rows, n_components, block,
+      order, rotation, mean, scale, jitter, rng, buffer.data());
     sink.append(buffer.data(), rows * n_components);
     first += rows;
     Rcpp::checkUserInterrupt();

@@ -125,7 +125,7 @@ to \code{n_neighbors}.}
 \item{massive}{\code{"off"} (default), experimental \code{"landmark"},
 or \code{"out_of_core_graph"}. When omitted, a prepared file-backed graph
 selects full-graph mode; a file-backed matrix selects a full fit unless
-landmarks are supplied. A prepared graph needs file-backed \code{init}.
+landmarks are supplied. A file-backed graph fit needs file-backed \code{init}.
 Build the graph with \code{\link[=massive_umap_fuzzy_graph]{massive_umap_fuzzy_graph()}}. The experimental
 CUDA full-graph route requires a device-resident 2D layout.}
 
@@ -175,15 +175,16 @@ otherwise it reports and runs approximate landmark UMAP. The landmark
 route requires a file-backed \code{\link[=massive_matrix]{massive_matrix()}} and a new \code{.f32} output.}
 
 \item{init}{File-backed 2D or 3D initial coordinates for experimental
-full-graph UMAP. Other routes do not accept this argument.}
+full-graph UMAP. A resident CPU graph fit can instead compute its
+own spectral initialization in RAM.}
 
 \item{layout_storage}{\code{"memory"} (default), \code{"mmap"} for a writable
 CPU mapping, or \code{"managed"} for CUDA managed-memory coordinates in
 experimental full-graph UMAP. CUDA rejects \code{"mmap"}.}
 
 \item{checkpoint}{Save file-backed workflow stages and completed batches.
-Resident fits, including wide CSR fits, cannot checkpoint or resume.
-An interrupted resident fit must restart from the beginning. A one-call
+Resident matrix fits cannot checkpoint or resume. Resident saved-graph
+fits can save completed optimizer epochs. A one-call
 file-backed fit records source-identified stages and uses the
 restartable global graph sort, which needs more SSD space than the
 default bucketed sort.}
@@ -193,8 +194,8 @@ Changed input, backend, or fit controls fail without recomputation.
 One-call recovery requires a committed stage or native checkpoint;
 an incomplete stage with no valid checkpoint fails closed, except that
 an incomplete owned spectral output is rebuilt from the verified graph.
-Reusing a prepared resident graph starts a new fit; it does not resume
-completed optimizer epochs.}
+A resident saved-graph resume reloads its verified graph into RAM and
+continues from the committed optimizer epoch.}
 
 \item{cpu_update}{\code{"sgd"} (default) uses ordered single-worker updates.
 \code{"synchronized"} enables deterministic multicore CPU updates for
@@ -207,7 +208,14 @@ and does not guarantee recall; audit the resulting graph separately.}
 \item{storage}{\code{"auto"}, \code{"resident"}, or \code{"file_backed"}. When omitted,
 uses \code{options(storage = ...)}. Explicit \code{"resident"} on a
 \code{\link[=massive_matrix]{massive_matrix()}} file descriptor loads float32 input after a RAM and
-\code{memory_limit} check; the limit does not bound the subsequent fit.}
+\code{memory_limit} check; the limit does not bound the subsequent fit.
+A validated symmetric fuzzy CSR graph can use \code{"resident"} with CPU,
+\code{cpu_update = "synchronized"}, and a new \code{output}.
+The optimizer loads one copy of each reciprocal edge and retains the
+graph and coordinates in RAM under \code{memory_limit}. When \code{init} is
+omitted, independent FP64 spectral initialization uses the resident
+graph and one product column as scratch. The fit writes the coordinates
+to a file. This route accepts exact row counts through \code{2^32 - 1}.}
 
 \item{target_recall}{Requested KNN tuning tier: \code{0.9}, \code{0.95}, or \code{0.99}.
 \code{NULL} uses \code{options(fastEmbedR.target_recall = ...)}, then \code{0.99}.
@@ -215,12 +223,12 @@ Non-default tiers require resident or full file-backed input without
 landmarks or supplied KNN. An exact KNN route remains exact.}
 }
 \value{
-Resident fits return a \code{fastEmbedR_embedding}; landmark fits
+Resident matrix fits return a \code{fastEmbedR_embedding}; landmark fits
 also contain \code{model} for \code{\link[=project_landmark_model]{project_landmark_model()}}. File-backed full
-fits return a \code{\link[=massive_matrix]{massive_matrix()}} descriptor with output and stage
-metadata. File-backed landmark projection may return a
-\code{fastEmbedR_massive_projection}. Use \code{\link[=massive_read_rows]{massive_read_rows()}} to inspect
-bounded output rows without loading the full result.
+fits and resident saved-graph fits return a \code{\link[=massive_matrix]{massive_matrix()}} descriptor
+with output and stage metadata. File-backed landmark projection may
+return a \code{fastEmbedR_massive_projection}. Use \code{\link[=massive_read_rows]{massive_read_rows()}} to
+inspect bounded output rows.
 }
 \description{
 \code{umap()} is a small convenience wrapper. If \code{data} is already a list of KNN

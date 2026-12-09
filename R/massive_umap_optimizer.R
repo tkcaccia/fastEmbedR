@@ -54,6 +54,9 @@
 #' @param checkpoint Save a full coordinate snapshot at completed epochs.
 #' @param resume Continue a matching interrupted fit on the same backend.
 #' @param checkpoint_every Number of epochs between snapshots.
+#' @param resident_graph Keep a validated reciprocal CPU graph in RAM.
+#' @param resident_dimensions Coordinates to compute when a resident graph
+#'   fit omits `init`. Must be two or three.
 #' @return An experimental file-backed `fastEmbedR_massive_matrix`.
 #' @keywords internal
 massive_umap_optimize <- function(graph, init, output,
@@ -63,12 +66,21 @@ massive_umap_optimize <- function(graph, init, output,
         backend = "cpu",
         n.cores = 1L, checkpoint = FALSE, resume = FALSE,
         checkpoint_every = 10L, layout_storage = "memory",
-        devices = NULL, cpu_update = "sgd") {
+        devices = NULL, cpu_update = "sgd", resident_graph = FALSE,
+        resident_dimensions = NULL) {
+    if (resident_graph) massive_umap_validate_resident(graph, backend,
+        cpu_update, layout_storage)
+    if (resident_graph && is.null(init)) init <-
+        list(format = "spectral", path = "", nrow = graph$n_vertices,
+            ncol = validate_n_components(resident_dimensions))
     plan <- massive_umap_optimize_plan(graph, init, output,
         n_epochs, negative_sample_rate, learning_rate, min_dist,
         repulsion_strength, seed, chunk_rows, memory_limit,
         backend, n.cores, layout_storage, resume, devices,
-        cpu_update)
+        cpu_update, resident_graph)
+    if (resident_graph) plan$parameters$graph_storage <- "resident_reciprocal"
+    if (identical(init$format, "spectral"))
+        plan$parameters$initialization <- "resident_spectral"
     message("EXPERIMENTAL full-graph UMAP: ", graph$n_vertices,
         " rows; ", graph$n_edges, " edges; backend=", backend,
         "; layout storage=", if (backend == "cuda" &&
@@ -91,6 +103,18 @@ massive_umap_optimize <- function(graph, init, output,
         massive_umap_validate_cuda_fit(plan, graph, built, saved)
     massive_umap_result(plan, graph, init, built, saved, checkpoint,
         layout_storage)
+}
+
+massive_umap_validate_resident <- function(graph, backend, cpu_update,
+        layout_storage) {
+    if (!identical(backend, "cpu") || !identical(cpu_update, "synchronized") ||
+        !identical(layout_storage, "memory")) stop(
+        "Resident saved-graph UMAP requires CPU, synchronized updates, ",
+        "and in-memory layout.", call. = FALSE)
+    if (isTRUE(graph$n_vertices > 2^32 - 1) &&
+        !identical(tools::file_ext(graph$indices_path), "u64")) stop(
+        "Resident saved-graph UMAP requires uint64 IDs at this row count.",
+        call. = FALSE)
 }
 
 validate_massive_metal_umap_fit <- function(built) {
@@ -174,7 +198,8 @@ massive_umap_native_fit <- function(graph, init, plan, saved,
         plan$chunk_rows, plan$limit, saved$epoch,
         saved$positive, saved$negative, saved$every,
         saved$progress, layout_storage, plan$n.cores,
-        plan$cpu_update)
+        plan$cpu_update,
+        identical(plan$parameters$graph_storage, "resident_reciprocal"))
     built
 }
 
@@ -233,11 +258,33 @@ massive_umap_result <- function(plan, graph, init, built, saved,
         massive_umap_cuda_result(result, plan, built, layout_storage)
     if (plan$backend == "metal") result <-
         massive_umap_metal_result(result, plan, built)
+    if (identical(plan$parameters$graph_storage, "resident_reciprocal"))
+        result <- massive_umap_resident_result(result, built)
     result$updates <- built[c("positive_updates", "negative_updates")]
     if (plan$backend == "cuda") result$updates$edge_visits <- built$edge_visits
     result$source_identity <- plan$source_identity
     if (!is.null(saved$sidecar)) massive_umap_checkpoint_cleanup(
         plan$output, saved$sidecar)
+    result
+}
+
+massive_umap_resident_result <- function(result, built) {
+    if (!identical(built$backend_used, "native_cpu_umap_resident_reciprocal"))
+        stop("Resident UMAP used an unexpected native route.", call. = FALSE)
+    result$mode <- "resident_graph"
+    result$native_backend_used <- built$backend_used
+    result$resources$estimated_peak_ram_bytes <- built$estimated_peak_ram_bytes
+    fields <- c("resident_update_strategy", "resident_pair_bytes",
+        "resident_graph_bytes",
+        "resident_active_pairs", "resident_overflow_pairs",
+        "resident_vertex_id_bits", "resident_rank_storage",
+        "resident_packing_peak_bytes", "directed_csr_retained_bytes",
+        "resident_preparation_seconds",
+        "resident_spectral_seconds", "resident_spectral_peak_bytes",
+        "resident_spectral_basis_columns", "resident_spectral_iterations",
+        "resident_spectral_product_columns", "resident_spectral_workers",
+        "resident_spectral_reformat_seconds")
+    result$resources <- c(result$resources, built[fields])
     result
 }
 
@@ -356,7 +403,7 @@ massive_umap_checkpoint_prepare <- function(plan, checkpoint,
             "UMAP checkpoint files exist; use `resume = TRUE` ",
             "or inspect them before a new fit.",
             call. = FALSE)
-        return(list(start_path = utils::tail(plan$source_paths, 1L),
+        return(list(start_path = massive_umap_checkpoint_start_path(plan),
             format = plan$init_format, epoch = 0L,
             positive = 0, negative = 0, every = 0L,
             edge_visits = 0, progress = NULL, sidecar = NULL))
@@ -380,6 +427,11 @@ massive_umap_checkpoint_prepare <- function(plan, checkpoint,
         resume, every)
 }
 
+massive_umap_checkpoint_start_path <- function(plan) {
+    if (identical(plan$init_format, "spectral")) return("")
+    utils::tail(plan$source_paths, 1L)
+}
+
 massive_umap_checkpoint_state <- function(plan, sidecar,
         signature, resume, every) {
     if (resume) {
@@ -400,7 +452,7 @@ massive_umap_checkpoint_state <- function(plan, sidecar,
             edge_visits)
     }
     list(start_path = saved$snapshot %||%
-            utils::tail(plan$source_paths, 1L),
+            massive_umap_checkpoint_start_path(plan),
         format = if (resume) "f32" else plan$init_format,
         epoch = as.integer(saved$epoch), positive = saved$positive,
         negative = saved$negative, edge_visits = saved$edge_visits,
@@ -500,9 +552,11 @@ massive_umap_optimize_plan <- function(graph, init, output,
         n_epochs, negative_sample_rate, learning_rate, min_dist,
         repulsion_strength, seed, chunk_rows, memory_limit,
         backend, n.cores, layout_storage = "memory",
-        resume = FALSE, devices = NULL, cpu_update = "sgd") {
+        resume = FALSE, devices = NULL, cpu_update = "sgd",
+        resident_graph = FALSE) {
+    spectral <- resident_graph && identical(init$format, "spectral")
     massive_umap_validate_inputs(graph, init, backend, n.cores,
-        cpu_update)
+        cpu_update, spectral)
     devices <- massive_umap_plan_storage(devices, backend,
         graph, init, layout_storage)
     identity <- if (length(devices) > 0L)
@@ -518,9 +572,10 @@ massive_umap_optimize_plan <- function(graph, init, output,
     device_limit <- fastembedr_device_memory_limit(memory_limit)
     path <- massive_float_output(output, layout$bytes,
         resume = resume && layout_storage == "mmap")
-    paths <- c(graph$offsets_path, graph$indices_path, graph$weights_path,
-        init$path)
-    massive_checkpoint_validated_graph_identity(graph, paths[1:3])
+    paths <- c(graph$offsets_path, graph$indices_path, graph$weights_path)
+    source <- massive_checkpoint_validated_graph_identity(graph, paths)
+    if (!spectral) source <- Map(c, source,
+        massive_checkpoint_input_files_identity(init$path))
     edge_capacity <- if (backend == "cuda") {
         massive_umap_cuda_capacity(graph, layout$bytes,
             controls$chunk_rows, layout$limit, init$ncol, layout_storage,
@@ -534,8 +589,8 @@ massive_umap_optimize_plan <- function(graph, init, output,
         device_limit = device_limit,
         devices = devices, gpu_identity = identity,
         n.cores = as.integer(n.cores), cpu_update = cpu_update,
-        source_paths = paths, init_format = init$format,
-        source_identity = massive_checkpoint_input_files_identity(paths),
+        source_paths = if (spectral) paths else c(paths, init$path),
+        source_identity = source, init_format = init$format,
         n_epochs = controls$n_epochs,
         negative_sample_rate = controls$negative_sample_rate,
         seed = controls$seed, chunk_rows = controls$chunk_rows,
@@ -627,7 +682,7 @@ massive_umap_cuda_capacity <- function(graph, layout_bytes,
 }
 
 massive_umap_validate_inputs <- function(graph, init, backend,
-                                        n.cores, cpu_update = "sgd") {
+        n.cores, cpu_update = "sgd", spectral = FALSE) {
     cores <- integer_scalar(n.cores)
     if (!backend %in% c("cpu", "cuda", "metal") ||
         is.na(cores) || cores < 1L ||
@@ -647,10 +702,10 @@ massive_umap_validate_inputs <- function(graph, init, backend,
     if (identical(graph$storage, "wide_csr") && backend != "cpu") stop(
         "Wide file-backed UMAP CSR currently requires the CPU backend.",
         call. = FALSE)
-    if (!inherits(init, "fastEmbedR_massive_matrix") ||
+    if (!spectral && (!inherits(init, "fastEmbedR_massive_matrix") ||
         !init$format %in% c("f32", "fbin") ||
         init$nrow != graph$n_vertices ||
-        !init$ncol %in% c(2, 3)) {
+        !init$ncol %in% c(2, 3))) {
         stop("`init` must be file-backed 2D/3D coordinates ",
             "for every graph vertex.", call. = FALSE)
     }

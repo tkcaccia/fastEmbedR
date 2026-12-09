@@ -23,7 +23,9 @@ massive_umap_optimize(
   checkpoint_every = 10L,
   layout_storage = "memory",
   devices = NULL,
-  cpu_update = "sgd"
+  cpu_update = "sgd",
+  resident_graph = FALSE,
+  resident_dimensions = NULL
 )
 }
 \arguments{
@@ -87,6 +89,11 @@ route does not pool VRAM for inputs larger than one device.}
 \item{cpu_update}{\code{"sgd"} (default) retains ordered in-place updates;
 \code{"synchronized"} accumulates deterministic epoch updates on CPU.
 The two optimizers have different update trajectories.}
+
+\item{resident_graph}{Keep a validated reciprocal CPU graph in RAM.}
+
+\item{resident_dimensions}{Coordinates to compute when a resident graph
+fit omits \code{init}. Must be two or three.}
 }
 \value{
 An experimental file-backed \code{fastEmbedR_massive_matrix}.
@@ -101,6 +108,9 @@ storage allows CUDA paging from host RAM.
 Sampling times are derived from edge weights instead of storing a
 per-edge schedule. CPU supports file-backed 2D or 3D initialization
 and validated fuzzy graphs with wide row counts or uint64 IDs.
+Resident CPU spectral initialization retains the exact row accumulation
+order. Its reported spectral worker and product-column counts reflect the
+memory budget and admitted graph tiles.
 Completed CPU, Metal, or CUDA epochs can be checkpointed and resumed without
 rescanning earlier epochs.
 }

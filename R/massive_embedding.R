@@ -389,7 +389,7 @@ dispatch_massive_umap <- function(data, landmarks, n_neighbors,
         refinement_epochs, local_refine, local_neighbors,
         overlap_rows, devices, landmark_method, init,
         layout_storage, checkpoint, resume, cpu_update, ef_search,
-        target_recall = 0.99) {
+        target_recall = 0.99, resident_graph = FALSE) {
     if (identical(massive, "out_of_core_data")) return(
         run_full_backed_umap(data, landmarks, n_neighbors,
             n_components, standardize, pca_dims, metric, nn, seed,
@@ -406,7 +406,8 @@ dispatch_massive_umap <- function(data, landmarks, n_neighbors,
             keep_knn, graph_mode, verbose, landmarks, transform_k,
             refinement_epochs, local_refine, local_neighbors,
             overlap_rows, devices, landmark_method,
-            layout_storage, checkpoint, resume, cpu_update, ef_search))
+            layout_storage, checkpoint, resume, cpu_update, ef_search,
+            resident_graph))
     if (!identical(layout_storage, "memory")) stop(
         "`layout_storage` requires full-graph UMAP.", call. = FALSE)
     if (!is.null(init)) stop("`init` requires full-graph UMAP.",
@@ -425,7 +426,8 @@ run_massive_umap_graph <- function(data, init, output, n_components,
         keep_knn, graph_mode, verbose, landmarks, transform_k,
         refinement_epochs, local_refine, local_neighbors,
         overlap_rows, devices, landmark_method,
-        layout_storage, checkpoint, resume, cpu_update, ef_search) {
+        layout_storage, checkpoint, resume, cpu_update, ef_search,
+        resident_graph = FALSE) {
     if (!is.null(n_neighbors) || !identical(standardize, FALSE) ||
         !is.null(pca_dims) || !is.null(nn) ||
         !identical(keep_knn, FALSE) || !identical(verbose, FALSE) ||
@@ -441,11 +443,11 @@ run_massive_umap_graph <- function(data, init, output, n_components,
         stop("Full-graph UMAP accepts a prepared fuzzy graph, not ",
             "matrix preprocessing or landmark controls.", call. = FALSE)
     }
-    if (is.null(init) || is.null(output)) stop(
+    if (is.null(output) || (is.null(init) && !resident_graph)) stop(
         "Full-graph UMAP requires `init` and `output`.", call. = FALSE)
     dimensions <- validate_n_components(n_components)
-    if (!inherits(init, "fastEmbedR_massive_matrix") ||
-        init$ncol != dimensions) stop(
+    if (!is.null(init) && (!inherits(init, "fastEmbedR_massive_matrix") ||
+        init$ncol != dimensions)) stop(
         "`n_components` must match file-backed `init`.", call. = FALSE)
     massive_umap_optimize(data, init, output, seed = seed,
         chunk_rows = chunk_rows %||% 8192L,
@@ -454,7 +456,9 @@ run_massive_umap_graph <- function(data, init, output, n_components,
         n.cores = resolve_n_cores(n.cores),
         layout_storage = layout_storage,
         checkpoint = checkpoint, resume = resume,
-        devices = devices, cpu_update = cpu_update)
+        devices = devices, cpu_update = cpu_update,
+        resident_graph = resident_graph,
+        resident_dimensions = dimensions)
 }
 
 massive_auto_cuda_free <- function(devices, rows) {
