@@ -55,7 +55,9 @@ tsne(
 \item{data}{Numeric matrix/data frame, a file-backed \code{\link[=massive_matrix]{massive_matrix()}},
 a list containing KNN \code{indices} and \code{distances}, or a saved affinity
 graph. A saved rank-30 KNN graph from \code{\link[=massive_knn_graph]{massive_knn_graph()}} can also
-supply the CPU resident optimizer. A file-backed matrix without
+supply the CPU resident optimizer. Sparse corrections from
+\code{\link[=repair_embedding_neighbors]{repair_embedding_neighbors()}} can accompany a uint32 graph on this route.
+A file-backed matrix without
 landmarks triggers full-data graph
 preparation in the experimental one-call route.}
 

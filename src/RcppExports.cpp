@@ -3604,8 +3604,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // massive_tsne_optimize_cpp
-List massive_tsne_optimize_cpp(std::string offsets_path, std::string indices_path, std::string weights_path, std::string access, std::string init_path, std::string output_path, double n, int dims, int early_iter, int normal_iter, double early_exaggeration, double exaggeration, double learning_rate, bool learning_rate_auto, double initial_momentum, double final_momentum, double min_gain, double max_step_norm, int n_threads, int start_iter, std::string state_path, int checkpoint_every, SEXP checkpoint_callback);
-RcppExport SEXP _fastEmbedR_massive_tsne_optimize_cpp(SEXP offsets_pathSEXP, SEXP indices_pathSEXP, SEXP weights_pathSEXP, SEXP accessSEXP, SEXP init_pathSEXP, SEXP output_pathSEXP, SEXP nSEXP, SEXP dimsSEXP, SEXP early_iterSEXP, SEXP normal_iterSEXP, SEXP early_exaggerationSEXP, SEXP exaggerationSEXP, SEXP learning_rateSEXP, SEXP learning_rate_autoSEXP, SEXP initial_momentumSEXP, SEXP final_momentumSEXP, SEXP min_gainSEXP, SEXP max_step_normSEXP, SEXP n_threadsSEXP, SEXP start_iterSEXP, SEXP state_pathSEXP, SEXP checkpoint_everySEXP, SEXP checkpoint_callbackSEXP) {
+List massive_tsne_optimize_cpp(std::string offsets_path, std::string indices_path, std::string weights_path, std::string access, std::string init_path, std::string output_path, double n, int dims, int early_iter, int normal_iter, double early_exaggeration, double exaggeration, double learning_rate, bool learning_rate_auto, double initial_momentum, double final_momentum, double min_gain, double max_step_norm, int n_threads, int start_iter, std::string state_path, int checkpoint_every, SEXP checkpoint_callback, SEXP corrections);
+RcppExport SEXP _fastEmbedR_massive_tsne_optimize_cpp(SEXP offsets_pathSEXP, SEXP indices_pathSEXP, SEXP weights_pathSEXP, SEXP accessSEXP, SEXP init_pathSEXP, SEXP output_pathSEXP, SEXP nSEXP, SEXP dimsSEXP, SEXP early_iterSEXP, SEXP normal_iterSEXP, SEXP early_exaggerationSEXP, SEXP exaggerationSEXP, SEXP learning_rateSEXP, SEXP learning_rate_autoSEXP, SEXP initial_momentumSEXP, SEXP final_momentumSEXP, SEXP min_gainSEXP, SEXP max_step_normSEXP, SEXP n_threadsSEXP, SEXP start_iterSEXP, SEXP state_pathSEXP, SEXP checkpoint_everySEXP, SEXP checkpoint_callbackSEXP, SEXP correctionsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -3632,7 +3632,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< std::string >::type state_path(state_pathSEXP);
     Rcpp::traits::input_parameter< int >::type checkpoint_every(checkpoint_everySEXP);
     Rcpp::traits::input_parameter< SEXP >::type checkpoint_callback(checkpoint_callbackSEXP);
-    rcpp_result_gen = Rcpp::wrap(massive_tsne_optimize_cpp(offsets_path, indices_path, weights_path, access, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, n_threads, start_iter, state_path, checkpoint_every, checkpoint_callback));
+    Rcpp::traits::input_parameter< SEXP >::type corrections(correctionsSEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_tsne_optimize_cpp(offsets_path, indices_path, weights_path, access, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, n_threads, start_iter, state_path, checkpoint_every, checkpoint_callback, corrections));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -3876,7 +3877,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_tsne_fft_3d_force_diagnostic_cpp", (DL_FUNC) &_fastEmbedR_tsne_fft_3d_force_diagnostic_cpp, 7},
     {"_fastEmbedR_tsne_auto_parameters_cpp", (DL_FUNC) &_fastEmbedR_tsne_auto_parameters_cpp, 6},
     {"_fastEmbedR_knn_tsne_opentsne_float_cpp", (DL_FUNC) &_fastEmbedR_knn_tsne_opentsne_float_cpp, 24},
-    {"_fastEmbedR_massive_tsne_optimize_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_optimize_cpp, 23},
+    {"_fastEmbedR_massive_tsne_optimize_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_optimize_cpp, 24},
     {"_fastEmbedR_transform_tsne_cpp", (DL_FUNC) &_fastEmbedR_transform_tsne_cpp, 21},
     {NULL, NULL, 0}
 };

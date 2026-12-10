@@ -15,7 +15,8 @@ repair_embedding_neighbors(
 }
 \arguments{
 \item{data}{An original double or float32 matrix, or a file-backed
-\code{\link[=massive_matrix]{massive_matrix()}} for a saved graph.}
+\code{\link[=massive_matrix]{massive_matrix()}} with matching rows. File-backed features can be
+paired with either a resident host graph or a saved graph.}
 
 \item{nn}{A resident list of one-based integer \code{indices} and double or
 float32 Euclidean \code{distances}, or a graph from \code{\link[=massive_knn_graph]{massive_knn_graph()}} or
@@ -49,8 +50,9 @@ original width. Use the Euclidean input features and row order used for \code{nn
 \details{
 Use two replacement slots for compact t-SNE and one for UMAP. Resident
 results can go directly to \code{\link[=tsne]{tsne()}} or \code{\link[=umap]{umap()}}. For a saved KNN graph,
-two-dimensional CUDA and Metal t-SNE can read sparse corrections directly
-at \code{k = perplexity = 30}. For other t-SNE routes, build fresh
+resident CPU t-SNE and two-dimensional CUDA and Metal t-SNE can read
+sparse corrections directly at \code{k = perplexity = 30}. For other
+t-SNE routes, build fresh
 \code{\link[=massive_tsne_affinities]{massive_tsne_affinities()}}. Build a fresh \code{\link[=massive_umap_fuzzy_graph]{massive_umap_fuzzy_graph()}}
 with \code{graph_mode = "fuzzy"} or \code{"binary"} for file-backed UMAP. Use a new
 optimizer output and assess the effect on embedding quality.

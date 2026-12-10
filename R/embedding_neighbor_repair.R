@@ -8,14 +8,16 @@
 #'
 #' Use two replacement slots for compact t-SNE and one for UMAP. Resident
 #' results can go directly to [tsne()] or [umap()]. For a saved KNN graph,
-#' two-dimensional CUDA and Metal t-SNE can read sparse corrections directly
-#' at `k = perplexity = 30`. For other t-SNE routes, build fresh
+#' resident CPU t-SNE and two-dimensional CUDA and Metal t-SNE can read
+#' sparse corrections directly at `k = perplexity = 30`. For other
+#' t-SNE routes, build fresh
 #' [massive_tsne_affinities()]. Build a fresh [massive_umap_fuzzy_graph()]
 #' with `graph_mode = "fuzzy"` or `"binary"` for file-backed UMAP. Use a new
 #' optimizer output and assess the effect on embedding quality.
 #'
 #' @param data An original double or float32 matrix, or a file-backed
-#'   [massive_matrix()] for a saved graph.
+#'   [massive_matrix()] with matching rows. File-backed features can be
+#'   paired with either a resident host graph or a saved graph.
 #' @param nn A resident list of one-based integer `indices` and double or
 #'   float32 Euclidean `distances`, or a graph from [massive_knn_graph()] or
 #'   [precompute_knn()]. Each row must exclude itself. Supply the original
@@ -60,7 +62,8 @@ repair_embedding_neighbors <- function(data, nn, slots = 1L, output = NULL,
         memory_limit = limit, k = input$k, workers = workers)
     float <- file || is_float32_matrix(nn$distances)
     embedding_neighbor_repair_validate(patch, input$n, slots, float)
-    if (file) embedding_neighbor_repair_file_identity(data, nn, input)
+    if (!is.null(input$source_identity))
+        embedding_neighbor_repair_file_identity(data, nn, input)
     provenance <- list(slots = slots, changed_rows = length(patch$rows),
         groups = patch[["groups"]],
         scanned_zero_rows = patch[["scanned_zero_rows"]],
@@ -133,9 +136,12 @@ embedding_graph_corrections <- function(graph) {
 }
 
 embedding_neighbor_repair_matrix_input <- function(data, nn) {
-    dims <- fastembedr_matrix_dimensions(data)
-    if (length(dims) != 2L ||
-        (!is_float32_matrix(data) && !is.double(data)) ||
+    backed <- inherits(data, "fastEmbedR_massive_matrix")
+    dims <- if (backed) c(data$nrow, data$ncol) else
+        fastembedr_matrix_dimensions(data)
+    supported <- if (backed) isTRUE(data$format %in% c("f32", "fbin", "view"))
+        else is_float32_matrix(data) || is.double(data)
+    if (length(dims) != 2L || !supported ||
         !is_knn_input(nn) || fastembedr_is_gpu_knn(nn) ||
         !is.integer(nn$indices) || !is.matrix(nn$indices) ||
         (!is_float32_matrix(nn$distances) && !is.double(nn$distances)) ||
@@ -149,7 +155,9 @@ embedding_neighbor_repair_matrix_input <- function(data, nn) {
     if (!is.null(metric) && !identical(metric, "euclidean")) stop(
         "Graph repair requires Euclidean distances.", call. = FALSE)
     list(ids = nn$indices, distance = nn$distances,
-        n = dims[[1L]], k = ncol(nn$indices))
+        n = dims[[1L]], k = ncol(nn$indices),
+        source_identity = if (backed)
+            massive_checkpoint_source_identity(data))
 }
 
 embedding_neighbor_repair_file_input <- function(data, nn) {
@@ -186,8 +194,9 @@ embedding_neighbor_repair_file_input <- function(data, nn) {
 }
 
 embedding_neighbor_repair_file_identity <- function(data, nn, input) {
-    graph <- massive_checkpoint_validated_graph_identity(nn,
-        c(input$ids, input$distance))
+    graph <- if (!is.null(input$graph_identity))
+        massive_checkpoint_validated_graph_identity(nn,
+            c(input$ids, input$distance))
     if (!identical(graph, input$graph_identity) ||
         !identical(massive_checkpoint_source_identity(data),
             input$source_identity)) stop(

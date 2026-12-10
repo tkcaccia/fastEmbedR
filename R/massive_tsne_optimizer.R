@@ -114,9 +114,14 @@ massive_tsne_native_fit <- function(args, plan, saved, backend) {
     }
     if (identical(plan$graph_access, "resident_ids"))
         args[[4L]] <- plan$graph_access
-    do.call(massive_tsne_optimize_cpp, c(args,
+    fit <- do.call(massive_tsne_optimize_cpp, c(args,
         list(plan$workers, saved$iteration, saved$state_path,
-            saved$every, saved$progress)))
+            saved$every, saved$progress, plan$neighbor_corrections)))
+    if (!is.null(plan$neighbor_corrections) &&
+        !isTRUE(fit$neighbor_corrections_applied)) stop(
+        "CPU t-SNE did not apply the recorded neighbor corrections.",
+        call. = FALSE)
+    fit
 }
 
 massive_tsne_validate_cuda_fit <- function(plan, graph, fit, saved) {
@@ -175,6 +180,9 @@ massive_tsne_result <- function(plan, graph, init, fit, saved) {
     result$parameters$resumed_from_iteration <- saved$iteration
     result$resources <- massive_tsne_result_resources(plan, graph, fit, saved)
     result$resources$optimizer_row_bits <- fit$row_index_bits
+    if (plan$backend == "cpu" && massive_tsne_is_direct(graph))
+        result$resources$neighbor_corrections_applied <-
+            fit$neighbor_corrections_applied
     if (plan$backend == "metal") {
         result$metal_allocated_bytes_observed <-
             fit$metal_allocated_bytes_observed %||% NA_real_
@@ -526,8 +534,10 @@ massive_tsne_validate_graph_init <- function(graph, init, backend) {
         "`init` must be a matching file-backed 2D/3D `.f32` matrix.",
         call. = FALSE)
     if (!is.null(graph$neighbor_corrections) &&
-        (!massive_tsne_is_direct(graph) || identical(backend, "cpu"))) stop(
-        "Build t-SNE affinities for this corrected graph route.",
+        (!massive_tsne_is_direct(graph) ||
+            graph$n_vertices > .Machine$integer.max ||
+            !identical(graph$index_dtype, "uint32"))) stop(
+        "t-SNE corrections need compact uint32 IDs and signed 32-bit rows.",
         call. = FALSE)
     if (backend != "cpu" && massive_tsne_is_direct(graph)) {
         if (init$ncol != 2L) stop(
@@ -717,7 +727,8 @@ massive_tsne_resource_plan <- function(graph, init, path,
             identical(graph$index_dtype, "uint64")
         row_workspace <- if (init$ncol == 2L || wide) 8 else 4
         graph_bytes <- if (identical(graph_access, "resident_ids"))
-            2 * massive_tsne_graph_bytes(graph) + 8 * (n + 1) else 0
+            2 * massive_tsne_graph_bytes(graph) + 8 * (n + 1) +
+                as.double(utils::object.size(graph$neighbor_corrections)) else 0
         coords * 16 + n * row_workspace + 512 * 1024^2 + graph_bytes
     }
     fraction <- if (backend == "cpu" && graph_access == "resident_ids")

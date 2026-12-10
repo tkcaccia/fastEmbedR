@@ -804,7 +804,9 @@ tsne_input_storage <- function(data, landmarks, massive, automatic,
 #' @param data Numeric matrix/data frame, a file-backed [massive_matrix()],
 #'   a list containing KNN `indices` and `distances`, or a saved affinity
 #'   graph. A saved rank-30 KNN graph from [massive_knn_graph()] can also
-#'   supply the CPU resident optimizer. A file-backed matrix without
+#'   supply the CPU resident optimizer. Sparse corrections from
+#'   [repair_embedding_neighbors()] can accompany a uint32 graph on this route.
+#'   A file-backed matrix without
 #'   landmarks triggers full-data graph
 #'   preparation in the experimental one-call route.
 #' @param perplexity t-SNE perplexity. If `NULL`, uses the largest safe value

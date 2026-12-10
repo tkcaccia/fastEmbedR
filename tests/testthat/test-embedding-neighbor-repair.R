@@ -253,3 +253,21 @@ test_that("automatic repair preserves a graph without distinct anchors", {
     expect_error(repair_embedding_neighbors(x, nn),
         class = "faissr_duplicate_repair_insufficient_anchors")
 })
+
+test_that("resident neighbors can use matching features on disk", {
+    skip_if_not(is.function(get0("faissr_duplicate_graph_repairs",
+        envir = asNamespace("faissR"), inherits = FALSE)))
+    root <- tempfile("resident-neighbor-repair-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    saved <- neighbor_repair_saved_fixture(root)
+    fixture <- neighbor_repair_fixture()
+    from_file <- repair_embedding_neighbors(saved$data, fixture$nn, 2L)
+    from_ram <- repair_embedding_neighbors(fixture$data, fixture$nn, 2L)
+    expect_identical(from_file$indices, from_ram$indices)
+    expect_equal(from_file$distances, from_ram$distances, tolerance = 1e-6)
+    expect_identical(from_file$neighbor_repair, from_ram$neighbor_repair)
+    expect_error(repair_embedding_neighbors(
+        massive_matrix_rows(saved$data, 1L, 99L), fixture$nn),
+        "matching feature matrix")
+})
