@@ -280,7 +280,8 @@ List run_metal_tsne_2d_file(
     const std::string& state_path, int checkpoint_every,
     SEXP checkpoint_callback, std::uint64_t resident_buffer_cap,
     std::uint64_t working_set_cap, bool direct = false,
-    std::ifstream* compact_source = nullptr, int compact_chunk_rows = 0) {
+    std::ifstream* compact_source = nullptr, int compact_chunk_rows = 0,
+    const EmbeddingNeighborCorrections* corrections = nullptr) {
   MetalTsne2dFileWorkspace work(state, initial, n,
                                 resident_buffer_cap);
   const auto layout_bytes = initial.size() * sizeof(float);
@@ -345,8 +346,10 @@ List run_metal_tsne_2d_file(
         for (int first = 0; first < n;) {
           const auto rows = std::min(n - first, compact_chunk_rows);
           const auto bytes = std::streamsize(rows) * kTsneCompactDegree * 4;
-          compact_source->read(static_cast<char*>([col contents]), bytes);
+          auto* block = static_cast<std::uint32_t*>([col contents]);
+          compact_source->read(reinterpret_cast<char*>(block), bytes);
           if (!*compact_source) Rcpp::stop("Cannot read compact t-SNE IDs.");
+          if (corrections) corrections->apply_ids(block, first, rows);
           id<MTLCommandBuffer> batch = [state.queue commandBuffer];
           metal_tsne_compact_scatter(batch, compact_pipeline, col,
             work.current, compact_force, first, rows, mass);

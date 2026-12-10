@@ -51,6 +51,7 @@
 #include "float_matrix_common.h"
 #include "tsne_affinity_common.h"
 #include "tsne_compact_ids.h"
+#include "embedding_neighbor_corrections.h"
 #ifdef FASTEMBEDR_HAS_CUDA
 #include "tsne_id_prefetch.h"
 #include "tsne_positioned_file.h"
@@ -1067,6 +1068,10 @@ class FixedKnnGraphSource {
   int k() const { return k_; }
   void close() { indices_.close(); distances_.close(); }
 
+  void set_corrections(SEXP corrections) {
+    corrections_ = EmbeddingNeighborCorrections(corrections, vertices_, k_);
+  }
+
   template <typename Function>
   void visit(std::uint64_t first, std::uint64_t count,
              Function consume) {
@@ -1080,8 +1085,12 @@ class FixedKnnGraphSource {
                                        checked_product(items, sizeof(Id)));
     const auto* values = distances_.read(checked_product(start, sizeof(float)),
                                        checked_product(items, sizeof(float)));
+    auto corrected = corrections_.first(first);
+    const auto end = corrections_.end();
     for (std::uint64_t row = 0; row < count; ++row) {
       const auto source = first + row;
+      const bool replace = corrected != end &&
+        static_cast<std::uint64_t>(*corrected) == source;
       for (int col = 0; col < k_; ++col) {
         const auto pos = row * k_ + col;
         Id target;
@@ -1089,6 +1098,18 @@ class FixedKnnGraphSource {
         else target = read_u32(ids + 4 * pos);
         float value = 0.0f;
         std::memcpy(&value, values + 4 * pos, 4);
+        if (replace && col >= corrections_.first_slot()) {
+          target = static_cast<Id>(corrections_.id(corrected, col));
+          const auto* original = ids + row * k_ * sizeof(Id);
+          for (int keep = 0; keep < corrections_.first_slot(); ++keep) {
+            const auto* item = original + keep * sizeof(Id);
+            const auto retained = sizeof(Id) == 8 ? read_u64(item) :
+              read_u32(item);
+            if (retained == target)
+              Rcpp::stop("Embedding correction repeats a retained neighbor.");
+          }
+          if (!weighted_) value = corrections_.distance(corrected, col);
+        }
         if (target < 1 || target > vertices_ || target == source) {
           Rcpp::stop("Massive graph has invalid or self edges.");
         }
@@ -1098,6 +1119,7 @@ class FixedKnnGraphSource {
         }
         consume(source, target, value, row, col);
       }
+      if (replace) ++corrected;
     }
   }
 
@@ -1113,6 +1135,7 @@ class FixedKnnGraphSource {
   bool weighted_;
   GraphFile indices_;
   GraphFile distances_;
+  EmbeddingNeighborCorrections corrections_{R_NilValue, 0, 0};
 };
 
 using KnnGraphSource = FixedKnnGraphSource<std::uint32_t, false>;
@@ -4260,9 +4283,10 @@ double umap_mean_scan(const std::string& indices_path,
                       const std::string& distances_path,
                       double n_vertices, int k, double completed_rows,
                       const std::string& sum, SEXP progress,
-                      int checkpoint_every) {
+                      int checkpoint_every, SEXP corrections) {
   return with_fixed_knn_source(indices_path, distances_path, n_vertices, k,
     "stream", "distance", [&](auto& graph, auto) {
+      graph.set_corrections(corrections);
       return umap_mean_scan(graph, completed_rows, sum, progress,
                             checkpoint_every);
     });
@@ -4273,22 +4297,24 @@ double umap_mean_scan(const std::string& indices_path,
 // [[Rcpp::export]]
 double massive_umap_global_mean_cpp(std::string indices_path,
                                     std::string distances_path,
-                                    double n_vertices, int k) {
+                                    double n_vertices, int k,
+                                    SEXP corrections = R_NilValue) {
   return umap_mean_scan(indices_path, distances_path, n_vertices, k,
-                        0, "0", R_NilValue, 1);
+                        0, "0", R_NilValue, 1, corrections);
 }
 
 // [[Rcpp::export]]
 double massive_umap_global_mean_resume_cpp(
     std::string indices_path, std::string distances_path,
     double n_vertices, int k, double completed_rows,
-    std::string sum, SEXP progress, int checkpoint_every) {
+    std::string sum, SEXP progress, int checkpoint_every,
+    SEXP corrections = R_NilValue) {
   if (progress == R_NilValue) {
     Rcpp::stop("UMAP mean resume requires a checkpoint callback.");
   }
   return umap_mean_scan(indices_path, distances_path, n_vertices, k,
                         completed_rows, sum, progress,
-                        checkpoint_every);
+                        checkpoint_every, corrections);
 }
 
 namespace {
@@ -4363,9 +4389,11 @@ void massive_umap_memberships_cpp(std::string indices_path,
                                   SEXP progress = R_NilValue,
                                   bool resume = false,
                                   int checkpoint_every = 100,
-                                  int n_threads = 1) {
+                                  int n_threads = 1,
+                                  SEXP corrections = R_NilValue) {
   with_fixed_knn_source(indices_path, distances_path, n_vertices, k,
     "stream", "distance", [&](auto& graph, auto) {
+      graph.set_corrections(corrections);
       write_umap_memberships(graph, output_path, global_mean, start_row,
                              progress, resume, checkpoint_every, n_threads);
     });
@@ -4951,26 +4979,28 @@ std::size_t umap_bucket_count(const Graph& graph, std::size_t capacity) {
 
 template <typename Graph, typename Id>
 void umap_outgoing_block(Graph& graph, std::uint64_t first,
-    std::uint64_t rows, double mean, int workers,
+    std::uint64_t rows, double mean, int workers, bool binary,
     std::vector<float>& distances, std::vector<UmapNeighbor<Id>>& outgoing) {
   const auto k = graph.k();
   graph.visit(first, rows,
     [&](std::uint64_t, Id target, float distance,
         std::uint64_t row, int column) {
       const auto position = row * k + column;
-      distances[position] = distance;
-      outgoing[position].target = target;
+      if (!binary) distances[position] = distance;
+      outgoing[position] = {target, 1.0f};
     });
   parallel_rows(rows, workers,
       [&](std::uint64_t begin, std::uint64_t end, int) {
     for (auto row = begin; row < end; ++row) {
       const auto* values = distances.data() + row * k;
       auto* edges = outgoing.data() + row * k;
-      const auto scale = umap_membership_scale(values, k, mean);
-      for (int col = 0; col < k; ++col) {
-        const auto d = values[col];
-        edges[col].weight = d <= scale.rho ? 1.0f :
-          std::exp(-(d - scale.rho) / scale.sigma);
+      if (!binary) {
+        const auto scale = umap_membership_scale(values, k, mean);
+        for (int col = 0; col < k; ++col) {
+          const auto d = values[col];
+          edges[col].weight = d <= scale.rho ? 1.0f :
+            std::exp(-(d - scale.rho) / scale.sigma);
+        }
       }
       std::sort(edges, edges + k, [](const auto& a, const auto& b) {
         return a.target < b.target;
@@ -5037,7 +5067,7 @@ void umap_merge_bucket(GraphFile& outgoing,
 template <typename Graph>
 List bucketed_umap_rows(Graph& graph, const std::string& prefix,
     const std::string& indices_path, const std::string& values_path,
-    std::size_t capacity, int workers, SEXP release_input) {
+    std::size_t capacity, int workers, bool binary, SEXP release_input) {
   using Id = typename Graph::Index;
   using Record = GraphRowRecord<Id>;
   using Less = GraphRowLess<Id>;
@@ -5053,7 +5083,8 @@ List bucketed_umap_rows(Graph& graph, const std::string& prefix,
   const bool consume = Rf_isFunction(release_input);
   GraphDiskPeak disk;
   disk.external(input_bytes);
-  const auto mean = umap_mean_scan(graph, 0, "0", R_NilValue, 1);
+  const auto mean = binary ? 0.0 :
+    umap_mean_scan(graph, 0, "0", R_NilValue, 1);
   std::vector<std::unique_ptr<GraphRunSorter<Record, Less>>> incoming;
   std::vector<std::uint64_t> incoming_counts(count, 0);
   for (std::uint64_t i = 0; i < count; ++i) {
@@ -5082,8 +5113,8 @@ List bucketed_umap_rows(Graph& graph, const std::string& prefix,
       const auto rows = std::min<std::uint64_t>(block_rows, remaining);
       const auto first = consume ? begin + remaining - rows :
         end - remaining + 1;
-      umap_outgoing_block(graph, first, rows, mean, workers, distances,
-                          outgoing);
+      umap_outgoing_block(graph, first, rows, mean, workers, binary,
+                          distances, outgoing);
       for (std::uint64_t local = 0; local < rows; ++local) {
         for (int j = 0; j < k; ++j) {
           const auto& edge = outgoing[local * k + j];
@@ -5418,8 +5449,8 @@ List bucketed_tsne_affinities(KnnGraphSource& graph,
 
 template <typename Graph>
 List restartable_graph_sort(Graph& graph, const std::string& output_prefix,
-    double memory_limit_bytes, bool tsne, double perplexity, int n_threads,
-    bool resume, double completed_rows,
+    double memory_limit_bytes, bool tsne, bool binary, double perplexity,
+    int n_threads, bool resume, double completed_rows,
     const Rcpp::CharacterVector& resume_runs, const std::string& resume_phase,
     double resume_mass, int checkpoint_every, SEXP progress,
     bool defer_publication) {
@@ -5573,7 +5604,7 @@ List restartable_graph_sort(Graph& graph, const std::string& output_prefix,
         std::min<std::uint64_t>(source, target));
       const auto high = static_cast<Id>(
         std::max<std::uint64_t>(source, target));
-      pairs.push({low, high, std::copysign(weight,
+      pairs.push({low, high, std::copysign(binary ? 1.0f : weight,
         source == low ? 1.0f : -1.0f)});
     });
     if (tsne) {
@@ -5838,15 +5869,18 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
                                  int checkpoint_every,
                                  SEXP progress,
                                  SEXP release_input = R_NilValue,
-                                 bool defer_publication = false) {
+                                 bool defer_publication = false,
+                                 SEXP corrections = R_NilValue) {
   require_little_endian();
   if (!Rf_isNull(release_input) && !Rf_isFunction(release_input)) {
     Rcpp::stop("KNN release callback must be a function or NULL.");
   }
   const bool tsne = method == "tsne" || method == "tsne_bucketed";
+  const bool binary = method == "umap_binary" ||
+    method == "umap_binary_bucketed";
   const bool bucketed = method == "umap_bucketed" ||
-    method == "tsne_bucketed";
-  if (!tsne && method != "umap" && !bucketed) {
+    method == "umap_binary_bucketed" || method == "tsne_bucketed";
+  if (!tsne && !binary && method != "umap" && !bucketed) {
     Rcpp::stop("Unsupported graph sort method.");
   }
   if (defer_publication && (bucketed || !Rf_isFunction(progress)))
@@ -5879,12 +5913,13 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
     if (!tsne) {
       return with_fixed_knn_source(indices_path, values_path, n_vertices, k,
         "stream", "distance", [&](auto& graph, auto) {
+          graph.set_corrections(corrections);
           using Id = typename std::decay_t<decltype(graph)>::Index;
           const auto row_capacity = static_cast<std::size_t>(
             std::min(memory_limit_bytes * 0.375, 2048.0 * 1024 * 1024) /
             sizeof(GraphRowRecord<Id>));
           return bucketed_umap_rows(graph, output_prefix, indices_path,
-            values_path, row_capacity, n_threads, release_input);
+            values_path, row_capacity, n_threads, binary, release_input);
         });
     }
     if (std::filesystem::path(indices_path).extension() == ".u64" ||
@@ -5896,6 +5931,7 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
         sizeof(PairRecord));
     KnnGraphSource graph(indices_path, values_path, n_vertices,
                          k, "stream", "distance");
+    graph.set_corrections(corrections);
     return bucketed_tsne_affinities(graph, output_prefix,
       indices_path, values_path, capacity, perplexity, n_threads,
       release_input);
@@ -5904,10 +5940,11 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
     Rcpp::stop("KNN consumption requires bucketed graph sorting.");
   }
   return with_fixed_knn_source(indices_path, values_path, n_vertices, k,
-    "stream", tsne ? "distance" : "weight", [&](auto& graph, auto) {
+    "stream", tsne || binary ? "distance" : "weight", [&](auto& graph, auto) {
+      graph.set_corrections(corrections);
       return restartable_graph_sort(graph, output_prefix, memory_limit_bytes,
-        tsne, perplexity, n_threads, resume, completed_rows, resume_runs,
-        resume_phase, resume_mass, checkpoint_every, progress,
+        tsne, binary, perplexity, n_threads, resume, completed_rows,
+        resume_runs, resume_phase, resume_mass, checkpoint_every, progress,
         defer_publication);
     });
 }
@@ -8358,6 +8395,44 @@ bool massive_tsne_packed_cuda_available_cpp() {
 }
 
 // [[Rcpp::export]]
+List massive_tsne_pack_corrected_cpp(std::string input_path,
+    std::string output_path, double n_vertices, double tile_rows,
+    double ram_bytes, double disk_bytes, SEXP corrections) {
+#ifndef FASTEMBEDR_HAS_PACKED_TSNE
+  Rcpp::stop("Packed t-SNE requires a Linux CUDA build with libcrypto.");
+#else
+  const auto n = whole_number(n_vertices, "packed graph row count");
+  const auto tile = whole_number(tile_rows, "packed graph tile rows");
+  const auto ram = whole_number(ram_bytes, "packed graph RAM cap");
+  const auto disk = whole_number(disk_bytes, "packed graph disk cap");
+  if (n <= 30 || n > INT_MAX)
+    Rcpp::stop("Corrected packed t-SNE requires signed 32-bit row counts.");
+  const EmbeddingNeighborCorrections edit(corrections, n, 30);
+  if (edit.empty()) Rcpp::stop("No embedding neighbor corrections to pack.");
+  const pairtiles::Geometry geometry(n, 30, tile, 4, ram, true);
+  const auto upper = pairtiles::add(geometry.upper_bytes(),
+                                   sizeof(pairtiles::Header));
+  if (upper > disk)
+    Rcpp::stop("Packed t-SNE graph exceeds the disk budget.");
+  const auto header = pairtiles::build(input_path, output_path, geometry,
+    [&](auto* ids, pairtiles::U first, pairtiles::U rows) {
+      Rcpp::checkUserInterrupt();
+      if constexpr (sizeof(*ids) == sizeof(std::uint32_t))
+        edit.apply_ids(ids, first, rows);
+    });
+  const auto actual = pairtiles::add(header.directory,
+    pairtiles::mul(header.cells, sizeof(pairtiles::Cell)));
+  return List::create(
+    Rcpp::Named("source_sha256") = pairtiles::hex(header.source_sha),
+    Rcpp::Named("payload_sha256") = pairtiles::hex(header.payload_sha),
+    Rcpp::Named("tile_rows") = tile_rows,
+    Rcpp::Named("builder_bytes") = static_cast<double>(geometry.builder_bytes()),
+    Rcpp::Named("disk_upper_bytes") = static_cast<double>(upper),
+    Rcpp::Named("encoded_bytes") = static_cast<double>(actual));
+#endif
+}
+
+// [[Rcpp::export]]
 List massive_tsne_optimize_cuda_packed_cpp(List plan, List saved,
                                            std::string init_path) {
 #ifndef FASTEMBEDR_HAS_PACKED_TSNE
@@ -8524,7 +8599,8 @@ List massive_tsne_optimize_cuda_cpp(
     std::string state_path, int checkpoint_every,
     SEXP checkpoint_callback, int edge_capacity,
     Rcpp::IntegerVector devices, double graph_cache_budget = -1,
-    double host_cache_budget = 0, int validation_workers = 1) {
+    double host_cache_budget = 0, int validation_workers = 1,
+    SEXP corrections = R_NilValue) {
 #ifndef FASTEMBEDR_HAS_CUDA
   Rcpp::stop("Native massive CUDA t-SNE is unavailable; no CPU fallback.");
 #else
@@ -8573,6 +8649,10 @@ List massive_tsne_optimize_cuda_cpp(
 #endif
   const bool direct = offsets_path.empty() && weights_path.empty();
   const auto compact_edges = checked_product(n, kTsneCompactDegree);
+  const EmbeddingNeighborCorrections corrected(
+    corrections, n, kTsneCompactDegree);
+  if (!direct && !corrected.empty())
+    Rcpp::stop("Sparse t-SNE neighbor changes require compact IDs.");
   std::unique_ptr<CsrGraphSource> graph;
   std::unique_ptr<GraphFile> compact;
   std::unique_ptr<TsnePositionedFile> positioned_ids;
@@ -8674,8 +8754,9 @@ List massive_tsne_optimize_cuda_cpp(
   double compact_prepare_seconds = 0.0;
   double graph_upload_bytes = 0.0;
   if (direct) {
-    std::vector<unsigned char> validation_buffer(positioned_ids ?
-      std::min(n, validation_rows) * kTsneCompactDegree * 4 : 0);
+    std::vector<std::uint32_t> validation_buffer(
+      positioned_ids || !corrected.empty() ?
+      std::min(n, validation_rows) * kTsneCompactDegree : 0);
     massive_tsne_cuda_check(fastembedr_massive_tsne_cuda_ids_prepare(
       context.get(), cached_rows));
     for (int first = 0; first < n;) {
@@ -8686,10 +8767,14 @@ List massive_tsne_optimize_cuda_cpp(
       const unsigned char* ids = nullptr;
       if (positioned_ids) {
         positioned_ids->read_at(4 * pos, bytes, validation_buffer.data());
-        ids = validation_buffer.data();
+        ids = reinterpret_cast<const unsigned char*>(validation_buffer.data());
+      } else if (!corrected.empty()) {
+        compact->read_into(4 * pos, bytes, validation_buffer.data());
+        ids = reinterpret_cast<const unsigned char*>(validation_buffer.data());
       } else {
         ids = compact->read(4 * pos, bytes);
       }
+      corrected.apply_ids(validation_buffer.data(), first, rows);
       std::atomic<bool> valid{true};
       parallel_rows(rows, validation_workers,
         [&](std::uint64_t begin, std::uint64_t end, int) {
@@ -8844,8 +8929,21 @@ List massive_tsne_optimize_cuda_cpp(
         const void* ids = nullptr;
         if (!cached) {
           const auto wait = std::chrono::steady_clock::now();
-          ids = prefetch ? prefetch->take(slot) :
-            compact->read(std::uint64_t(first) * row_bytes, bytes);
+          const auto offset = std::uint64_t(first) * row_bytes;
+          if (prefetch) {
+            ids = prefetch->take(slot);
+            corrected.apply_ids(static_cast<std::uint32_t*>(
+              const_cast<void*>(ids)), first, rows);
+          } else if (!corrected.empty()) {
+            void* host = nullptr;
+            massive_tsne_cuda_check(fastembedr_massive_tsne_cuda_ids_host_slot(
+              context.get(), 0, &host));
+            compact->read_into(offset, bytes, host);
+            corrected.apply_ids(static_cast<std::uint32_t*>(host), first, rows);
+            ids = host;
+          } else {
+            ids = compact->read(offset, bytes);
+          }
           compact_read_wait += std::chrono::duration<double>(
             std::chrono::steady_clock::now() - wait).count();
         }
@@ -9061,6 +9159,7 @@ List massive_tsne_optimize_cuda_cpp(
       direct ? 4.0 * cached_rows * kTsneCompactDegree :
       coo_cache ? 12.0 * graph_edges : 8.0 * csr_capacity,
     Rcpp::Named("compact_ids") = direct,
+    Rcpp::Named("neighbor_corrections_applied") = !corrected.empty(),
     Rcpp::Named("compact_cached_rows") = cached_rows,
     Rcpp::Named("compact_prepare_seconds") = compact_prepare_seconds,
     Rcpp::Named("compact_graph_io") = List::create(
@@ -9096,7 +9195,8 @@ List massive_tsne_optimize_cuda_cpp(
 
 // [[Rcpp::export]]
 List massive_read_compact_tsne_edges_cpp(std::string indices_path,
-    double n_vertices, double first_row, int count, double max_bytes) {
+    double n_vertices, double first_row, int count, double max_bytes,
+    SEXP corrections = R_NilValue) {
   require_little_endian();
   const auto vertices = whole_number(n_vertices, "n_vertices");
   const auto start = whole_number(first_row, "first_row");
@@ -9114,6 +9214,15 @@ List massive_read_compact_tsne_edges_cpp(std::string indices_path,
   const auto tile = tsne_compact_tile(vertices, first, count, width);
   GraphFile graph(indices_path, file_bytes, "stream");
   const auto* ids = graph.read(tile.offset, tile.bytes);
+  const EmbeddingNeighborCorrections corrected(
+    corrections, vertices, kTsneCompactDegree);
+  if (!corrected.empty()) {
+    if (width != sizeof(std::uint32_t))
+      Rcpp::stop("Sparse t-SNE neighbor changes require uint32 IDs.");
+    auto* stream_buffer = const_cast<unsigned char*>(ids);
+    corrected.apply_ids(reinterpret_cast<std::uint32_t*>(stream_buffer),
+                        first, count);
+  }
   const bool valid = width == sizeof(std::uint64_t) ?
     tsne_compact_ids_valid(reinterpret_cast<const std::uint64_t*>(ids),
       first, count, vertices) :
@@ -9140,9 +9249,11 @@ List massive_read_graph_edges_cpp(std::string indices_path,
                                   double n_vertices, int k,
                                   std::string access, double first_row,
                                   int count, double max_bytes,
-                                  std::string kind) {
+                                  std::string kind,
+                                  SEXP corrections = R_NilValue) {
   return with_fixed_knn_source(indices_path, distances_path, n_vertices, k,
     access, kind, [&](auto& graph, auto wide) {
+      graph.set_corrections(corrections);
       using Wide = decltype(wide);
       const auto first = whole_number(first_row, "first_row");
       if (count < 1 || !std::isfinite(max_bytes) || max_bytes <= 0) {

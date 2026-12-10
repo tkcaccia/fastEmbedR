@@ -103,15 +103,35 @@ full_backed_knn_stage <- function(data, k, backend, workers,
     list(object = neighbors, seconds = seconds, state = state)
 }
 
-full_backed_umap_graph_stage <- function(neighbors, paths,
-        memory_limit, keep_knn, workers, state) {
+full_backed_prepare_umap_graph <- function(data, knn, paths,
+        memory_limit, keep_knn, workers, graph_mode) {
     started <- proc.time()[[3L]]
+    stages <- knn$state$stages
+    neighbors <- knn$object
+    if (is.null(stages$graph) && is.null(stages$membership))
+        neighbors <- repair_embedding_neighbors_if_available(data, neighbors,
+            1L, memory_limit, workers)
+    full_backed_umap_graph_stage(neighbors, paths, memory_limit, keep_knn,
+        workers, knn$state, graph_mode, proc.time()[[3L]] - started)
+}
+
+full_backed_umap_graph_stage <- function(neighbors, paths,
+        memory_limit, keep_knn, workers, state, graph_mode = "fuzzy",
+        repair_seconds = 0) {
+    started <- proc.time()[[3L]] - repair_seconds
     if (is.null(state)) return(list(
         object = massive_umap_fuzzy_graph(neighbors,
             output = paths$graph, memory_limit = memory_limit,
             sort_method = "bucketed", consume_knn = !keep_knn,
-            n.cores = workers),
+            n.cores = workers, graph_mode = graph_mode),
         seconds = proc.time()[[3L]] - started, state = NULL))
+    if (graph_mode == "binary") return(full_backed_checkpoint_graph(
+        state, "graph", paths$graph, ".fuzzy.rds", function(resume) {
+            massive_umap_fuzzy_graph(neighbors, output = paths$graph,
+                memory_limit = memory_limit, graph_mode = graph_mode,
+                checkpoint = TRUE, resume = resume,
+                .retain_publication = TRUE)
+        }, repair_seconds))
     membership_files <- c(neighbors$indices_path,
         paste0(paths$knn, ".weights.f32"))
     saved <- full_backed_checkpoint_get(state, "membership",
@@ -143,7 +163,7 @@ full_backed_umap_graph_stage <- function(neighbors, paths,
 }
 
 full_backed_checkpoint_graph <- function(state, stage, prefix,
-        manifest_suffix, build) {
+        manifest_suffix, build, preparation_seconds = 0) {
     saved <- full_backed_checkpoint_get(state, stage,
         full_backed_stage_files(prefix, state$stages[[stage]]$object,
             manifest_suffix))
@@ -160,7 +180,7 @@ full_backed_checkpoint_graph <- function(state, stage, prefix,
         call. = FALSE)
     started <- proc.time()[[3L]]
     graph <- build(inner_resume)
-    seconds <- proc.time()[[3L]] - started
+    seconds <- proc.time()[[3L]] - started + preparation_seconds
     state <- full_backed_checkpoint_stage(state, stage, graph,
         full_backed_stage_files(prefix, graph, manifest_suffix), seconds)
     massive_graph_publication_retire(sidecar, graph)
@@ -168,9 +188,11 @@ full_backed_checkpoint_graph <- function(state, stage, prefix,
 }
 
 full_backed_tsne_graph_stage <- function(neighbors, perplexity,
-        paths, memory_limit, workers, keep_knn, state) {
+        paths, memory_limit, workers, keep_knn, state, data = NULL) {
     started <- proc.time()[[3L]]
     if (is.null(state)) {
+        neighbors <- full_backed_tsne_neighbors(
+            neighbors, data, perplexity, memory_limit, workers)
         bucketed <- !identical(neighbors$storage, "wide_fixed_knn")
         files <- if (!bucketed && !keep_knn)
             full_backed_stage_files(paths$knn, neighbors)
@@ -188,7 +210,9 @@ full_backed_tsne_graph_stage <- function(neighbors, perplexity,
     }
     result <- full_backed_checkpoint_graph(state, "graph",
         paths$graph, ".affinity.rds", function(resume) {
-            massive_tsne_affinities(neighbors,
+            corrected <- full_backed_tsne_neighbors(
+                neighbors, data, perplexity, memory_limit, workers)
+            massive_tsne_affinities(corrected,
                 perplexity = perplexity, output = paths$graph,
                 memory_limit = memory_limit, n.cores = workers,
                 sort_method = "global", checkpoint = TRUE,
@@ -197,6 +221,13 @@ full_backed_tsne_graph_stage <- function(neighbors, perplexity,
     list(object = result$object,
         seconds = result$seconds,
         state = result$state)
+}
+
+full_backed_tsne_neighbors <- function(neighbors, data, perplexity,
+        memory_limit, workers) {
+    if (is.null(data) || !isTRUE(neighbors$k == perplexity)) return(neighbors)
+    repair_embedding_neighbors_if_available(data, neighbors, 2L,
+        memory_limit, workers)
 }
 
 full_backed_init_stage <- function(data, init, paths, dimensions,

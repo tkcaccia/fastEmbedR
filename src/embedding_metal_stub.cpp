@@ -224,6 +224,6 @@ List massive_tsne_optimize_metal_impl(
     const std::string&, const std::string&, int, int, int, int,
     double, double, double, bool, double, double, double,
     double, int, const std::string&, int, SEXP,
-    const std::string&, int) {
+    const std::string&, int, SEXP) {
   Rcpp::stop("File-backed Metal t-SNE requires macOS with Metal support.");
 }

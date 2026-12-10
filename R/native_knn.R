@@ -113,7 +113,7 @@ fastembedr_knn_provenance <- function(nn) {
         value <- if (is.list(nn)) nn[[name]] else NULL
         value %||% attr(nn, name)
     }
-    list(
+    provenance <- list(
         provider = field("knn_provider") %||% field("provider"),
         backend_used = field("backend_used") %||%
             field("execution_backend") %||% field("backend"),
@@ -124,6 +124,9 @@ fastembedr_knn_provenance <- function(nn) {
         exact_recall_by_construction =
             isTRUE(field("exact_recall_by_construction"))
     )
+    if (!is.null(field("neighbor_repair")))
+        provenance$neighbor_repair <- field("neighbor_repair")
+    provenance
 }
 
 fastembedr_one_call_target_recall <- function(value, massive,

@@ -6,7 +6,7 @@
 #' and embeds from that KNN graph.
 #'
 #' @param data Numeric matrix/data frame, `float::float32` matrix,
-#'   [massive_matrix()] descriptor, prepared file-backed fuzzy graph,
+#'   [massive_matrix()] descriptor, prepared file-backed fuzzy or binary graph,
 #'   or a list containing KNN `indices` and `distances`.
 #' @param n_neighbors Number of non-self neighbors. `NULL` chooses the package
 #'   default for the data size.
@@ -60,8 +60,9 @@
 #'   construction when this is `FALSE`.
 #' @param graph_mode Graph weighting mode. `"fuzzy"` (the default) uses the
 #'   standard UMAP fuzzy graph. `"binary"` uses a symmetric unit-weight graph
-#'   as an adjacency-only sensitivity approximation; it is not standard UMAP
-#'   or necessarily faster.
+#'   as an adjacency-only sensitivity approximation. Both modes support
+#'   resident and file-backed input. For a prepared file-backed graph, omit
+#'   this argument to use the graph's recorded mode.
 #' @param verbose Print progress.
 #' @details
 #' `umap()` is an opinionated high-throughput UMAP implementation rather than
@@ -316,6 +317,7 @@ assemble_umap_matrix_fit <- function(input, prepared, knn_state,
     ), if (identical(knn_state$engine, "supplied")) {
         list(knn_input_provenance = knn_state$provenance)
     } else list())
+    params$neighbor_repair <- knn_state$knn$neighbor_repair
     new_embedding_result(
         layout, "umap", metrics, params,
         rbind(
@@ -365,7 +367,8 @@ umap_input_storage <- function(data, landmarks, massive, automatic,
 #'   otherwise it reports and runs approximate landmark UMAP. The landmark
 #'   route requires a file-backed [massive_matrix()] and a new `.f32` output.
 #' @param output New `.f32` path for experimental file-backed coordinates.
-#'   A one-call full fit writes KNN, fuzzy graph, and spectral initialization.
+#'   A one-call full fit writes KNN, a symmetric UMAP graph, and spectral
+#'   initialization.
 #'   Initialization has separate timing and backend records. CUDA spectral
 #'   multiplication caches as much of the graph as the device budget permits
 #'   and streams the remaining rows. With several CUDA devices, the first
@@ -507,11 +510,19 @@ run_umap_matrix_request <- function(data, n_neighbors,
     knn_state <- compute_umap_matrix_knn(
         x, nn, n_neighbors, metric, state, devices
     )
+    repair_time <- proc.time()
+    if (identical(metric, "euclidean") && (is.null(nn) ||
+        (!standardize && is.null(pca_dims)))) {
+        knn_state$knn <- repair_embedding_neighbors_if_available(x,
+            knn_state$knn, 1L, n.cores = state$n_threads)
+    }
+    repair_time <- proc.time() - repair_time
     embedding <- timed_do_call(fast_knn_umap, list(
         indices = knn_state$knn, n_components = state$n_components,
         seed = seed, verbose = verbose, backend = state$backend,
         n_threads = state$n_threads, graph_mode = state$graph_mode,
         devices = devices))
+    embedding$time <- embedding$time + repair_time
     assemble_umap_matrix_fit(data, prepared, knn_state, embedding,
         state, standardize, metric)
 }

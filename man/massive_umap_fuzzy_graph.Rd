@@ -15,13 +15,14 @@ massive_umap_fuzzy_graph(
   sort_method = c("global", "bucketed"),
   consume_knn = FALSE,
   n.cores = NULL,
-  .retain_publication = FALSE
+  .retain_publication = FALSE,
+  graph_mode = c("fuzzy", "binary")
 )
 }
 \arguments{
-\item{x}{Directed memberships from \code{\link[=massive_umap_memberships]{massive_umap_memberships()}} for the
-global sort, or KNN distances from \code{\link[=massive_knn_graph]{massive_knn_graph()}} for the
-bucketed sort.}
+\item{x}{A KNN distance graph from \code{\link[=massive_knn_graph]{massive_knn_graph()}} for either sort
+in binary mode and the bucketed sort in fuzzy mode. The global fuzzy sort
+uses directed memberships from \code{\link[=massive_umap_memberships]{massive_umap_memberships()}}.}
 
 \item{output}{New prefix for \code{.offsets.u64}, \code{.indices.u32} (or
 \code{.indices.u64} for uint64 input), and \code{.weights.f32} output files.}
@@ -35,8 +36,6 @@ omitted, uses \code{options(memory_limit = ...)}, or detected available RAM.}
 
 \item{resume}{Continue a matching interrupted graph sort.}
 
-\item{.retain_publication}{Internal one-call checkpoint coordination.}
-
 \item{checkpoint_every}{Save progress after this many input blocks.}
 
 \item{sort_method}{Global restartable sort or lower-SSD bucketed sort.}
@@ -47,15 +46,21 @@ rebuilding it is required if later graph construction fails.}
 
 \item{n.cores}{CPU worker limit for bucketed membership calculation.
 Defaults to \code{options(n.cores = ...)}, then one worker.}
+
+\item{.retain_publication}{Internal one-call checkpoint coordination.}
+
+\item{graph_mode}{\code{"fuzzy"} (default) to use membership weights or
+\code{"binary"} for the unweighted neighbor union.}
 }
 \value{
 An experimental symmetric \code{fastEmbedR_massive_graph} descriptor.
 }
 \description{
 Externally sorts directed membership pairs in bounded native buffers,
-applies fuzzy union, and writes a symmetric weighted CSR graph and a
-content-hashed manifest. With \code{sort_method = "bucketed"}, distances
-from a KNN graph are converted to memberships in parallel. The bucketed
+builds a symmetric CSR graph and a content-hashed manifest. Fuzzy mode
+applies fuzzy union to directed memberships. Binary mode uses weight one
+when either endpoint lists the other as a neighbor. In bucketed fuzzy
+mode, KNN distances are converted to memberships in parallel. The bucketed
 path merges outgoing and incoming neighbors in bounded row blocks and
 uses temporary files. Only the global sort supports checkpoints.
 Both sorts are CPU-only and preserve the stored endpoint width.

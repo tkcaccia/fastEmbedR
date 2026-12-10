@@ -207,9 +207,9 @@ full_backed_pipeline_record <- function(fit, data, neighbors, graph,
 }
 
 full_backed_umap_controls <- function(landmarks, standardize,
-        pca_dims, metric, nn, keep_knn, graph_mode, verbose,
-        transform_k, refinement_epochs, local_refine, local_neighbors,
-        overlap_rows, landmark_method, checkpoint, resume, ef_search) {
+        pca_dims, metric, nn, keep_knn, verbose, transform_k,
+        refinement_epochs, local_refine, local_neighbors, overlap_rows,
+        landmark_method, checkpoint, resume, ef_search) {
     if (!identical(landmarks, FALSE) ||
         !identical(standardize, FALSE) || !is.null(pca_dims) ||
         !is.null(nn) ||
@@ -219,9 +219,7 @@ full_backed_umap_controls <- function(landmarks, standardize,
         !identical(local_neighbors, 15L) ||
         !identical(overlap_rows, 500L) ||
         !identical(landmark_method, "reservoir") ||
-        !identical(ef_search, 0L) ||
-        !identical(match.arg(graph_mode, c("fuzzy", "binary")),
-            "fuzzy")) stop(
+        !identical(ef_search, 0L)) stop(
         "One-call full file-backed UMAP needs raw Euclidean data and ",
         "full-graph controls only.", call. = FALSE)
     if (!is.logical(keep_knn) || length(keep_knn) != 1L ||
@@ -234,7 +232,7 @@ full_backed_umap_controls <- function(landmarks, standardize,
 full_backed_umap_request <- function(data, output, dimensions,
         memory_limit, init, k, backend, workers, fit_workers,
         seed, devices, chunk_rows, layout_storage, cpu_update,
-        keep_knn, checkpoint, resume, target_recall = 0.99) {
+        keep_knn, checkpoint, resume, target_recall, graph_mode) {
     controls <- list(method = "umap", k = k,
         dimensions = dimensions, backend = backend,
         workers = workers, fit_workers = fit_workers, seed = seed,
@@ -244,6 +242,7 @@ full_backed_umap_request <- function(data, output, dimensions,
         layout_storage = layout_storage,
         cpu_update = cpu_update, keep_knn = keep_knn,
         target_recall = target_recall)
+    if (graph_mode == "binary") controls$graph_mode <- graph_mode
     if (is.list(memory_limit) && backend == "cuda")
         controls$device_memory_bytes <-
             fastembedr_device_memory_limit(memory_limit)
@@ -275,12 +274,12 @@ run_full_backed_umap <- function(data, landmarks, n_neighbors,
         layout_storage, checkpoint, resume, cpu_update, ef_search,
         target_recall = 0.99) {
     full_backed_umap_controls(landmarks, standardize, pca_dims,
-        metric, nn, keep_knn, graph_mode, verbose, transform_k,
-        refinement_epochs, local_refine, local_neighbors,
-        overlap_rows, landmark_method, checkpoint, resume, ef_search)
+        metric, nn, keep_knn, verbose, transform_k, refinement_epochs,
+        local_refine, local_neighbors, overlap_rows, landmark_method,
+        checkpoint, resume, ef_search)
+    graph_mode <- match.arg(graph_mode, c("fuzzy", "binary"))
     if (!identical(resolve_embedding_metric(metric), "euclidean")) stop(
-        "One-call file-backed KNN supports Euclidean distance only.",
-        call. = FALSE)
+        "One-call file-backed KNN requires Euclidean distance.", call. = FALSE)
     backend <- resolve_embedding_backend(backend)
     workers <- resolve_n_cores(n.cores)
     full_backed_umap_layout_controls(backend, layout_storage,
@@ -293,13 +292,13 @@ run_full_backed_umap <- function(data, landmarks, n_neighbors,
     request <- full_backed_umap_request(data, output, n_components,
         memory_limit, init, k, backend, workers, fit_workers,
         seed, devices, chunk_rows, layout_storage, cpu_update,
-        keep_knn, checkpoint, resume, target_recall)
+        keep_knn, checkpoint, resume, target_recall, graph_mode)
     if (!is.null(request$completed)) return(request$completed)
     paths <- request$paths
     knn <- full_backed_knn_stage(data, k, backend, workers,
         paths, memory_limit, devices, request$state, target_recall)
-    graph_stage <- full_backed_umap_graph_stage(knn$object, paths,
-        memory_limit, keep_knn, workers, knn$state)
+    graph_stage <- full_backed_prepare_umap_graph(data, knn, paths,
+        memory_limit, keep_knn, workers, graph_mode)
     prepared_stage <- full_backed_init_stage(data, init, paths,
         n_components, backend, workers, seed, memory_limit,
         devices, FALSE, graph_stage$state, graph = graph_stage$object)
@@ -403,7 +402,7 @@ run_full_backed_tsne <- function(data, nn, settings, extra, controls,
         request$state, settings$target_recall)
     graph_stage <- full_backed_tsne_graph_stage(knn$object,
         policy$perplexity, paths, memory_limit, workers,
-        settings$keep_knn, knn$state)
+        settings$keep_knn, knn$state, data = data)
     prepared_stage <- full_backed_init_stage(data, settings$Y_init,
         paths, settings$n_components, backend, workers,
         settings$seed, memory_limit, devices, TRUE,

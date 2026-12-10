@@ -1491,13 +1491,14 @@ test_that("directed memberships resume the global-mean scan", {
     native <- fastEmbedR:::massive_umap_global_mean_resume_cpp
     interrupted <- function(indices_path, distances_path,
             n_vertices, k, completed_rows, sum, progress,
-            checkpoint_every) {
+            checkpoint_every, corrections = NULL) {
         stop_after_block <- function(done, partial_sum) {
             progress(done, partial_sum)
             stop("deliberate mean interruption")
         }
         native(indices_path, distances_path, n_vertices, k,
-            completed_rows, sum, stop_after_block, checkpoint_every)
+            completed_rows, sum, stop_after_block, checkpoint_every,
+            corrections)
     }
     expect_error(with_mocked_bindings(
         massive_umap_memberships(graph, checkpoint = TRUE,
@@ -1519,10 +1520,10 @@ test_that("directed memberships resume the global-mean scan", {
     resumed_from <- new.env(parent = emptyenv())
     record_resume <- function(indices_path, distances_path,
             n_vertices, k, completed_rows, sum, progress,
-            checkpoint_every) {
+            checkpoint_every, corrections = NULL) {
         resumed_from$rows <- completed_rows
         native(indices_path, distances_path, n_vertices, k,
-            completed_rows, sum, progress, checkpoint_every)
+            completed_rows, sum, progress, checkpoint_every, corrections)
     }
     resumed <- with_mocked_bindings(
         massive_umap_memberships(graph, checkpoint = TRUE,

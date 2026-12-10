@@ -10300,6 +10300,7 @@ void fastembedr_umap_spectral_metal_destroy(void* context) {
 }
 
 #include "tsne_compact_ids.h"
+#include "embedding_neighbor_corrections.h"
 #include "tsne_fft_2d_file_metal.h"
 
 bool massive_tsne_mmap_fits_impl(int rows, int dims, double edges,
@@ -10331,7 +10332,8 @@ List massive_tsne_optimize_metal_impl(
     double min_gain, double max_step_norm,
     int start_iter, const std::string& state_path,
     int checkpoint_every, SEXP checkpoint_callback,
-    const std::string& graph_access, int edge_chunk_capacity) {
+    const std::string& graph_access, int edge_chunk_capacity,
+    SEXP corrections) {
   if (n < 2 || (dims != 2 && dims != 3) ||
       early_iter < 0 || normal_iter < 0 ||
       static_cast<double>(early_iter) + normal_iter < 1 ||
@@ -10370,6 +10372,8 @@ List massive_tsne_optimize_metal_impl(
     const bool stream = graph_access == "stream";
     const bool stream_ids = graph_access == "stream_ids";
     const bool direct = graph_access == "resident_ids" || stream_ids;
+    if (!direct && corrections != R_NilValue)
+      Rcpp::stop("Metal t-SNE corrections require a compact ID graph.");
     const auto id_chunk_rows = std::max(1,
       edge_chunk_capacity / kTsneCompactDegree);
     if (direct && (dims != 2 || !offsets_path.empty() || !weights_path.empty() ||
@@ -10400,6 +10404,8 @@ List massive_tsne_optimize_metal_impl(
       working_set_cap - budget.fft_reserve_bytes;
     if (direct) {
       const auto started = std::chrono::steady_clock::now();
+      const EmbeddingNeighborCorrections corrected(corrections, n,
+                                                    kTsneCompactDegree);
       MetalTsne3dBuffers graph_buffers(state.device, resident_buffer_cap);
       const auto id_rows = stream_ids ? std::min(n, id_chunk_rows) : n;
       const auto ids = graph_buffers.make(
@@ -10414,6 +10420,7 @@ List massive_tsne_optimize_metal_impl(
         source.read(reinterpret_cast<char*>(block), bytes);
         if (!source || !tsne_compact_ids_valid(block, first, rows, n))
           Rcpp::stop("Invalid or repeated compact Metal t-SNE neighbor ID.");
+        if (!corrected.empty()) corrected.apply_ids(block, first, rows);
         first += rows;
         Rcpp::checkUserInterrupt();
       }
@@ -10425,8 +10432,10 @@ List massive_tsne_optimize_metal_impl(
         initial_momentum, final_momentum, min_gain, max_step_norm, nil, ids, nil,
         nullptr, output_path, start_iter, state_path, checkpoint_every,
         checkpoint_callback, resident_buffer_cap, working_set_cap, true,
-        stream_ids ? &source : nullptr, id_rows);
+        stream_ids ? &source : nullptr, id_rows,
+        corrected.empty() ? nullptr : &corrected);
       fit["compact_prepare_seconds"] = prep;
+      fit["neighbor_corrections_applied"] = !corrected.empty();
       fit["metal_state_admission_bytes"] = static_cast<double>(budget.total_bytes);
       fit["metal_working_set_cap_bytes"] = static_cast<double>(working_set_cap);
       return fit;

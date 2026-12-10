@@ -15,7 +15,7 @@ test_that("single-GPU exact file-backed KNN accepts a CPU worker ceiling", {
         }, .package = "fastEmbedR")
     previous <- options(n.cores = 8L, storage = "file_backed",
         memory_limit = "128MB")
-    on.exit(options(previous))
+    on.exit(options(previous), add = TRUE)
 
     cuda <- precompute_knn(input, backend = "cuda", output = "unused")
     expect_identical(cuda$backend, "cuda")

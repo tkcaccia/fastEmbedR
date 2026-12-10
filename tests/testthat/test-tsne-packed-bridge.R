@@ -50,3 +50,56 @@ test_that("packed native validation does not silently switch routes", {
     } else expect_error(massive_tsne_optimize_cuda_packed_cpp(plan, saved,
         "init.f32"), "Linux CUDA build")
 })
+
+test_that("packing saved corrections binds corrected IDs and build caps", {
+    skip_if_not(massive_tsne_packed_cuda_available_cpp())
+    sha <- Sys.which("sha256sum")
+    skip_if(!nzchar(sha))
+    work <- tempfile("corrected-tsne-packer-")
+    dir.create(work)
+    on.exit(unlink(work, recursive = TRUE))
+    ids_path <- file.path(work, "neighbors.u32")
+    distances_path <- file.path(work, "distances.f32")
+    logical_path <- file.path(work, "corrected.u32")
+    output <- file.path(work, "graph.packed")
+    n <- 73L
+    ids <- outer(seq_len(30L), seq_len(n),
+        function(k, i) (i + k - 1L) %% n + 1L)
+    writeBin(as.integer(ids), ids_path, size = 4L, endian = "little")
+    writeBin(rep(1, n * 30L), distances_path, size = 4L, endian = "little")
+    hash <- function(path) strsplit(system2(sha, shQuote(path), stdout = TRUE),
+        " ", fixed = TRUE)[[1L]][[1L]]
+    before <- hash(ids_path)
+    graph <- massive_tsne_direct_ids(ids_path, n, 30L, 30L)
+    rows <- c(1L, 12L, 13L, n)
+    replacements <- outer(rows, c(39L, 40L),
+        function(i, k) (i + k - 1L) %% n + 1L)
+    graph$neighbor_corrections <- list(rows = rows,
+        ids = replacements, distances = matrix(1, length(rows), 2L))
+    graph$neighbor_repair <- list(slots = 2L, changed_rows = 4L, groups = 4L,
+        scanned_zero_rows = 4L, search_passes = 1L,
+        search_backend = "cpu_exact",
+        source_graph = massive_checkpoint_input_files_identity(
+            c(ids_path, distances_path)))
+    expect_error(massive_tsne_pack_corrected(graph, output, 12L, "16MB", 1),
+        "disk budget")
+    expect_error(massive_tsne_pack_corrected(graph, output, 12L, 1, "16MB"),
+        "RAM budget")
+    expect_false(any(file.exists(c(output, paste0(output, ".part")))))
+    fixed <- massive_tsne_pack_corrected(graph, output, 12L, "16MB", "16MB")
+    packed <- massive_tsne_packed_receipt(fixed)
+    expect_identical(packed$source_identity, graph$file_identity)
+    expect_equal(packed$encoded_bytes, file.size(output))
+    expect_lte(packed$builder_bytes, packed$builder_ram_limit_bytes)
+    expect_equal(packed$builder_ram_limit_bytes + packed$correction_bytes,
+        packed$ram_limit_bytes)
+    expect_lte(packed$disk_upper_bytes, packed$disk_limit_bytes)
+    ids[29:30, rows] <- t(replacements)
+    writeBin(as.integer(ids), logical_path, size = 4L, endian = "little")
+    expect_identical(packed$source_sha256, hash(logical_path))
+    expect_identical(hash(ids_path), before)
+    fixed$neighbor_corrections$ids[1L, 1L] <- 42L
+    expect_error(massive_tsne_packed_receipt(fixed), "corrections.*receipt")
+    fixed$neighbor_corrections <- NULL
+    expect_error(massive_tsne_packed_receipt(fixed), "corrections.*receipt")
+})

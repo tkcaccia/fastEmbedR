@@ -1,0 +1,255 @@
+neighbor_repair_fixture <- function(duplicates = TRUE) {
+    data <- if (duplicates) rbind(matrix(0, 34L, 2L), cbind(seq_len(66L), 1))
+        else cbind(as.double(seq_len(100L)), 1)
+    distances <- as.matrix(stats::dist(data))
+    diag(distances) <- Inf
+    rows <- seq_len(nrow(data))
+    indices <- t(vapply(rows, function(i)
+        head(order(distances[i, ], rows), 30L), integer(30L)))
+    values <- matrix(distances[cbind(rep(rows, ncol(indices)), c(indices))],
+        nrow(data), ncol(indices))
+    list(data = data, nn = list(indices = indices, distances = values))
+}
+
+neighbor_repair_saved_fixture <- function(root, duplicates = TRUE) {
+    fixture <- neighbor_repair_fixture(duplicates)
+    data_path <- file.path(root, "input.f32")
+    prefix <- file.path(root, "input")
+    paths <- paste0(prefix, c(".indices.u32", ".distances.f32"))
+    writeBin(as.numeric(t(fixture$data)), data_path, size = 4L,
+        endian = "little")
+    writeBin(as.integer(t(fixture$nn$indices)), paths[[1L]], size = 4L,
+        endian = "little")
+    writeBin(as.numeric(t(fixture$nn$distances)), paths[[2L]], size = 4L,
+        endian = "little")
+    Sys.chmod(paths, "0444")
+    list(data = massive_matrix(data_path, 100L, 2L),
+        graph = massive_knn_graph(prefix, 100L, 30L),
+        ids = fixture$nn$indices, paths = c(data_path, paths))
+}
+
+test_that("opt-in repair changes only the chosen resident neighbor slots", {
+    skip_if_not(is.function(get0("faissr_duplicate_graph_repairs",
+        envir = asNamespace("faissR"), inherits = FALSE)))
+    fixture <- neighbor_repair_fixture()
+    original <- fixture$nn
+    original$measured_recall <- 1
+    attr(original, "measured_recall") <- 1
+    original$pilot_distance_tie_recall <- 1
+    attr(original, "pilot_min_row_recall") <- 1
+    original$exact_recall_by_construction <- TRUE
+    fixed <- repair_embedding_neighbors(fixture$data, original, slots = 2L,
+        memory_limit = "16MB", n.cores = 1L)
+    expect_identical(fixed$indices[, 1:28], original$indices[, 1:28])
+    expect_identical(fixed$indices[35:100, ], original$indices[35:100, ])
+    expect_true(all(original$distances[1:34, ] == 0))
+    expect_equal(fixed$indices[1, 29:30], c(35L, 36L))
+    expect_equal(fixed$distances[1, 29:30], sqrt(c(2, 5)))
+    expect_equal(fixed$neighbor_repair$changed_rows, 34L)
+    expect_equal(fixed$neighbor_repair$groups, 1)
+    expect_identical(fixed$recall_status, "modified_for_embedding")
+    expect_null(fixed$measured_recall)
+    expect_null(fixed$pilot_distance_tie_recall)
+    expect_null(attr(fixed, "pilot_min_row_recall"))
+    expect_null(fastembedr_knn_provenance(fixed)$measured_recall)
+    fit <- tsne(fixed, perplexity = 30, n_iter = 1L,
+        early_exaggeration_iter = 1L, backend = "cpu", n.cores = 1L)
+    expect_equal(fit$parameters$knn_input_provenance$neighbor_repair$slots, 2L)
+    expect_error(repair_embedding_neighbors(fixture$data, original,
+        slots = 4L), "integer from 1 to 3")
+    expect_error(repair_embedding_neighbors(fixture$data, fixed, slots = 3L),
+        "original KNN graph")
+})
+
+test_that("resident repair preserves float32 distances", {
+    skip_if_not_installed("float")
+    skip_if_not(is.function(get0("faissr_duplicate_graph_repairs",
+        envir = asNamespace("faissR"), inherits = FALSE)))
+    fixture <- neighbor_repair_fixture()
+    fixture$nn$distances <- float::fl(fixture$nn$distances)
+    fixed <- repair_embedding_neighbors(float::fl(fixture$data), fixture$nn,
+        memory_limit = "16MB", n.cores = 1L)
+    expect_s4_class(fixed$distances, "float32")
+    expect_equal(float::dbl(fixed$distances)[1L, 30L], sqrt(2),
+        tolerance = 1e-6)
+    expect_equal(float::dbl(fixture$nn$distances)[1L, 30L], 0)
+})
+
+test_that("saved graph repair creates an independent valid derived graph", {
+    skip_if_not(is.function(get0("faissr_duplicate_graph_repairs",
+        envir = asNamespace("faissR"), inherits = FALSE)))
+    root <- tempfile("neighbor-repair-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    fixture <- neighbor_repair_saved_fixture(root)
+    out <- file.path(root, "derived")
+    start <- tools::md5sum(fixture$paths)
+    fixed <- repair_embedding_neighbors(fixture$data, fixture$graph, slots = 1L,
+        output = out, memory_limit = "16MB", n.cores = 1L)
+    expect_identical(tools::md5sum(fixture$paths), start)
+    expect_identical(fixed, readRDS(file.path(out, "neighbors.rds")))
+    expect_identical(fixed$k, 30L)
+    expect_identical(fixed$index_dtype, "uint32")
+    ids <- readBin(fixed$indices_path, "integer", 30L, endian = "little")
+    expect_identical(ids[1:29], fixture$ids[1, 1:29])
+    expect_identical(ids[30L], 35L)
+    fuzzy_path <- file.path(root, "fuzzy")
+    fuzzy <- massive_umap_fuzzy_graph(fixed, fuzzy_path,
+        memory_limit = "128MB", sort_method = "bucketed", n.cores = 1L)
+    expect_true(fuzzy$symmetrized)
+    expect_identical(fuzzy$neighbor_repair, fixed$neighbor_repair)
+    reloaded <- massive_fuzzy_graph(fuzzy_path, 100L)
+    expect_identical(reloaded$neighbor_repair, fixed$neighbor_repair)
+    init_path <- file.path(root, "init.f32")
+    writeBin(sin(seq_len(200L)) / 100, init_path, size = 4L, endian = "little")
+    init <- massive_matrix(init_path, 100L, 2L)
+    ts <- tsne(fixed, perplexity = 30, Y_init = init,
+        output = file.path(root, "tsne.f32"), backend = "cpu",
+        storage = "resident", early_exaggeration_iter = 1L, n_iter = 1L,
+        n.cores = 1L, memory_limit = "2GB")
+    expect_equal(ts$parameters$neighbor_repair$changed_rows, 34L)
+    fit <- umap(reloaded, init = init, output = file.path(root, "umap.f32"),
+        backend = "cpu", storage = "file_backed", n.cores = 1L,
+        memory_limit = "2GB")
+    expect_equal(fit$parameters$neighbor_repair$changed_rows, 34L)
+    expect_error(repair_embedding_neighbors(fixture$data, fixture$graph,
+        output = out), "new `output` directory")
+    manifest <- paste0(fuzzy_path, ".fuzzy.rds")
+    corrupt <- readRDS(manifest)
+    corrupt$neighbor_repair$changed_rows <- 101L
+    saveRDS(corrupt, manifest)
+    expect_error(massive_fuzzy_graph(fuzzy_path, 100L), "repair metadata")
+})
+
+test_that("an unchanged saved graph needs no repair output or disk quota", {
+    skip_if_not(is.function(get0("faissr_duplicate_graph_repairs",
+        envir = asNamespace("faissR"), inherits = FALSE)))
+    root <- tempfile("neighbor-repair-unchanged-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    fixture <- neighbor_repair_saved_fixture(root, duplicates = FALSE)
+    testthat::local_mocked_bindings(massive_disk_available_cpp = function(...)
+        stop("Unexpected disk admission."), .package = "fastEmbedR")
+    fixed <- repair_embedding_neighbors(fixture$data, fixture$graph,
+        memory_limit = "16MB", n.cores = 1L)
+    expect_identical(fixed$neighbor_repair$changed_rows, 0L)
+    expect_identical(fixed$neighbor_repair$search_passes, 0L)
+    expect_identical(repair_embedding_neighbors(fixture$data, fixture$graph,
+        output = root, memory_limit = "16MB", n.cores = 1L), fixed)
+    fixed$neighbor_repair <- NULL
+    expect_identical(fixed, fixture$graph)
+    expect_identical(sort(list.files(root, full.names = TRUE)),
+        sort(fixture$paths))
+})
+
+test_that("a late validation error leaves no published repair", {
+    skip_if_not(is.function(get0("faissr_duplicate_graph_repairs",
+        envir = asNamespace("faissR"), inherits = FALSE)))
+    root <- tempfile("neighbor-repair-failed-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    fixture <- neighbor_repair_saved_fixture(root)
+    original <- tools::md5sum(fixture$paths)
+    out <- file.path(root, "failed[1]")
+    sentinel <- file.path(root, "failed1")
+    dir.create(sentinel)
+    marker <- file.path(sentinel, "neighbors.indices.u32")
+    writeLines("unrelated", marker)
+    testthat::local_mocked_bindings(massive_knn_graph = function(prefix, ...) {
+        expect_true(file.exists(paste0(prefix, ".indices.u32")))
+        expect_false(file.exists(paste0(prefix, ".rds")))
+        stop("Intentional final graph validation failure.")
+    }, .package = "fastEmbedR")
+    expect_error(repair_embedding_neighbors(fixture$data, fixture$graph,
+        output = out, memory_limit = "16MB", n.cores = 1L),
+        "Intentional final graph validation failure")
+    expect_false(file.exists(out))
+    expect_identical(readLines(marker), "unrelated")
+    expect_identical(tools::md5sum(fixture$paths), original)
+})
+
+test_that("repair rejects invalid search metadata, patch and graph extents", {
+    metadata <- list(slots = 1L, changed_rows = 1L, groups = 1L,
+        scanned_zero_rows = 2L, search_passes = 1L,
+        search_backend = "cpu_exact")
+    expect_silent(validate_embedding_neighbor_repair_metadata(metadata, 2L))
+    expect_error(validate_embedding_neighbor_repair_metadata(
+        c(metadata, list(extra = TRUE)), 2L), "Invalid neighbor repair")
+    metadata$groups <- 0L
+    expect_error(validate_embedding_neighbor_repair_metadata(metadata, 2L),
+        "Invalid neighbor repair metadata")
+    patch <- list(rows = 1, idx = matrix(c(2, 2), nrow = 1L),
+        dist = matrix(c(1, 2), nrow = 1L))
+    expect_error(embedding_neighbor_repair_validate(patch, 3L, 2L, FALSE),
+        "invalid graph repair")
+    root <- tempfile("neighbor-repair-extents-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    fixture <- neighbor_repair_saved_fixture(root)
+    mismatched <- fixture$graph
+    mismatched$source_identity <- list(format = "different")
+    expect_error(embedding_neighbor_repair_file_input(fixture$data, mismatched),
+        "not the recorded source")
+    fixture$graph$k <- 29L
+    fixture$graph$n_edges <- 2900
+    expect_error(embedding_neighbor_repair_file_input(fixture$data,
+        fixture$graph), "declared graph dimensions")
+})
+
+test_that("float32 repair distances cannot round to zero or infinity", {
+    patch <- list(rows = 1, idx = matrix(2), dist = matrix(2^-150))
+    expect_error(embedding_neighbor_repair_validate(patch, 2L, 1L, TRUE),
+        "positive finite float32")
+    expect_silent(embedding_neighbor_repair_validate(patch, 2L, 1L, FALSE))
+    patch$dist[] <- 2^128 - 2^103
+    expect_error(embedding_neighbor_repair_validate(patch, 2L, 1L, TRUE),
+        "positive finite float32")
+})
+
+test_that("sparse corrections match independently materialized graphs", {
+    skip_if_not(is.function(get0("faissr_duplicate_graph_repairs",
+        envir = asNamespace("faissR"), inherits = FALSE)))
+    root <- tempfile("sparse-neighbors-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    fixture <- neighbor_repair_saved_fixture(root)
+    before <- tools::md5sum(fixture$paths)
+    sparse <- repair_embedding_neighbors(fixture$data, fixture$graph, 2L)
+    copied <- repair_embedding_neighbors(fixture$data, fixture$graph, 2L,
+        output = file.path(root, "copy"))
+    expect_identical(sparse$indices_path, fixture$graph$indices_path)
+    expect_identical(sparse$values_path, fixture$graph$values_path)
+    expect_identical(massive_read_graph_edges(sparse, 33L, 4L),
+        massive_read_graph_edges(copied, 33L, 4L))
+    direct <- function(graph) massive_tsne_saved_direct_ids(graph, 30)
+    expect_identical(massive_read_graph_edges(direct(sparse), 33L, 4L),
+        massive_read_graph_edges(direct(copied), 33L, 4L))
+    for (mode in c("fuzzy", "binary")) {
+        a <- massive_umap_fuzzy_graph(sparse, file.path(root, mode),
+            sort_method = "bucketed", graph_mode = mode)
+        b <- massive_umap_fuzzy_graph(copied,
+            file.path(root, paste0(mode, "b")),
+            sort_method = "bucketed", graph_mode = mode)
+        a <- massive_read_graph_edges(a, 1L, 100L)
+        b <- massive_read_graph_edges(b, 1L, 100L)
+        expect_identical(a, b)
+        expect_true(any(a$from <= 34L & a$to > 34L & a$weight > 0))
+    }
+    expect_identical(tools::md5sum(fixture$paths), before)
+})
+
+test_that("automatic repair preserves a graph without distinct anchors", {
+    skip_if_not(is.function(get0("faissr_duplicate_graph_repairs",
+        envir = asNamespace("faissR"), inherits = FALSE)))
+    x <- matrix(0, 34L, 2L)
+    indices <- t(vapply(seq_len(34L), function(i)
+        head(seq_len(34L)[-i], 30L), integer(30L)))
+    nn <- list(indices = indices, distances = matrix(0, 34L, 30L))
+    actual <- repair_embedding_neighbors_if_available(x, nn, 1L)
+    expect_identical(actual$indices, nn$indices)
+    expect_identical(actual$distances, nn$distances)
+    expect_identical(actual$neighbor_repair$skip_reason,
+        "insufficient_distinct_anchors")
+    expect_error(repair_embedding_neighbors(x, nn),
+        class = "faissr_duplicate_repair_insufficient_anchors")
+})

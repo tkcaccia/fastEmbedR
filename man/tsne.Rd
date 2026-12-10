@@ -278,7 +278,11 @@ parameters: it uses the backend router with the requested recall tier.
 Supply an externally generated KNN object to \code{\link[=tsne_knn]{tsne_knn()}} when search
 policy must be controlled independently. The resolved settings are in
 \code{fit$parameters}. Affinities default to compact support with
-\code{k = ceiling(perplexity)} non-self neighbors. Landmark mode embeds the
+\code{k = ceiling(perplexity)} non-self neighbors. For Euclidean fits with
+\code{k = perplexity}, matching input features, and a host graph, rows whose
+neighbors are all exact duplicates can get two distinct neighbors.
+The fit records any applied correction in \code{parameters$neighbor_repair}.
+Landmark mode embeds the
 selected reference rows with the same t-SNE implementation and transforms
 all remaining rows while keeping the reference coordinates fixed.
 Resident precomputed KNN input and explicit \code{init_data} or \code{Y_init}

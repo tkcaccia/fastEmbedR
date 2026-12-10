@@ -360,8 +360,14 @@ class DegreeCursor {
   U rank_, limit_, offset_, active_ = 0;
 };
 
-template <typename Id>
-Header build_typed(File& input, const std::string& output, const Geometry& g) {
+struct KeepInputIds {
+  template <typename Id>
+  void operator()(Id*, U, U) const {}
+};
+
+template <typename Id, typename Edit = KeepInputIds>
+Header build_typed(File& input, const std::string& output,
+    const Geometry& g, const Edit& edit = Edit{}) {
   const auto initial = input.info();
   if (initial.st_size < 0 || U(initial.st_size) != mul(mul(g.n, g.k), g.width))
     throw std::runtime_error("compact KNN byte count does not match geometry");
@@ -390,6 +396,7 @@ Header build_typed(File& input, const std::string& output, const Geometry& g) {
     const auto rows = g.rows(s);
     const auto raw_bytes = mul(mul(rows, g.k), g.width);
     input.read(raw.data(), raw_bytes);
+    edit(raw.data(), g.first(s), rows);
     input_sha.write(raw.data(), raw_bytes);
     encode_tile(g, s, raw.data(), degrees.data(), ordered.data(), counts, cursors);
     U targets = 0;
@@ -441,14 +448,15 @@ Header build_typed(File& input, const std::string& output, const Geometry& g) {
   return header;
 }
 
-inline Header build(const std::string& path, const std::string& output,
-                    const Geometry& geometry) {
+template <typename Edit = KeepInputIds>
+Header build(const std::string& path, const std::string& output,
+    const Geometry& geometry, const Edit& edit = Edit{}) {
   if (std::filesystem::exists(output))
     throw std::runtime_error("pair tile output already exists");
   File source(path);
   if (geometry.width == 4) return build_typed<std::uint32_t>(
-    source, output, geometry);
-  return build_typed<U>(source, output, geometry);
+    source, output, geometry, edit);
+  return build_typed<U>(source, output, geometry, edit);
 }
 
 class Reader {

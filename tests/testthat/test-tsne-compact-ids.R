@@ -81,6 +81,38 @@ test_that("billion-row compact IDs use bounded graph reads", {
         metal$mode, metal$capacity), 32 * 1024^2)
 })
 
+test_that("direct t-SNE rejects a changed saved KNN graph", {
+    root <- tempfile("saved-direct-identity-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    n <- 40L
+    k <- 30L
+    prefix <- file.path(root, "knn")
+    indices <- paste0(prefix, ".indices.u32")
+    distances <- paste0(prefix, ".distances.f32")
+    ids <- outer(seq_len(k), seq_len(n) - 1L, "+") %% n + 1L
+    writeBin(as.integer(ids), indices, size = 4L, endian = "little")
+    writeBin(rep(1, n * k), distances, size = 4L, endian = "little")
+    original_time <- as.POSIXct("2000-01-01", tz = "UTC")
+    Sys.setFileTime(distances, original_time)
+    graph <- massive_knn_graph(prefix, n, k)
+    direct <- function() massive_tsne_prepare_saved_knn(
+        graph, k, NULL, "1GB", 1L, "cuda")
+    expect_identical(direct()$file_identity,
+        lapply(graph$validated_input_identity, `[`, 1L))
+    Sys.sleep(0.02)
+    writeBin(rep(2, n * k), distances, size = 4L, endian = "little")
+    if (.Platform$OS.type != "windows") {
+        Sys.setFileTime(distances, original_time)
+        expect_identical(
+            massive_checkpoint_file_identity(c(indices, distances)),
+            graph$file_identity)
+    }
+    expect_error(direct(), "Graph changed since validation")
+    expect_error(massive_tsne_saved_direct_ids(graph, k),
+        "Graph changed since validation")
+})
+
 test_that("CUDA direct IDs match weighted t-SNE for full entropy", {
     skip_if_not(embedding_cuda_available_cpp())
     check_compact_tsne_ids("cuda")

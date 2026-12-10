@@ -454,7 +454,8 @@ summarize_tsne_gpu_knn <- function(knn, n, n_neighbors) {
 
 compute_tsne_matrix_knn <- function(
     x, nn, n, n_neighbors, backend, metric, n_threads, keep_knn,
-    retain_cuda_data, devices = NULL, target_recall = NULL
+    retain_cuda_data, devices = NULL, target_recall = NULL,
+    repair_neighbors = FALSE
 ) {
     engine <- "supplied"
     if (is.null(nn)) {
@@ -489,14 +490,35 @@ compute_tsne_matrix_knn <- function(
     if (fastembedr_is_gpu_knn(nn)) {
         nn <- fastembedr_as_gpu_knn(nn)
         result <- summarize_tsne_gpu_knn(nn, n, n_neighbors)
-    } else {
-        result <- normalize_supplied_knn(
-            nn, n, n_neighbors,
-            keep_self = keep_knn
-        )
-        backend_used <- if (is.list(nn)) nn$backend_used else NULL
-        result$nn_backend <- backend_used %||%
-            attr(nn, "backend") %||% "supplied"
+        return(list(result = result, input = nn, engine = engine))
+    }
+    host_tsne_matrix_knn(x, nn, n, n_neighbors, keep_knn, engine,
+        n_threads, repair_neighbors)
+}
+
+host_tsne_matrix_knn <- function(x, nn, n, n_neighbors, keep_knn, engine,
+        n_threads, repair_neighbors) {
+    result <- normalize_supplied_knn(nn, n, n_neighbors, keep_self = keep_knn)
+    result$nn_backend <- nn$backend_used %||% attr(nn, "backend") %||%
+        "supplied"
+    graph_metric <- nn$metric %||% attr(nn, "metric") %||% "euclidean"
+    index_base <- nn$index_base %||% attr(nn, "index_base")
+    if (repair_neighbors && n_neighbors > 2L && !result$has_self &&
+        identical(graph_metric, "euclidean") &&
+        (isTRUE(index_base == 1L) || (is.null(index_base) &&
+            identical(knn_index_base(result$indices, n), "one")))) {
+        fields <- c("indices", "distances")
+        candidate <- nn
+        candidate[fields] <- result[fields]
+        candidate$k <- n_neighbors
+        fixed <- repair_embedding_neighbors_if_available(x, candidate, 2L,
+            memory_limit = fastembedr_memory_option(), n.cores = n_threads)
+        if (isTRUE(fixed$neighbor_repair$changed_rows > 0L)) {
+            result[fields] <- fixed[fields]
+            nn <- fixed
+        } else if (!is.null(fixed$neighbor_repair$skip_reason)) {
+            nn$neighbor_repair <- fixed$neighbor_repair
+        }
     }
     list(result = result, input = nn, engine = engine)
 }
@@ -642,6 +664,11 @@ assemble_matrix_tsne <- function(
     } else {
         NULL
     }
+    repair <- knn_state$input$neighbor_repair
+    if (!is.null(repair)) {
+        params$neighbor_repair <- repair
+        if (!is.null(kept)) kept$neighbor_repair <- repair
+    }
     diagnostics <- list(
         metal_trace = attr(layout, "metal_trace"),
         metal_stage_timing = attr(layout, "metal_stage_timing")
@@ -668,10 +695,14 @@ run_matrix_input_tsne <- function(data, nn, settings, extra, input_float) {
     retain_cuda_data <- is.null(nn) && settings$backend == "cuda" &&
         metric == "euclidean" && is.null(settings$Y_init) &&
         is.null(settings$init_data)
+    repair_neighbors <- metric == "euclidean" &&
+        policy$perplexity == policy$n_neighbors &&
+        (is.null(nn) || (!isTRUE(settings$standardize) &&
+            is.null(settings$pca_dims)))
     knn <- timed_do_call(compute_tsne_matrix_knn, list(
         x, nn, nrow(x), policy$n_neighbors, settings$backend, metric,
         settings$n_threads, settings$keep_knn, retain_cuda_data,
-        settings$devices, settings$target_recall
+        settings$devices, settings$target_recall, repair_neighbors
     ))
     init <- timed_do_call(prepare_tsne_matrix_init, list(
         x, knn$value$input, settings, nrow(x)
@@ -754,11 +785,7 @@ tsne_input_storage <- function(data, landmarks, massive, automatic,
         !isTRUE(perplexity == 30)) stop(
         "Resident saved-graph t-SNE requires a validated rank-30 KNN ",
         "graph and `perplexity = 30`.", call. = FALSE)
-    identity <- massive_checkpoint_validated_graph_identity(data,
-        c(data$indices_path, data$values_path))
-    graph <- massive_tsne_direct_ids(data$indices_path, data$n_vertices,
-        data$k, perplexity, data$index_dtype)
-    graph$file_identity <- lapply(identity, `[`, 1L)
+    graph <- massive_tsne_saved_direct_ids(data, perplexity)
     list(data = graph, massive = "out_of_core_graph", backend = backend,
         resident_graph = TRUE, memory_limit = if (memory_missing)
             fastembedr_memory_option() else memory_limit)
@@ -937,7 +964,11 @@ tsne_input_storage <- function(data, landmarks, massive, automatic,
 #' Supply an externally generated KNN object to [tsne_knn()] when search
 #' policy must be controlled independently. The resolved settings are in
 #' `fit$parameters`. Affinities default to compact support with
-#' `k = ceiling(perplexity)` non-self neighbors. Landmark mode embeds the
+#' `k = ceiling(perplexity)` non-self neighbors. For Euclidean fits with
+#' `k = perplexity`, matching input features, and a host graph, rows whose
+#' neighbors are all exact duplicates can get two distinct neighbors.
+#' The fit records any applied correction in `parameters$neighbor_repair`.
+#' Landmark mode embeds the
 #' selected reference rows with the same t-SNE implementation and transforms
 #' all remaining rows while keeping the reference coordinates fixed.
 #' Resident precomputed KNN input and explicit `init_data` or `Y_init`

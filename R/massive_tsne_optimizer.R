@@ -104,13 +104,13 @@ massive_tsne_native_fit <- function(args, plan, saved, backend) {
             list(saved$iteration, saved$state_path, saved$every,
                 saved$progress, plan$edge_capacity, plan$devices,
                 plan$graph_cache_budget, plan$host_cache_budget,
-                min(plan$workers, 4L)))))
+                min(plan$workers, 4L), plan$neighbor_corrections))))
     }
     if (backend == "metal") {
         return(do.call(massive_tsne_optimize_metal_cpp, c(args[-4L],
             list(saved$iteration, saved$state_path, saved$every,
                 saved$progress, plan$graph_access,
-                plan$edge_chunk_capacity))))
+                plan$edge_chunk_capacity, plan$neighbor_corrections))))
     }
     if (identical(plan$graph_access, "resident_ids"))
         args[[4L]] <- plan$graph_access
@@ -206,6 +206,7 @@ massive_tsne_cuda_resources <- function(resources, plan, fit) {
     if (isTRUE(fit$packed_ids))
         return(massive_tsne_packed_result(resources, fit))
     resources$graph_access <- plan$graph_access
+    resources$neighbor_corrections_applied <- fit$neighbor_corrections_applied
     resources$graph_feeder <-
         if (length(plan$devices) > 1L) "concurrent_owner" else "serial"
     if (isTRUE(fit$csr_row_stream)) resources$graph_feeder <- "csr_rows"
@@ -455,10 +456,20 @@ massive_tsne_prepare_saved_knn <- function(knn, perplexity, output,
         memory_limit, n.cores, backend) {
     if (knn$k == 30L && perplexity == knn$k &&
         backend %in% c("cuda", "metal"))
-        return(massive_tsne_direct_ids(knn$indices_path,
-            knn$n_vertices, knn$k, perplexity, knn$index_dtype))
+        return(massive_tsne_saved_direct_ids(knn, perplexity))
     massive_tsne_affinities(knn, perplexity, output, memory_limit,
         n.cores = n.cores, sort_method = "bucketed")
+}
+
+massive_tsne_saved_direct_ids <- function(knn, perplexity) {
+    identity <- massive_checkpoint_validated_graph_identity(knn,
+        c(knn$indices_path, knn$values_path))
+    graph <- massive_tsne_direct_ids(knn$indices_path, knn$n_vertices,
+        knn$k, perplexity, knn$index_dtype)
+    graph$file_identity <- lapply(identity, `[`, 1L)
+    graph$neighbor_repair <- knn$neighbor_repair
+    graph$neighbor_corrections <- knn$neighbor_corrections
+    graph
 }
 
 massive_tsne_is_direct <- function(graph) {
@@ -479,6 +490,8 @@ massive_tsne_plan_sources <- function(graph, init) {
         c(graph$offsets_path, graph$indices_path, graph$weights_path)
     if (direct) massive_tsne_validate_direct_identity(graph)
     else massive_checkpoint_validated_graph_identity(graph, paths)
+    if (direct && !is.null(graph$neighbor_corrections))
+        paths <- graph$neighbor_repair$source_graph$paths
     c(paths, init$path)
 }
 
@@ -511,6 +524,10 @@ massive_tsne_validate_graph_init <- function(graph, init, backend) {
         init$nrow != graph$n_vertices ||
         !init$ncol %in% c(2, 3)) stop(
         "`init` must be a matching file-backed 2D/3D `.f32` matrix.",
+        call. = FALSE)
+    if (!is.null(graph$neighbor_corrections) &&
+        (!massive_tsne_is_direct(graph) || identical(backend, "cpu"))) stop(
+        "Build t-SNE affinities for this corrected graph route.",
         call. = FALSE)
     if (backend != "cpu" && massive_tsne_is_direct(graph)) {
         if (init$ncol != 2L) stop(
@@ -630,11 +647,19 @@ massive_tsne_optimize_plan <- function(graph, init, output,
         n_vertices = graph$n_vertices, dimensions = init$ncol,
         devices = selected, gpu_identity = identity,
         backend = backend, graph_access = access$mode,
-        edge_chunk_capacity = access$capacity), resources, controls)
+        edge_chunk_capacity = access$capacity,
+        neighbor_corrections = embedding_graph_corrections(graph)),
+        resources, controls)
 }
 
 massive_tsne_plan_parameters <- function(parameters, resources, graph,
         backend) {
+    validate_embedding_neighbor_repair_metadata(
+        graph$neighbor_repair, graph$n_vertices)
+    parameters$neighbor_repair <- graph$neighbor_repair
+    if (!is.null(graph$neighbor_corrections))
+        parameters$neighbor_correction_identity <-
+            massive_checkpoint_signature(graph$neighbor_corrections)
     parameters$fft_grid_size <- resources$fft_grid_size
     parameters$device_memory_limit <- resources$device_memory_limit
     if (backend == "cuda")

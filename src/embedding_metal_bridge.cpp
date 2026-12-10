@@ -157,7 +157,8 @@ List massive_tsne_optimize_metal_impl(
     double min_gain, double max_step_norm,
     int start_iter, const std::string& state_path,
     int checkpoint_every, SEXP checkpoint_callback,
-    const std::string& graph_access, int edge_chunk_capacity);
+    const std::string& graph_access, int edge_chunk_capacity,
+    SEXP corrections);
 // [[Rcpp::export]]
 bool embedding_metal_available_cpp() {
   return embedding_metal_available_impl();
@@ -613,7 +614,8 @@ List massive_tsne_optimize_metal_cpp(
     double min_gain, double max_step_norm,
     int start_iter, std::string state_path,
     int checkpoint_every, SEXP checkpoint_callback,
-    std::string graph_access, int edge_chunk_capacity) {
+    std::string graph_access, int edge_chunk_capacity,
+    SEXP corrections = R_NilValue) {
   return massive_tsne_optimize_metal_impl(
     offsets_path, indices_path, weights_path, init_path,
     output_path, n, dims, early_iter, normal_iter,
@@ -621,5 +623,5 @@ List massive_tsne_optimize_metal_cpp(
     learning_rate_auto, initial_momentum, final_momentum,
     min_gain, max_step_norm, start_iter, state_path,
     checkpoint_every, checkpoint_callback,
-    graph_access, edge_chunk_capacity);
+    graph_access, edge_chunk_capacity, corrections);
 }

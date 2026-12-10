@@ -136,6 +136,7 @@ massive_umap_memberships <- function(x, checkpoint = FALSE,
         "`n.cores` must be an integer from 1 to 256.", call. = FALSE)
     paths <- c(x$indices_path, x$values_path)
     massive_checkpoint_validated_graph_identity(x, paths)
+    validate_embedding_neighbor_repair_metadata(x$neighbor_repair, x$n_vertices)
     prefix <- sub("\\.indices\\.u(32|64)$", "", x$indices_path)
     if (identical(prefix, x$indices_path)) stop(
         "Massive KNN indices path has an invalid suffix.",
@@ -150,7 +151,7 @@ massive_umap_memberships <- function(x, checkpoint = FALSE,
     massive_umap_memberships_cpp(x$indices_path, x$values_path,
         x$n_vertices, x$k, output, prepared$mean, prepared$rows,
         prepared$progress, prepared$resume_part, checkpoint_every,
-        workers)
+        workers, corrections = embedding_graph_corrections(x))
     massive_checkpoint_validated_graph_identity(x, paths)
     graph <- massive_graph_import(prefix, x$n_vertices, x$k,
         x$access, "weight", indices_path = x$indices_path)
@@ -158,6 +159,8 @@ massive_umap_memberships <- function(x, checkpoint = FALSE,
     graph$n.cores <- workers
     graph$weight_method <- "umap_directed_membership"
     graph$source_identity <- x$file_identity
+    graph$neighbor_repair <- x$neighbor_repair
+    graph$neighbor_corrections <- x$neighbor_corrections
     if (!is.null(prepared$sidecar)) unlink(prepared$sidecar)
     graph
 }
@@ -179,11 +182,12 @@ massive_umap_membership_prepare <- function(x, output, checkpoint,
     sidecar <- if (checkpoint) paste0(output, ".checkpoint.rds")
     if (!checkpoint) return(list(
         mean = massive_umap_global_mean_cpp(x$indices_path,
-            x$values_path, x$n_vertices, x$k),
+            x$values_path, x$n_vertices, x$k,
+            corrections = embedding_graph_corrections(x)),
         rows = 0, progress = NULL, resume_part = FALSE,
         sidecar = NULL))
     signature <- massive_checkpoint_signature(list(version = 2L,
-        source = x$file_identity, output = output,
+        source = massive_graph_preparation_identity(x), output = output,
         n_vertices = x$n_vertices, k = x$k,
         checkpoint_every = checkpoint_every))
     state <- massive_umap_membership_checkpoint(x, sidecar, part,
@@ -221,7 +225,8 @@ massive_umap_membership_checkpoint <- function(x, sidecar, part,
     }
     mean <- massive_umap_global_mean_resume_cpp(x$indices_path,
         x$values_path, x$n_vertices, x$k, state$mean_rows,
-        state$mean_sum, progress, as.integer(checkpoint_every))
+        state$mean_sum, progress, as.integer(checkpoint_every),
+        corrections = embedding_graph_corrections(x))
     state <- list(signature = signature, stage = "write",
         completed_rows = 0, mean = mean)
     massive_checkpoint_write(state, sidecar)
@@ -298,17 +303,20 @@ massive_weighted_graph <- function(prefix, n_vertices, k,
 #' Symmetrize an experimental disk-backed UMAP graph
 #'
 #' Externally sorts directed membership pairs in bounded native buffers,
-#' applies fuzzy union, and writes a symmetric weighted CSR graph and a
-#' content-hashed manifest. With `sort_method = "bucketed"`, distances
-#' from a KNN graph are converted to memberships in parallel. The bucketed
+#' builds a symmetric CSR graph and a content-hashed manifest. Fuzzy mode
+#' applies fuzzy union to directed memberships. Binary mode uses weight one
+#' when either endpoint lists the other as a neighbor. In bucketed fuzzy
+#' mode, KNN distances are converted to memberships in parallel. The bucketed
 #' path merges outgoing and incoming neighbors in bounded row blocks and
 #' uses temporary files. Only the global sort supports checkpoints.
 #' Both sorts are CPU-only and preserve the stored endpoint width.
 #' Use [massive_fuzzy_graph()] after a restart.
 #'
-#' @param x Directed memberships from [massive_umap_memberships()] for the
-#'   global sort, or KNN distances from [massive_knn_graph()] for the
-#'   bucketed sort.
+#' @param x A KNN distance graph from [massive_knn_graph()] for either sort
+#'   in binary mode and the bucketed sort in fuzzy mode. The global fuzzy sort
+#'   uses directed memberships from [massive_umap_memberships()].
+#' @param graph_mode `"fuzzy"` (default) to use membership weights or
+#'   `"binary"` for the unweighted neighbor union.
 #' @param output New prefix for `.offsets.u64`, `.indices.u32` (or
 #'   `.indices.u64` for uint64 input), and `.weights.f32` output files.
 #' @param memory_limit RAM budget for external sorting, at least 64 MB. When
@@ -331,12 +339,14 @@ massive_umap_fuzzy_graph <- function(x, output,
         memory_limit = fastembedr_memory_option(),
         backend = "cpu", checkpoint = FALSE, resume = FALSE,
         checkpoint_every = 100L, sort_method = c("global", "bucketed"),
-        consume_knn = FALSE, n.cores = NULL, .retain_publication = FALSE) {
+        consume_knn = FALSE, n.cores = NULL, .retain_publication = FALSE,
+        graph_mode = c("fuzzy", "binary")) {
     sort_method <- match.arg(sort_method)
+    graph_mode <- match.arg(graph_mode)
     if (!identical(backend, "cpu")) stop(
         "EXPERIMENTAL fuzzy graph sorting requires CPU; ",
         "no backend fallback was used.", call. = FALSE)
-    massive_fuzzy_sort_input(x, sort_method, checkpoint, resume)
+    massive_fuzzy_sort_input(x, sort_method, checkpoint, resume, graph_mode)
     release_input <- massive_graph_release_knn(x, consume_knn, sort_method)
     plan <- massive_umap_fuzzy_preflight(x, output, memory_limit,
         resume = resume, bucketed = sort_method == "bucketed",
@@ -345,10 +355,11 @@ massive_umap_fuzzy_graph <- function(x, output,
     prefix <- plan$prefix
     paths <- c(x$indices_path, x$values_path)
     massive_checkpoint_validated_graph_identity(x, paths)
-    message("EXPERIMENTAL fuzzy graph sort: ", x$n_edges,
+    message("EXPERIMENTAL ", graph_mode, " UMAP graph sort: ", x$n_edges,
         " directed edges; initial disk admission=",
         round(plan$disk_bytes / 1024^3, 2), " GiB")
-    method <- if (sort_method == "bucketed") "umap_bucketed" else "umap"
+    method <- if (graph_mode == "binary") "umap_binary" else "umap"
+    if (sort_method == "bucketed") method <- paste0(method, "_bucketed")
     workers <- if (sort_method == "bucketed") resolve_n_cores(n.cores) else 1L
     sorted <- massive_graph_sort_run(x, plan, method, 0, workers,
         checkpoint, resume, checkpoint_every, release_input)
@@ -360,11 +371,12 @@ massive_umap_fuzzy_graph <- function(x, output,
         "Fuzzy graph edge count changed after construction.",
         call. = FALSE)
     graph$symmetrized <- TRUE; graph$backend <- "cpu"
-    graph$weight_method <- "umap_fuzzy_union"
+    graph$weight_method <- paste0("umap_", graph_mode, "_union")
     graph$sort_method <- sort_method; graph$source_k <- x$k
     graph$membership_workers <- built$membership_workers
     graph$row_merge <- built$merge
     graph$source_identity <- x$file_identity
+    graph$neighbor_repair <- x$neighbor_repair
     graph$consumed_knn_bytes <- built$released_input_bytes
     graph$sort_resources <- massive_graph_sort_resources(
         built$peak_sort_payload_bytes, built$disk_budget_bytes)
@@ -374,7 +386,7 @@ massive_umap_fuzzy_graph <- function(x, output,
 }
 
 massive_fuzzy_manifest <- function(graph) {
-    list(version = 2L, method = graph$weight_method,
+    manifest <- list(version = 2L, method = graph$weight_method,
         index_dtype = graph$index_dtype,
         n_vertices = graph$n_vertices, n_edges = graph$n_edges,
         max_degree = graph$max_degree, source_k = graph$source_k,
@@ -385,6 +397,8 @@ massive_fuzzy_manifest <- function(graph) {
         peak_graph_stage_bytes = graph$peak_graph_stage_bytes,
         sort_resources = graph$sort_resources,
         hashes = massive_graph_hash(graph$file_identity))
+    manifest$neighbor_repair <- graph$neighbor_repair
+    manifest
 }
 
 massive_graph_release_knn <- function(x, consume_knn, sort_method) {
@@ -412,15 +426,18 @@ massive_graph_release_knn <- function(x, consume_knn, sort_method) {
     }
 }
 
-massive_fuzzy_sort_input <- function(x, method, checkpoint, resume) {
+massive_fuzzy_sort_input <- function(x, method, checkpoint, resume,
+        graph_mode) {
     weighted <- identical(x$weight_method,
         "umap_directed_membership")
     distances <- identical(x$edge_value, "distance")
     if (!inherits(x, "fastEmbedR_massive_graph") ||
         !x$storage %in% c("fixed_knn", "wide_fixed_knn") ||
-        !(if (method == "global") weighted else distances)) stop(
-        "Global sorting needs directed UMAP memberships; ",
-        "bucketed sorting needs KNN distances.", call. = FALSE)
+        !(if (graph_mode == "fuzzy" && method == "global") weighted
+            else distances)) stop(
+        "Global fuzzy sorting needs directed UMAP memberships; ",
+        "binary and bucketed fuzzy sorting need KNN distances.",
+        call. = FALSE)
     if (method == "bucketed" && (checkpoint || resume)) stop(
         "Bucketed graph sorting does not support checkpoints.",
         call. = FALSE)
@@ -471,12 +488,12 @@ massive_graph_manifest_stage_peak <- function(manifest, graph) {
     peak
 }
 
-#' Reload a package-built experimental fuzzy UMAP graph
+#' Reload a package-built experimental UMAP graph
 #'
 #' Validates every CSR row and checks content hashes against the manifest
 #' written by [massive_umap_fuzzy_graph()]. Externally supplied CSR files
-#' without that manifest remain unverified. Reimport scans the graph twice
-#' but does not reconstruct nearest neighbors or fuzzy memberships.
+#' without that manifest remain unverified. Reimport validates the saved
+#' fuzzy or binary graph in two full graph scans.
 #'
 #' @inheritParams massive_csr_graph
 #' @return A verified `fastEmbedR_massive_graph` descriptor.
@@ -485,8 +502,8 @@ massive_graph_manifest_stage_peak <- function(manifest, graph) {
 massive_fuzzy_graph <- function(prefix, n_vertices,
                                 access = c("stream", "mmap")) {
     saved <- massive_csr_manifest_import(prefix, n_vertices, match.arg(access),
-        ".fuzzy.rds", "umap_fuzzy_union",
-        "Missing or invalid fuzzy graph manifest.")
+        ".fuzzy.rds", umap_graph_weight_methods(),
+        "Missing or invalid UMAP graph manifest.")
     graph <- saved$graph
     manifest <- saved$manifest
     if (!identical(manifest$n_edges, graph$n_edges) ||
@@ -513,6 +530,7 @@ massive_fuzzy_graph <- function(prefix, n_vertices,
     graph$sort_method <- manifest$sort_method %||% "global"
     graph$membership_workers <- manifest$membership_workers
     graph$row_merge <- manifest$row_merge
+    graph$neighbor_repair <- manifest$neighbor_repair
     if (!graph$sort_method %in% c("global", "bucketed")) stop(
         "Invalid fuzzy graph sort method.", call. = FALSE)
     graph$source_k <- manifest$source_k
@@ -588,6 +606,7 @@ massive_tsne_affinities <- function(x, perplexity, output,
     graph$weight_method <- "tsne_compact_affinity"
     graph$perplexity <- perplexity; graph$source_k <- x$k
     graph$source_identity <- x$file_identity
+    graph$neighbor_repair <- x$neighbor_repair
     graph$consumed_knn_bytes <- sorted$built$released_input_bytes
     graph$backend <- "cpu"; graph$n.cores <- workers
     graph$sort_method <- sort_method
@@ -600,7 +619,7 @@ massive_tsne_affinities <- function(x, perplexity, output,
 }
 
 massive_tsne_affinity_manifest <- function(graph) {
-    list(version = 2L, method = graph$weight_method,
+    manifest <- list(version = 2L, method = graph$weight_method,
         index_dtype = graph$index_dtype,
         n_vertices = graph$n_vertices, n_edges = graph$n_edges,
         max_degree = graph$max_degree, source_k = graph$source_k,
@@ -609,6 +628,8 @@ massive_tsne_affinity_manifest <- function(graph) {
         peak_graph_stage_bytes = graph$peak_graph_stage_bytes,
         sort_resources = graph$sort_resources,
         hashes = massive_graph_hash(graph$file_identity))
+    manifest$neighbor_repair <- graph$neighbor_repair
+    manifest
 }
 
 massive_tsne_affinity_controls <- function(x, perplexity,
@@ -638,6 +659,7 @@ massive_tsne_affinity_controls <- function(x, perplexity,
 massive_umap_fuzzy_preflight <- function(x, output, memory_limit,
         manifest_suffix = ".fuzzy.rds", resume = FALSE,
         bucketed = FALSE, consume_knn = FALSE) {
+    validate_embedding_neighbor_repair_metadata(x$neighbor_repair, x$n_vertices)
     if (!is.character(output) || length(output) != 1L ||
         is.na(output) || !nzchar(output)) {
         stop("`output` must be one new graph prefix.", call. = FALSE)
@@ -685,12 +707,19 @@ massive_graph_sort_signature <- function(x, plan, method,
     if (is.na(native)) stop(
         "Cannot hash the native graph sorter.", call. = FALSE)
     massive_checkpoint_signature(list(version = 1L,
-        input = x$file_identity, n_vertices = x$n_vertices,
-        k = x$k, output = plan$prefix,
+        input = massive_graph_preparation_identity(x),
+        n_vertices = x$n_vertices, k = x$k, output = plan$prefix,
         memory_limit = plan$memory_policy %||% plan$limit,
         method = method, perplexity = perplexity,
         workers = workers, checkpoint_every = checkpoint_every,
         native = native))
+}
+
+massive_graph_preparation_identity <- function(graph) {
+    if (is.null(graph$neighbor_repair)) return(graph$file_identity)
+    list(files = graph$validated_input_identity,
+        repair = graph$neighbor_repair,
+        corrections = graph$neighbor_corrections)
 }
 
 massive_graph_sort_record_bytes <- function(x) {
@@ -867,14 +896,18 @@ massive_graph_sort_run <- function(x, plan, method, perplexity,
     }, add = TRUE)
     progress <- if (checkpoint) massive_graph_sort_progress(
         plan, state, x$k, massive_graph_sort_record_bytes(x)) else NULL
+    corrections <- embedding_graph_corrections(x)
+    limit <- plan$limit
+    if (!is.null(corrections)) limit <- limit - object.size(corrections)
     built <- massive_symmetrize_graph_cpp(x$indices_path,
         x$values_path, x$n_vertices, x$k, plan$prefix,
-        plan$limit, method, perplexity, workers, resume,
+        as.double(limit), method, perplexity, workers, resume,
         state$completed_rows %||% 0, state$runs$paths %||%
             character(), state$phase %||% "pairs_input",
         state$total_mass %||% 0,
         if (checkpoint) every else 0L,
-        progress, release_input, defer_publication = checkpoint)
+        progress, release_input, defer_publication = checkpoint,
+        corrections = corrections)
     if (!checkpoint) return(list(built = built))
     state <- massive_graph_publication_ready(plan$publication, x,
         signature, built, isTRUE(plan$retain))
@@ -922,6 +955,7 @@ massive_affinity_graph <- function(prefix, n_vertices,
     graph$consumed_knn_bytes <- massive_graph_manifest_knn_bytes(
         manifest, graph)
     graph$weight_method <- manifest$method
+    graph$neighbor_repair <- manifest$neighbor_repair
     graph$source_k <- manifest$source_k; graph$perplexity <- manifest$perplexity
     graph$sort_method <- manifest$sort_method %||% "global"
     if (!graph$sort_method %in% c("global", "bucketed")) stop(
@@ -975,10 +1009,12 @@ massive_csr_manifest_import <- function(prefix, n_vertices, access,
         error = function(e) NULL) else NULL
     if (!is.list(manifest) ||
         !(identical(manifest$version, 1L) || identical(manifest$version, 2L)) ||
-        !identical(manifest$method, method) ||
+        !isTRUE(manifest$method %in% method) ||
         !is.numeric(manifest$n_vertices) ||
         !isTRUE(manifest$n_vertices == n_vertices))
         stop(error, call. = FALSE)
+    validate_embedding_neighbor_repair_metadata(
+        manifest$neighbor_repair, n_vertices)
     if (identical(manifest$version, 2L)) {
         dtype <- manifest$index_dtype
         if (!identical(dtype, "uint64") &&
@@ -1114,7 +1150,8 @@ massive_read_graph_edges <- function(x, first = 1, n = 6L) {
     if (massive_tsne_is_direct(x)) {
         massive_tsne_validate_direct_identity(x)
         return(massive_read_compact_tsne_edges_cpp(x$indices_path, x$n_vertices,
-            first, as.integer(n), 128e6))
+            first, as.integer(n), 128e6,
+            corrections = embedding_graph_corrections(x)))
     }
     csr <- isTRUE(x$storage %in% c("csr", "wide_csr"))
     paths <- if (csr) {
@@ -1132,7 +1169,7 @@ massive_read_graph_edges <- function(x, first = 1, n = 6L) {
     }
     massive_read_graph_edges_cpp(paths[[1L]], paths[[2L]],
         x$n_vertices, x$k, x$access, first, as.integer(n),
-        128e6, x$edge_value)
+        128e6, x$edge_value, corrections = embedding_graph_corrections(x))
 }
 
 #' Plan bounded partitions of an experimental full KNN graph

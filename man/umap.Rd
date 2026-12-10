@@ -42,7 +42,7 @@ umap(
 }
 \arguments{
 \item{data}{Numeric matrix/data frame, \code{float::float32} matrix,
-\code{\link[=massive_matrix]{massive_matrix()}} descriptor, prepared file-backed fuzzy graph,
+\code{\link[=massive_matrix]{massive_matrix()}} descriptor, prepared file-backed fuzzy or binary graph,
 or a list containing KNN \code{indices} and \code{distances}.}
 
 \item{n_neighbors}{Number of non-self neighbors. \code{NULL} chooses the package
@@ -107,8 +107,9 @@ construction when this is \code{FALSE}.}
 
 \item{graph_mode}{Graph weighting mode. \code{"fuzzy"} (the default) uses the
 standard UMAP fuzzy graph. \code{"binary"} uses a symmetric unit-weight graph
-as an adjacency-only sensitivity approximation; it is not standard UMAP
-or necessarily faster.}
+as an adjacency-only sensitivity approximation. Both modes support
+resident and file-backed input. For a prepared file-backed graph, omit
+this argument to use the graph's recorded mode.}
 
 \item{verbose}{Print progress.}
 
@@ -130,7 +131,8 @@ Build the graph with \code{\link[=massive_umap_fuzzy_graph]{massive_umap_fuzzy_g
 CUDA full-graph route requires a device-resident 2D layout.}
 
 \item{output}{New \code{.f32} path for experimental file-backed coordinates.
-A one-call full fit writes KNN, fuzzy graph, and spectral initialization.
+A one-call full fit writes KNN, a symmetric UMAP graph, and spectral
+initialization.
 Initialization has separate timing and backend records. CUDA spectral
 multiplication caches as much of the graph as the device budget permits
 and streams the remaining rows. With several CUDA devices, the first

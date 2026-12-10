@@ -201,8 +201,8 @@ massive_tsne_mmap_fits_cpp <- function(rows, dims, edges, host_limit) {
     .Call(`_fastEmbedR_massive_tsne_mmap_fits_cpp`, rows, dims, edges, host_limit)
 }
 
-massive_tsne_optimize_metal_cpp <- function(offsets_path, indices_path, weights_path, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, graph_access, edge_chunk_capacity) {
-    .Call(`_fastEmbedR_massive_tsne_optimize_metal_cpp`, offsets_path, indices_path, weights_path, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, graph_access, edge_chunk_capacity)
+massive_tsne_optimize_metal_cpp <- function(offsets_path, indices_path, weights_path, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, graph_access, edge_chunk_capacity, corrections = NULL) {
+    .Call(`_fastEmbedR_massive_tsne_optimize_metal_cpp`, offsets_path, indices_path, weights_path, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, graph_access, edge_chunk_capacity, corrections)
 }
 
 pca_rsvd_cpu_cpp <- function(data, n_components, center, scale, omega, power, n_threads = 1L) {
@@ -653,20 +653,20 @@ massive_graph_storage_cpp <- function(n_vertices, k) {
     .Call(`_fastEmbedR_massive_graph_storage_cpp`, n_vertices, k)
 }
 
-massive_umap_global_mean_cpp <- function(indices_path, distances_path, n_vertices, k) {
-    .Call(`_fastEmbedR_massive_umap_global_mean_cpp`, indices_path, distances_path, n_vertices, k)
+massive_umap_global_mean_cpp <- function(indices_path, distances_path, n_vertices, k, corrections = NULL) {
+    .Call(`_fastEmbedR_massive_umap_global_mean_cpp`, indices_path, distances_path, n_vertices, k, corrections)
 }
 
-massive_umap_global_mean_resume_cpp <- function(indices_path, distances_path, n_vertices, k, completed_rows, sum, progress, checkpoint_every) {
-    .Call(`_fastEmbedR_massive_umap_global_mean_resume_cpp`, indices_path, distances_path, n_vertices, k, completed_rows, sum, progress, checkpoint_every)
+massive_umap_global_mean_resume_cpp <- function(indices_path, distances_path, n_vertices, k, completed_rows, sum, progress, checkpoint_every, corrections = NULL) {
+    .Call(`_fastEmbedR_massive_umap_global_mean_resume_cpp`, indices_path, distances_path, n_vertices, k, completed_rows, sum, progress, checkpoint_every, corrections)
 }
 
-massive_umap_memberships_cpp <- function(indices_path, distances_path, n_vertices, k, output_path, global_mean, start_row = 0, progress = NULL, resume = FALSE, checkpoint_every = 100L, n_threads = 1L) {
-    invisible(.Call(`_fastEmbedR_massive_umap_memberships_cpp`, indices_path, distances_path, n_vertices, k, output_path, global_mean, start_row, progress, resume, checkpoint_every, n_threads))
+massive_umap_memberships_cpp <- function(indices_path, distances_path, n_vertices, k, output_path, global_mean, start_row = 0, progress = NULL, resume = FALSE, checkpoint_every = 100L, n_threads = 1L, corrections = NULL) {
+    invisible(.Call(`_fastEmbedR_massive_umap_memberships_cpp`, indices_path, distances_path, n_vertices, k, output_path, global_mean, start_row, progress, resume, checkpoint_every, n_threads, corrections))
 }
 
-massive_symmetrize_graph_cpp <- function(indices_path, values_path, n_vertices, k, output_prefix, memory_limit_bytes, method, perplexity, n_threads, resume, completed_rows, resume_runs, resume_phase, resume_mass, checkpoint_every, progress, release_input = NULL, defer_publication = FALSE) {
-    .Call(`_fastEmbedR_massive_symmetrize_graph_cpp`, indices_path, values_path, n_vertices, k, output_prefix, memory_limit_bytes, method, perplexity, n_threads, resume, completed_rows, resume_runs, resume_phase, resume_mass, checkpoint_every, progress, release_input, defer_publication)
+massive_symmetrize_graph_cpp <- function(indices_path, values_path, n_vertices, k, output_prefix, memory_limit_bytes, method, perplexity, n_threads, resume, completed_rows, resume_runs, resume_phase, resume_mass, checkpoint_every, progress, release_input = NULL, defer_publication = FALSE, corrections = NULL) {
+    .Call(`_fastEmbedR_massive_symmetrize_graph_cpp`, indices_path, values_path, n_vertices, k, output_prefix, memory_limit_bytes, method, perplexity, n_threads, resume, completed_rows, resume_runs, resume_phase, resume_mass, checkpoint_every, progress, release_input, defer_publication, corrections)
 }
 
 massive_graph_publication_identity_cpp <- function(paths) {
@@ -709,20 +709,24 @@ massive_tsne_packed_cuda_available_cpp <- function() {
     .Call(`_fastEmbedR_massive_tsne_packed_cuda_available_cpp`)
 }
 
+massive_tsne_pack_corrected_cpp <- function(input_path, output_path, n_vertices, tile_rows, ram_bytes, disk_bytes, corrections) {
+    .Call(`_fastEmbedR_massive_tsne_pack_corrected_cpp`, input_path, output_path, n_vertices, tile_rows, ram_bytes, disk_bytes, corrections)
+}
+
 massive_tsne_optimize_cuda_packed_cpp <- function(plan, saved, init_path) {
     .Call(`_fastEmbedR_massive_tsne_optimize_cuda_packed_cpp`, plan, saved, init_path)
 }
 
-massive_tsne_optimize_cuda_cpp <- function(offsets_path, indices_path, weights_path, access, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, edge_capacity, devices, graph_cache_budget = -1, host_cache_budget = 0, validation_workers = 1L) {
-    .Call(`_fastEmbedR_massive_tsne_optimize_cuda_cpp`, offsets_path, indices_path, weights_path, access, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, edge_capacity, devices, graph_cache_budget, host_cache_budget, validation_workers)
+massive_tsne_optimize_cuda_cpp <- function(offsets_path, indices_path, weights_path, access, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, edge_capacity, devices, graph_cache_budget = -1, host_cache_budget = 0, validation_workers = 1L, corrections = NULL) {
+    .Call(`_fastEmbedR_massive_tsne_optimize_cuda_cpp`, offsets_path, indices_path, weights_path, access, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, edge_capacity, devices, graph_cache_budget, host_cache_budget, validation_workers, corrections)
 }
 
-massive_read_compact_tsne_edges_cpp <- function(indices_path, n_vertices, first_row, count, max_bytes) {
-    .Call(`_fastEmbedR_massive_read_compact_tsne_edges_cpp`, indices_path, n_vertices, first_row, count, max_bytes)
+massive_read_compact_tsne_edges_cpp <- function(indices_path, n_vertices, first_row, count, max_bytes, corrections = NULL) {
+    .Call(`_fastEmbedR_massive_read_compact_tsne_edges_cpp`, indices_path, n_vertices, first_row, count, max_bytes, corrections)
 }
 
-massive_read_graph_edges_cpp <- function(indices_path, distances_path, n_vertices, k, access, first_row, count, max_bytes, kind) {
-    .Call(`_fastEmbedR_massive_read_graph_edges_cpp`, indices_path, distances_path, n_vertices, k, access, first_row, count, max_bytes, kind)
+massive_read_graph_edges_cpp <- function(indices_path, distances_path, n_vertices, k, access, first_row, count, max_bytes, kind, corrections = NULL) {
+    .Call(`_fastEmbedR_massive_read_graph_edges_cpp`, indices_path, distances_path, n_vertices, k, access, first_row, count, max_bytes, kind, corrections)
 }
 
 massive_spectral_init_stream_cpp <- function(offsets_path, indices_path, weights_path, n_vertices, output, n_components, spectral_n_iter, seed, chunk_rows, memory_limit, use_metal = FALSE, use_cuda = FALSE, device_memory_limit = 0, cpu_workers = 1L, stream_cuda = FALSE, checkpoint_signature = "") {

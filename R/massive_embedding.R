@@ -438,11 +438,14 @@ run_massive_umap_graph <- function(data, init, output, n_components,
         !identical(overlap_rows, 500L) ||
         !identical(landmark_method, "reservoir") ||
         !identical(metric, c("euclidean", "cosine", "correlation")) ||
-        !identical(graph_mode, c("fuzzy", "binary")) ||
         !identical(ef_search, 0L)) {
-        stop("Full-graph UMAP accepts a prepared fuzzy graph, not ",
-            "matrix preprocessing or landmark controls.", call. = FALSE)
+        stop("Full-graph UMAP accepts a prepared fuzzy graph or binary ",
+            "graph, not preprocessing or landmark controls.", call. = FALSE)
     }
+    if (!identical(graph_mode, c("fuzzy", "binary")) &&
+        !identical(massive_umap_graph_mode(data), match.arg(graph_mode,
+            c("fuzzy", "binary")))) stop(
+        "`graph_mode` must match the prepared UMAP graph.", call. = FALSE)
     if (is.null(output) || (is.null(init) && !resident_graph)) stop(
         "Full-graph UMAP requires `init` and `output`.", call. = FALSE)
     dimensions <- validate_n_components(n_components)

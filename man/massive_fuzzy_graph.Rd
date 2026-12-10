@@ -2,7 +2,7 @@
 % Please edit documentation in R/massive_graph.R
 \name{massive_fuzzy_graph}
 \alias{massive_fuzzy_graph}
-\title{Reload a package-built experimental fuzzy UMAP graph}
+\title{Reload a package-built experimental UMAP graph}
 \usage{
 massive_fuzzy_graph(prefix, n_vertices, access = c("stream", "mmap"))
 }
@@ -20,7 +20,7 @@ A verified \code{fastEmbedR_massive_graph} descriptor.
 \description{
 Validates every CSR row and checks content hashes against the manifest
 written by \code{\link[=massive_umap_fuzzy_graph]{massive_umap_fuzzy_graph()}}. Externally supplied CSR files
-without that manifest remain unverified. Reimport scans the graph twice
-but does not reconstruct nearest neighbors or fuzzy memberships.
+without that manifest remain unverified. Reimport validates the saved
+fuzzy or binary graph in two full graph scans.
 }
 \keyword{internal}

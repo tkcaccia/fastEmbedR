@@ -238,9 +238,9 @@ massive_umap_result <- function(plan, graph, init, built, saved,
         paste0("streamed_", plan$backend, "_sgd") else "synchronized_cuda_nccl"
     result$layout_storage <- if (plan$backend == "cuda" &&
         layout_storage == "memory") "device" else layout_storage
-    result$parameters <- plan$parameters
-    result$parameters$checkpoint_every <- saved$every
-    result$parameters$resumed_from_epoch <- saved$epoch
+    result$parameters <- c(plan$parameters,
+        list(checkpoint_every = saved$every, resumed_from_epoch = saved$epoch,
+            graph_mode = massive_umap_graph_mode(graph)))
     layout_ram <- massive_umap_layout_ram(plan, init, layout_storage)
     edge_bytes <- if (identical(graph$index_dtype, "uint64")) 12 else 8
     result$resources <- list(layout_ram_bytes = layout_ram,
@@ -613,6 +613,9 @@ massive_umap_optimize_plan <- function(graph, init, output,
 massive_umap_plan_parameters <- function(controls, graph, learning_rate,
         min_dist, repulsion_strength, n.cores, cpu_update, layout_storage,
         devices, identity) {
+    validate_embedding_neighbor_repair_metadata(
+        graph$neighbor_repair, graph$n_vertices)
+    controls$neighbor_repair <- graph$neighbor_repair
     c(controls, list(learning_rate = learning_rate,
             min_dist = min_dist, repulsion_strength = repulsion_strength,
             n.cores = as.integer(n.cores),
@@ -692,6 +695,15 @@ massive_umap_cuda_capacity <- function(graph, layout_bytes,
     as.integer(capacity)
 }
 
+umap_graph_weight_methods <- function() {
+    c(fuzzy = "umap_fuzzy_union", binary = "umap_binary_union")
+}
+
+massive_umap_graph_mode <- function(graph) {
+    methods <- umap_graph_weight_methods()
+    names(methods)[match(graph$weight_method, methods)]
+}
+
 massive_umap_validate_inputs <- function(graph, init, backend,
         n.cores, cpu_update = "sgd", spectral = FALSE) {
     cores <- integer_scalar(n.cores)
@@ -706,8 +718,8 @@ massive_umap_validate_inputs <- function(graph, init, backend,
     if (!inherits(graph, "fastEmbedR_massive_graph") ||
         !isTRUE(graph$storage %in% c("csr", "wide_csr")) ||
         !isTRUE(graph$symmetrized) ||
-        !identical(graph$weight_method, "umap_fuzzy_union")) {
-        stop("`graph` must be a symmetric fuzzy massive UMAP CSR graph.",
+        !isTRUE(graph$weight_method %in% umap_graph_weight_methods())) {
+        stop("`graph` must be a symmetric massive UMAP CSR graph.",
             call. = FALSE)
     }
     if (identical(graph$storage, "wide_csr") && backend == "cuda") stop(

@@ -933,8 +933,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // massive_tsne_optimize_metal_cpp
-List massive_tsne_optimize_metal_cpp(std::string offsets_path, std::string indices_path, std::string weights_path, std::string init_path, std::string output_path, int n, int dims, int early_iter, int normal_iter, double early_exaggeration, double exaggeration, double learning_rate, bool learning_rate_auto, double initial_momentum, double final_momentum, double min_gain, double max_step_norm, int start_iter, std::string state_path, int checkpoint_every, SEXP checkpoint_callback, std::string graph_access, int edge_chunk_capacity);
-RcppExport SEXP _fastEmbedR_massive_tsne_optimize_metal_cpp(SEXP offsets_pathSEXP, SEXP indices_pathSEXP, SEXP weights_pathSEXP, SEXP init_pathSEXP, SEXP output_pathSEXP, SEXP nSEXP, SEXP dimsSEXP, SEXP early_iterSEXP, SEXP normal_iterSEXP, SEXP early_exaggerationSEXP, SEXP exaggerationSEXP, SEXP learning_rateSEXP, SEXP learning_rate_autoSEXP, SEXP initial_momentumSEXP, SEXP final_momentumSEXP, SEXP min_gainSEXP, SEXP max_step_normSEXP, SEXP start_iterSEXP, SEXP state_pathSEXP, SEXP checkpoint_everySEXP, SEXP checkpoint_callbackSEXP, SEXP graph_accessSEXP, SEXP edge_chunk_capacitySEXP) {
+List massive_tsne_optimize_metal_cpp(std::string offsets_path, std::string indices_path, std::string weights_path, std::string init_path, std::string output_path, int n, int dims, int early_iter, int normal_iter, double early_exaggeration, double exaggeration, double learning_rate, bool learning_rate_auto, double initial_momentum, double final_momentum, double min_gain, double max_step_norm, int start_iter, std::string state_path, int checkpoint_every, SEXP checkpoint_callback, std::string graph_access, int edge_chunk_capacity, SEXP corrections);
+RcppExport SEXP _fastEmbedR_massive_tsne_optimize_metal_cpp(SEXP offsets_pathSEXP, SEXP indices_pathSEXP, SEXP weights_pathSEXP, SEXP init_pathSEXP, SEXP output_pathSEXP, SEXP nSEXP, SEXP dimsSEXP, SEXP early_iterSEXP, SEXP normal_iterSEXP, SEXP early_exaggerationSEXP, SEXP exaggerationSEXP, SEXP learning_rateSEXP, SEXP learning_rate_autoSEXP, SEXP initial_momentumSEXP, SEXP final_momentumSEXP, SEXP min_gainSEXP, SEXP max_step_normSEXP, SEXP start_iterSEXP, SEXP state_pathSEXP, SEXP checkpoint_everySEXP, SEXP checkpoint_callbackSEXP, SEXP graph_accessSEXP, SEXP edge_chunk_capacitySEXP, SEXP correctionsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -961,7 +961,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< SEXP >::type checkpoint_callback(checkpoint_callbackSEXP);
     Rcpp::traits::input_parameter< std::string >::type graph_access(graph_accessSEXP);
     Rcpp::traits::input_parameter< int >::type edge_chunk_capacity(edge_chunk_capacitySEXP);
-    rcpp_result_gen = Rcpp::wrap(massive_tsne_optimize_metal_cpp(offsets_path, indices_path, weights_path, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, graph_access, edge_chunk_capacity));
+    Rcpp::traits::input_parameter< SEXP >::type corrections(correctionsSEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_tsne_optimize_metal_cpp(offsets_path, indices_path, weights_path, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, graph_access, edge_chunk_capacity, corrections));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -2793,8 +2794,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // massive_umap_global_mean_cpp
-double massive_umap_global_mean_cpp(std::string indices_path, std::string distances_path, double n_vertices, int k);
-RcppExport SEXP _fastEmbedR_massive_umap_global_mean_cpp(SEXP indices_pathSEXP, SEXP distances_pathSEXP, SEXP n_verticesSEXP, SEXP kSEXP) {
+double massive_umap_global_mean_cpp(std::string indices_path, std::string distances_path, double n_vertices, int k, SEXP corrections);
+RcppExport SEXP _fastEmbedR_massive_umap_global_mean_cpp(SEXP indices_pathSEXP, SEXP distances_pathSEXP, SEXP n_verticesSEXP, SEXP kSEXP, SEXP correctionsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -2802,13 +2803,14 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< std::string >::type distances_path(distances_pathSEXP);
     Rcpp::traits::input_parameter< double >::type n_vertices(n_verticesSEXP);
     Rcpp::traits::input_parameter< int >::type k(kSEXP);
-    rcpp_result_gen = Rcpp::wrap(massive_umap_global_mean_cpp(indices_path, distances_path, n_vertices, k));
+    Rcpp::traits::input_parameter< SEXP >::type corrections(correctionsSEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_umap_global_mean_cpp(indices_path, distances_path, n_vertices, k, corrections));
     return rcpp_result_gen;
 END_RCPP
 }
 // massive_umap_global_mean_resume_cpp
-double massive_umap_global_mean_resume_cpp(std::string indices_path, std::string distances_path, double n_vertices, int k, double completed_rows, std::string sum, SEXP progress, int checkpoint_every);
-RcppExport SEXP _fastEmbedR_massive_umap_global_mean_resume_cpp(SEXP indices_pathSEXP, SEXP distances_pathSEXP, SEXP n_verticesSEXP, SEXP kSEXP, SEXP completed_rowsSEXP, SEXP sumSEXP, SEXP progressSEXP, SEXP checkpoint_everySEXP) {
+double massive_umap_global_mean_resume_cpp(std::string indices_path, std::string distances_path, double n_vertices, int k, double completed_rows, std::string sum, SEXP progress, int checkpoint_every, SEXP corrections);
+RcppExport SEXP _fastEmbedR_massive_umap_global_mean_resume_cpp(SEXP indices_pathSEXP, SEXP distances_pathSEXP, SEXP n_verticesSEXP, SEXP kSEXP, SEXP completed_rowsSEXP, SEXP sumSEXP, SEXP progressSEXP, SEXP checkpoint_everySEXP, SEXP correctionsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -2820,13 +2822,14 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< std::string >::type sum(sumSEXP);
     Rcpp::traits::input_parameter< SEXP >::type progress(progressSEXP);
     Rcpp::traits::input_parameter< int >::type checkpoint_every(checkpoint_everySEXP);
-    rcpp_result_gen = Rcpp::wrap(massive_umap_global_mean_resume_cpp(indices_path, distances_path, n_vertices, k, completed_rows, sum, progress, checkpoint_every));
+    Rcpp::traits::input_parameter< SEXP >::type corrections(correctionsSEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_umap_global_mean_resume_cpp(indices_path, distances_path, n_vertices, k, completed_rows, sum, progress, checkpoint_every, corrections));
     return rcpp_result_gen;
 END_RCPP
 }
 // massive_umap_memberships_cpp
-void massive_umap_memberships_cpp(std::string indices_path, std::string distances_path, double n_vertices, int k, std::string output_path, double global_mean, double start_row, SEXP progress, bool resume, int checkpoint_every, int n_threads);
-RcppExport SEXP _fastEmbedR_massive_umap_memberships_cpp(SEXP indices_pathSEXP, SEXP distances_pathSEXP, SEXP n_verticesSEXP, SEXP kSEXP, SEXP output_pathSEXP, SEXP global_meanSEXP, SEXP start_rowSEXP, SEXP progressSEXP, SEXP resumeSEXP, SEXP checkpoint_everySEXP, SEXP n_threadsSEXP) {
+void massive_umap_memberships_cpp(std::string indices_path, std::string distances_path, double n_vertices, int k, std::string output_path, double global_mean, double start_row, SEXP progress, bool resume, int checkpoint_every, int n_threads, SEXP corrections);
+RcppExport SEXP _fastEmbedR_massive_umap_memberships_cpp(SEXP indices_pathSEXP, SEXP distances_pathSEXP, SEXP n_verticesSEXP, SEXP kSEXP, SEXP output_pathSEXP, SEXP global_meanSEXP, SEXP start_rowSEXP, SEXP progressSEXP, SEXP resumeSEXP, SEXP checkpoint_everySEXP, SEXP n_threadsSEXP, SEXP correctionsSEXP) {
 BEGIN_RCPP
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< std::string >::type indices_path(indices_pathSEXP);
@@ -2840,13 +2843,14 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< bool >::type resume(resumeSEXP);
     Rcpp::traits::input_parameter< int >::type checkpoint_every(checkpoint_everySEXP);
     Rcpp::traits::input_parameter< int >::type n_threads(n_threadsSEXP);
-    massive_umap_memberships_cpp(indices_path, distances_path, n_vertices, k, output_path, global_mean, start_row, progress, resume, checkpoint_every, n_threads);
+    Rcpp::traits::input_parameter< SEXP >::type corrections(correctionsSEXP);
+    massive_umap_memberships_cpp(indices_path, distances_path, n_vertices, k, output_path, global_mean, start_row, progress, resume, checkpoint_every, n_threads, corrections);
     return R_NilValue;
 END_RCPP
 }
 // massive_symmetrize_graph_cpp
-List massive_symmetrize_graph_cpp(std::string indices_path, std::string values_path, double n_vertices, int k, std::string output_prefix, double memory_limit_bytes, std::string method, double perplexity, int n_threads, bool resume, double completed_rows, Rcpp::CharacterVector resume_runs, std::string resume_phase, double resume_mass, int checkpoint_every, SEXP progress, SEXP release_input, bool defer_publication);
-RcppExport SEXP _fastEmbedR_massive_symmetrize_graph_cpp(SEXP indices_pathSEXP, SEXP values_pathSEXP, SEXP n_verticesSEXP, SEXP kSEXP, SEXP output_prefixSEXP, SEXP memory_limit_bytesSEXP, SEXP methodSEXP, SEXP perplexitySEXP, SEXP n_threadsSEXP, SEXP resumeSEXP, SEXP completed_rowsSEXP, SEXP resume_runsSEXP, SEXP resume_phaseSEXP, SEXP resume_massSEXP, SEXP checkpoint_everySEXP, SEXP progressSEXP, SEXP release_inputSEXP, SEXP defer_publicationSEXP) {
+List massive_symmetrize_graph_cpp(std::string indices_path, std::string values_path, double n_vertices, int k, std::string output_prefix, double memory_limit_bytes, std::string method, double perplexity, int n_threads, bool resume, double completed_rows, Rcpp::CharacterVector resume_runs, std::string resume_phase, double resume_mass, int checkpoint_every, SEXP progress, SEXP release_input, bool defer_publication, SEXP corrections);
+RcppExport SEXP _fastEmbedR_massive_symmetrize_graph_cpp(SEXP indices_pathSEXP, SEXP values_pathSEXP, SEXP n_verticesSEXP, SEXP kSEXP, SEXP output_prefixSEXP, SEXP memory_limit_bytesSEXP, SEXP methodSEXP, SEXP perplexitySEXP, SEXP n_threadsSEXP, SEXP resumeSEXP, SEXP completed_rowsSEXP, SEXP resume_runsSEXP, SEXP resume_phaseSEXP, SEXP resume_massSEXP, SEXP checkpoint_everySEXP, SEXP progressSEXP, SEXP release_inputSEXP, SEXP defer_publicationSEXP, SEXP correctionsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -2868,7 +2872,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< SEXP >::type progress(progressSEXP);
     Rcpp::traits::input_parameter< SEXP >::type release_input(release_inputSEXP);
     Rcpp::traits::input_parameter< bool >::type defer_publication(defer_publicationSEXP);
-    rcpp_result_gen = Rcpp::wrap(massive_symmetrize_graph_cpp(indices_path, values_path, n_vertices, k, output_prefix, memory_limit_bytes, method, perplexity, n_threads, resume, completed_rows, resume_runs, resume_phase, resume_mass, checkpoint_every, progress, release_input, defer_publication));
+    Rcpp::traits::input_parameter< SEXP >::type corrections(correctionsSEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_symmetrize_graph_cpp(indices_path, values_path, n_vertices, k, output_prefix, memory_limit_bytes, method, perplexity, n_threads, resume, completed_rows, resume_runs, resume_phase, resume_mass, checkpoint_every, progress, release_input, defer_publication, corrections));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -3069,6 +3074,23 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// massive_tsne_pack_corrected_cpp
+List massive_tsne_pack_corrected_cpp(std::string input_path, std::string output_path, double n_vertices, double tile_rows, double ram_bytes, double disk_bytes, SEXP corrections);
+RcppExport SEXP _fastEmbedR_massive_tsne_pack_corrected_cpp(SEXP input_pathSEXP, SEXP output_pathSEXP, SEXP n_verticesSEXP, SEXP tile_rowsSEXP, SEXP ram_bytesSEXP, SEXP disk_bytesSEXP, SEXP correctionsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< std::string >::type input_path(input_pathSEXP);
+    Rcpp::traits::input_parameter< std::string >::type output_path(output_pathSEXP);
+    Rcpp::traits::input_parameter< double >::type n_vertices(n_verticesSEXP);
+    Rcpp::traits::input_parameter< double >::type tile_rows(tile_rowsSEXP);
+    Rcpp::traits::input_parameter< double >::type ram_bytes(ram_bytesSEXP);
+    Rcpp::traits::input_parameter< double >::type disk_bytes(disk_bytesSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type corrections(correctionsSEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_tsne_pack_corrected_cpp(input_path, output_path, n_vertices, tile_rows, ram_bytes, disk_bytes, corrections));
+    return rcpp_result_gen;
+END_RCPP
+}
 // massive_tsne_optimize_cuda_packed_cpp
 List massive_tsne_optimize_cuda_packed_cpp(List plan, List saved, std::string init_path);
 RcppExport SEXP _fastEmbedR_massive_tsne_optimize_cuda_packed_cpp(SEXP planSEXP, SEXP savedSEXP, SEXP init_pathSEXP) {
@@ -3083,8 +3105,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // massive_tsne_optimize_cuda_cpp
-List massive_tsne_optimize_cuda_cpp(std::string offsets_path, std::string indices_path, std::string weights_path, std::string access, std::string init_path, std::string output_path, int n, int dims, int early_iter, int normal_iter, double early_exaggeration, double exaggeration, double learning_rate, bool learning_rate_auto, double initial_momentum, double final_momentum, double min_gain, double max_step_norm, int start_iter, std::string state_path, int checkpoint_every, SEXP checkpoint_callback, int edge_capacity, Rcpp::IntegerVector devices, double graph_cache_budget, double host_cache_budget, int validation_workers);
-RcppExport SEXP _fastEmbedR_massive_tsne_optimize_cuda_cpp(SEXP offsets_pathSEXP, SEXP indices_pathSEXP, SEXP weights_pathSEXP, SEXP accessSEXP, SEXP init_pathSEXP, SEXP output_pathSEXP, SEXP nSEXP, SEXP dimsSEXP, SEXP early_iterSEXP, SEXP normal_iterSEXP, SEXP early_exaggerationSEXP, SEXP exaggerationSEXP, SEXP learning_rateSEXP, SEXP learning_rate_autoSEXP, SEXP initial_momentumSEXP, SEXP final_momentumSEXP, SEXP min_gainSEXP, SEXP max_step_normSEXP, SEXP start_iterSEXP, SEXP state_pathSEXP, SEXP checkpoint_everySEXP, SEXP checkpoint_callbackSEXP, SEXP edge_capacitySEXP, SEXP devicesSEXP, SEXP graph_cache_budgetSEXP, SEXP host_cache_budgetSEXP, SEXP validation_workersSEXP) {
+List massive_tsne_optimize_cuda_cpp(std::string offsets_path, std::string indices_path, std::string weights_path, std::string access, std::string init_path, std::string output_path, int n, int dims, int early_iter, int normal_iter, double early_exaggeration, double exaggeration, double learning_rate, bool learning_rate_auto, double initial_momentum, double final_momentum, double min_gain, double max_step_norm, int start_iter, std::string state_path, int checkpoint_every, SEXP checkpoint_callback, int edge_capacity, Rcpp::IntegerVector devices, double graph_cache_budget, double host_cache_budget, int validation_workers, SEXP corrections);
+RcppExport SEXP _fastEmbedR_massive_tsne_optimize_cuda_cpp(SEXP offsets_pathSEXP, SEXP indices_pathSEXP, SEXP weights_pathSEXP, SEXP accessSEXP, SEXP init_pathSEXP, SEXP output_pathSEXP, SEXP nSEXP, SEXP dimsSEXP, SEXP early_iterSEXP, SEXP normal_iterSEXP, SEXP early_exaggerationSEXP, SEXP exaggerationSEXP, SEXP learning_rateSEXP, SEXP learning_rate_autoSEXP, SEXP initial_momentumSEXP, SEXP final_momentumSEXP, SEXP min_gainSEXP, SEXP max_step_normSEXP, SEXP start_iterSEXP, SEXP state_pathSEXP, SEXP checkpoint_everySEXP, SEXP checkpoint_callbackSEXP, SEXP edge_capacitySEXP, SEXP devicesSEXP, SEXP graph_cache_budgetSEXP, SEXP host_cache_budgetSEXP, SEXP validation_workersSEXP, SEXP correctionsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -3115,13 +3137,14 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< double >::type graph_cache_budget(graph_cache_budgetSEXP);
     Rcpp::traits::input_parameter< double >::type host_cache_budget(host_cache_budgetSEXP);
     Rcpp::traits::input_parameter< int >::type validation_workers(validation_workersSEXP);
-    rcpp_result_gen = Rcpp::wrap(massive_tsne_optimize_cuda_cpp(offsets_path, indices_path, weights_path, access, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, edge_capacity, devices, graph_cache_budget, host_cache_budget, validation_workers));
+    Rcpp::traits::input_parameter< SEXP >::type corrections(correctionsSEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_tsne_optimize_cuda_cpp(offsets_path, indices_path, weights_path, access, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, edge_capacity, devices, graph_cache_budget, host_cache_budget, validation_workers, corrections));
     return rcpp_result_gen;
 END_RCPP
 }
 // massive_read_compact_tsne_edges_cpp
-List massive_read_compact_tsne_edges_cpp(std::string indices_path, double n_vertices, double first_row, int count, double max_bytes);
-RcppExport SEXP _fastEmbedR_massive_read_compact_tsne_edges_cpp(SEXP indices_pathSEXP, SEXP n_verticesSEXP, SEXP first_rowSEXP, SEXP countSEXP, SEXP max_bytesSEXP) {
+List massive_read_compact_tsne_edges_cpp(std::string indices_path, double n_vertices, double first_row, int count, double max_bytes, SEXP corrections);
+RcppExport SEXP _fastEmbedR_massive_read_compact_tsne_edges_cpp(SEXP indices_pathSEXP, SEXP n_verticesSEXP, SEXP first_rowSEXP, SEXP countSEXP, SEXP max_bytesSEXP, SEXP correctionsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -3130,13 +3153,14 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< double >::type first_row(first_rowSEXP);
     Rcpp::traits::input_parameter< int >::type count(countSEXP);
     Rcpp::traits::input_parameter< double >::type max_bytes(max_bytesSEXP);
-    rcpp_result_gen = Rcpp::wrap(massive_read_compact_tsne_edges_cpp(indices_path, n_vertices, first_row, count, max_bytes));
+    Rcpp::traits::input_parameter< SEXP >::type corrections(correctionsSEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_read_compact_tsne_edges_cpp(indices_path, n_vertices, first_row, count, max_bytes, corrections));
     return rcpp_result_gen;
 END_RCPP
 }
 // massive_read_graph_edges_cpp
-List massive_read_graph_edges_cpp(std::string indices_path, std::string distances_path, double n_vertices, int k, std::string access, double first_row, int count, double max_bytes, std::string kind);
-RcppExport SEXP _fastEmbedR_massive_read_graph_edges_cpp(SEXP indices_pathSEXP, SEXP distances_pathSEXP, SEXP n_verticesSEXP, SEXP kSEXP, SEXP accessSEXP, SEXP first_rowSEXP, SEXP countSEXP, SEXP max_bytesSEXP, SEXP kindSEXP) {
+List massive_read_graph_edges_cpp(std::string indices_path, std::string distances_path, double n_vertices, int k, std::string access, double first_row, int count, double max_bytes, std::string kind, SEXP corrections);
+RcppExport SEXP _fastEmbedR_massive_read_graph_edges_cpp(SEXP indices_pathSEXP, SEXP distances_pathSEXP, SEXP n_verticesSEXP, SEXP kSEXP, SEXP accessSEXP, SEXP first_rowSEXP, SEXP countSEXP, SEXP max_bytesSEXP, SEXP kindSEXP, SEXP correctionsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -3149,7 +3173,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< int >::type count(countSEXP);
     Rcpp::traits::input_parameter< double >::type max_bytes(max_bytesSEXP);
     Rcpp::traits::input_parameter< std::string >::type kind(kindSEXP);
-    rcpp_result_gen = Rcpp::wrap(massive_read_graph_edges_cpp(indices_path, distances_path, n_vertices, k, access, first_row, count, max_bytes, kind));
+    Rcpp::traits::input_parameter< SEXP >::type corrections(correctionsSEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_read_graph_edges_cpp(indices_path, distances_path, n_vertices, k, access, first_row, count, max_bytes, kind, corrections));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -3694,7 +3719,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_transform_tsne_metal_cpp", (DL_FUNC) &_fastEmbedR_transform_tsne_metal_cpp, 19},
     {"_fastEmbedR_knn_tsne_opentsne_metal_cpp", (DL_FUNC) &_fastEmbedR_knn_tsne_opentsne_metal_cpp, 21},
     {"_fastEmbedR_massive_tsne_mmap_fits_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_mmap_fits_cpp, 4},
-    {"_fastEmbedR_massive_tsne_optimize_metal_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_optimize_metal_cpp, 23},
+    {"_fastEmbedR_massive_tsne_optimize_metal_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_optimize_metal_cpp, 24},
     {"_fastEmbedR_pca_rsvd_cpu_cpp", (DL_FUNC) &_fastEmbedR_pca_rsvd_cpu_cpp, 7},
     {"_fastEmbedR_float32_all_finite_cpp", (DL_FUNC) &_fastEmbedR_float32_all_finite_cpp, 2},
     {"_fastEmbedR_standardize_cpu_cpp", (DL_FUNC) &_fastEmbedR_standardize_cpu_cpp, 1},
@@ -3807,10 +3832,10 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_massive_read_rows_cpp", (DL_FUNC) &_fastEmbedR_massive_read_rows_cpp, 6},
     {"_fastEmbedR_massive_validate_graph_cpp", (DL_FUNC) &_fastEmbedR_massive_validate_graph_cpp, 6},
     {"_fastEmbedR_massive_graph_storage_cpp", (DL_FUNC) &_fastEmbedR_massive_graph_storage_cpp, 2},
-    {"_fastEmbedR_massive_umap_global_mean_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_global_mean_cpp, 4},
-    {"_fastEmbedR_massive_umap_global_mean_resume_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_global_mean_resume_cpp, 8},
-    {"_fastEmbedR_massive_umap_memberships_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_memberships_cpp, 11},
-    {"_fastEmbedR_massive_symmetrize_graph_cpp", (DL_FUNC) &_fastEmbedR_massive_symmetrize_graph_cpp, 18},
+    {"_fastEmbedR_massive_umap_global_mean_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_global_mean_cpp, 5},
+    {"_fastEmbedR_massive_umap_global_mean_resume_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_global_mean_resume_cpp, 9},
+    {"_fastEmbedR_massive_umap_memberships_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_memberships_cpp, 12},
+    {"_fastEmbedR_massive_symmetrize_graph_cpp", (DL_FUNC) &_fastEmbedR_massive_symmetrize_graph_cpp, 19},
     {"_fastEmbedR_massive_graph_publication_identity_cpp", (DL_FUNC) &_fastEmbedR_massive_graph_publication_identity_cpp, 1},
     {"_fastEmbedR_massive_contract_louvain_cpp", (DL_FUNC) &_fastEmbedR_massive_contract_louvain_cpp, 11},
     {"_fastEmbedR_massive_coarse_csr_cpp", (DL_FUNC) &_fastEmbedR_massive_coarse_csr_cpp, 5},
@@ -3821,10 +3846,11 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_massive_nccl_available_cpp", (DL_FUNC) &_fastEmbedR_massive_nccl_available_cpp, 0},
     {"_fastEmbedR_massive_umap_optimize_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_optimize_cuda_cpp, 25},
     {"_fastEmbedR_massive_tsne_packed_cuda_available_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_packed_cuda_available_cpp, 0},
+    {"_fastEmbedR_massive_tsne_pack_corrected_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_pack_corrected_cpp, 7},
     {"_fastEmbedR_massive_tsne_optimize_cuda_packed_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_optimize_cuda_packed_cpp, 3},
-    {"_fastEmbedR_massive_tsne_optimize_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_optimize_cuda_cpp, 27},
-    {"_fastEmbedR_massive_read_compact_tsne_edges_cpp", (DL_FUNC) &_fastEmbedR_massive_read_compact_tsne_edges_cpp, 5},
-    {"_fastEmbedR_massive_read_graph_edges_cpp", (DL_FUNC) &_fastEmbedR_massive_read_graph_edges_cpp, 9},
+    {"_fastEmbedR_massive_tsne_optimize_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_optimize_cuda_cpp, 28},
+    {"_fastEmbedR_massive_read_compact_tsne_edges_cpp", (DL_FUNC) &_fastEmbedR_massive_read_compact_tsne_edges_cpp, 6},
+    {"_fastEmbedR_massive_read_graph_edges_cpp", (DL_FUNC) &_fastEmbedR_massive_read_graph_edges_cpp, 10},
     {"_fastEmbedR_massive_spectral_init_stream_cpp", (DL_FUNC) &_fastEmbedR_massive_spectral_init_stream_cpp, 16},
     {"_fastEmbedR_massive_validate_csr_graph_cpp", (DL_FUNC) &_fastEmbedR_massive_validate_csr_graph_cpp, 4},
     {"_fastEmbedR_massive_read_csr_graph_edges_cpp", (DL_FUNC) &_fastEmbedR_massive_read_csr_graph_edges_cpp, 8},
