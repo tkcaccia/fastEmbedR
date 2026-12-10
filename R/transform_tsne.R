@@ -409,87 +409,6 @@ resolve_tsne_transform_backend <- function(backend) {
     stop("Unsupported t-SNE transform backend: ", backend, ".", call. = FALSE)
 }
 
-landmark_projection_mode <- function() {
-    mode <- getOption("fastEmbedR.landmark_projection", "auto")
-    mode <- tolower(as.character(mode)[1L])
-    if (!mode %in% c("auto", "exact", "approx")) {
-        mode <- "auto"
-    }
-    mode
-}
-
-landmark_projection_min_work <- function() {
-    value <- numeric_scalar(getOption(
-        "fastEmbedR.landmark_projection_min_work",
-        1e10
-    ))
-    if (length(value) != 1L || is.na(value) || !is.finite(value) || value < 0) {
-        value <- 1e10
-    }
-    value
-}
-
-landmark_projection_min_rows <- function() {
-    value <- integer_scalar(getOption(
-        "fastEmbedR.landmark_projection_min_rows",
-        2000L
-    ))
-    if (length(value) != 1L || is.na(value) || !is.finite(value) ||
-        value < 1L) {
-        value <- 2000L
-    }
-    value
-}
-
-landmark_projection_approx_params <- function(n_landmarks, k) {
-    n_landmarks <- as.integer(n_landmarks)
-    k <- as.integer(k)
-    n_projections <- getOption(
-        "fastEmbedR.landmark_projection_n_projections",
-        NULL
-    )
-    if (is.null(n_projections)) {
-        n_projections <- max(8L, min(24L, 2L * ceiling(log2(max(
-            2L,
-            n_landmarks
-        )))))
-    } else {
-        n_projections <- integer_scalar(n_projections)
-        if (length(n_projections) != 1L || is.na(n_projections) || !is.finite(
-            n_projections
-        )) {
-            n_projections <- max(8L, min(24L, 2L * ceiling(log2(max(
-                2L,
-                n_landmarks
-            )))))
-        }
-    }
-    n_projections <- as.integer(max(1L, min(64L, n_projections)))
-
-    window <- getOption("fastEmbedR.landmark_projection_window", NULL)
-    if (is.null(window)) {
-        window <- max(
-            64L,
-            20L * k,
-            ceiling(0.015 * n_landmarks),
-            ceiling(sqrt(max(1L, n_landmarks)))
-        )
-    } else {
-        window <- integer_scalar(window)
-        if (length(window) != 1L || is.na(window) || !is.finite(window)) {
-            window <- max(
-                64L,
-                20L * k,
-                ceiling(0.015 * n_landmarks),
-                ceiling(sqrt(max(1L, n_landmarks)))
-            )
-        }
-    }
-    window <- as.integer(max(k, min(n_landmarks, window)))
-
-    list(n_projections = n_projections, window = window)
-}
-
 landmark_reference_knn <- function(x_landmarks,
                                     k,
                                     backend,
@@ -601,22 +520,15 @@ run_cpu_affine_projection <- function(
     x_landmarks, x_query, landmark_layout, projection_knn,
     max_neighbors, ridge, max_extrapolation, n_threads
 ) {
-    parallel <- exists(
-        "project_embedding_affine_parallel_cpp",
-        envir = asNamespace("fastEmbedR"), inherits = FALSE
+    out <- tryCatch(
+        project_embedding_affine_parallel_cpp(
+            x_landmarks, x_query, landmark_layout, projection_knn$indices,
+            projection_knn$distances, as.integer(max_neighbors),
+            as.numeric(ridge), as.numeric(max_extrapolation),
+            as.integer(n_threads)
+        ),
+        error = function(e) NULL
     )
-    call <- if (parallel) {
-        project_embedding_affine_parallel_cpp
-    } else {
-        project_embedding_affine_cpp
-    }
-    args <- list(
-        x_landmarks, x_query, landmark_layout, projection_knn$indices,
-        projection_knn$distances, as.integer(max_neighbors),
-        as.numeric(ridge), as.numeric(max_extrapolation)
-    )
-    if (parallel) args <- c(args, list(as.integer(n_threads)))
-    out <- tryCatch(do.call(call, args), error = function(e) NULL)
     if (is.null(out) || is.null(out$layout)) {
         layout <- project_embedding_knn_cpp(
             landmark_layout, projection_knn$indices,
@@ -702,94 +614,6 @@ scalar_integer_or_default <- function(values, name, default) {
     value <- scalar_numeric_or_default(values, name, default)
     out <- integer_scalar(value)
     if (length(out) != 1L || is.na(out)) as.integer(default) else out
-}
-
-resident_transform_backend <- function(backend, k, keep_knn) {
-    if (isTRUE(keep_knn)) {
-        return(NA_character_)
-    }
-    backend <- as.character(backend)[1L]
-    if (length(backend) != 1L || is.na(backend) || !nzchar(backend)) {
-        backend <- "auto"
-    }
-    if (k > 128L) {
-        return(NA_character_)
-    }
-    if (backend %in% c("metal", "gpu") &&
-        isTRUE(embedding_metal_available_cpp())) {
-        return("metal")
-    }
-    if (backend %in% c("cuda", "gpu") &&
-        isTRUE(embedding_cuda_available_cpp())) {
-        return("cuda")
-    }
-    NA_character_
-}
-
-resident_projected_layout <- function(
-    resident, backend, backend_requested, n_reference, k, perplexity,
-    n_iter, early_exaggeration_iter, learning_rate, early_exaggeration,
-    exaggeration, initial_momentum, final_momentum, max_grad_norm,
-    max_step_norm, exact_repulsion_threshold, seed, reference_layout
-) {
-    layout <- resident$Y
-    colnames(layout) <- colnames(reference_layout)
-    attr(layout, "backend") <- backend
-    attr(layout, "nn_backend") <- paste0(backend, "_resident_projection")
-    attr(layout, "exact") <- TRUE
-    attr(layout, "k") <- as.integer(k)
-    attr(layout, "transform") <- "tsne_fixed_reference"
-    attr(layout, "fastEmbedR_config") <- list(
-        method = "transform_tsne",
-        backend = backend,
-        backend_requested = backend_requested,
-        nn_backend = paste0(backend, "_resident_projection"),
-        n_reference = as.integer(n_reference),
-        n_query = nrow(layout),
-        k = as.integer(k),
-        perplexity = perplexity,
-        n_iter = as.integer(n_iter),
-        early_exaggeration_iter = as.integer(early_exaggeration_iter),
-        learning_rate = as.numeric(learning_rate),
-        early_exaggeration = as.numeric(early_exaggeration),
-        exaggeration = as.numeric(exaggeration),
-        initial_momentum = as.numeric(initial_momentum),
-        final_momentum = as.numeric(final_momentum),
-        max_grad_norm = as.numeric(max_grad_norm),
-        max_step_norm = as.numeric(max_step_norm),
-        n_negatives = resident$n_negatives,
-        exact_repulsion_threshold = as.integer(exact_repulsion_threshold),
-        initialization = resident$initialization,
-        optimizer = resident$optimizer,
-        repulsion = resident$repulsion,
-        affinities = resident$affinities,
-        affinity_storage = resident$affinity_storage,
-        transform_batch_size = NA_integer_,
-        transform_batches = NA_integer_,
-        n.cores = NA_integer_,
-        seed = as.integer(seed),
-        resident = TRUE,
-        returned_intermediates = resident$returned_intermediates,
-        provenance = "fixed_reference_tsne_native_cpp_gpu_resident"
-    )
-    layout
-}
-
-resident_projection_result <- function(backend, k) {
-    out <- list(
-        indices = matrix(integer(0L), nrow = 0L, ncol = 0L),
-        distances = matrix(numeric(0L), nrow = 0L, ncol = 0L)
-    )
-    result <- finish_nn_result(out, paste0(backend, "_resident_projection"), k,
-        FALSE,
-        exact = TRUE
-    )
-    attr(result, "approximation") <- list(
-        strategy = "gpu_resident_landmark_projection_transform",
-        backend = backend,
-        returned_intermediates = "final_layout_only"
-    )
-    result
 }
 
 normalize_landmark_tsne_request <- function(request) {

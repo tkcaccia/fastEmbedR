@@ -31,8 +31,9 @@ test_that("CUDA spectral initialization streams a bounded CSR tail", {
     expect_false(file.exists(rejected))
     for (dimensions in c(2L, 3L)) {
         block <- max(dimensions + 6L, 8L)
-        base <- (8 * block + 12) * n + 256 * 1024^2 + 4096
-        limit <- base + 8 * floor(length(values) / 2)
+        fixed <- (8 * block + 16) * n + 4 * 1024^2 + 4096
+        # At this cap the runtime reserve uses half the budget.
+        limit <- 2 * (fixed + 8 * floor(length(values) / 2))
         layout <- file.path(work, paste0(dimensions,
             c("-cached", "-tail", "-available")))
         fit <- function(path, streamed, device_limit = limit) {
@@ -41,7 +42,7 @@ test_that("CUDA spectral initialization streams a bounded CSR tail", {
                 use_cuda = TRUE, device_memory_limit = device_limit,
                 stream_cuda = streamed)
         }
-        full <- fit(layout[[1L]], FALSE)
+        full <- fit(layout[[1L]], FALSE, Inf)
         tail <- fit(layout[[2L]], TRUE)
         available <- fit(layout[[3L]], TRUE, Inf)
         expect_identical(available$backend_used, full$backend_used)

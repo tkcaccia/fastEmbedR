@@ -9,11 +9,6 @@ bool graph_clustering_metal_available_cpp() {
 }
 
 // [[Rcpp::export]]
-std::string graph_clustering_metal_error_cpp() {
-  return graph_clustering_metal_error_impl();
-}
-
-// [[Rcpp::export]]
 Rcpp::List fastembedr_graph_cluster_metal_cpp(
     Rcpp::IntegerVector from,
     Rcpp::IntegerVector to,

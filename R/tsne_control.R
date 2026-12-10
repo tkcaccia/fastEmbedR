@@ -16,15 +16,6 @@ auto_tsne_perplexity <- function(n, k) {
     as.numeric(max(1L, min(30L, max_from_n, max_from_k)))
 }
 
-auto_tsne_k <- function(n, perplexity = NULL) {
-    n <- as.integer(n)
-    if (is.null(perplexity)) {
-        perplexity <- min(30, floor((n - 1L) / 3L))
-    }
-    k <- as.integer(ceiling(as.numeric(perplexity)))
-    max(1L, min(n - 1L, k))
-}
-
 opentsne_support_width <- function(perplexity) {
     as.integer(ceiling(as.numeric(perplexity)))
 }
@@ -422,18 +413,6 @@ opentsne_pca_input_matrix <- function(x) {
     x <- as.matrix(x)
     storage.mode(x) <- "double"
     x
-}
-
-opentsne_pca_has_nonfinite <- function(x) {
-    if (is_float32_matrix(x)) {
-        if (!requireNamespace("float", quietly = TRUE)) {
-            stop("The float package is required to use float32 input.",
-                call. = FALSE
-            )
-        }
-        return(!isTRUE(float32_all_finite_cpp(x)))
-    }
-    any(!is.finite(x))
 }
 
 normalize_opentsne_pca_scores <- function(scores, n_components) {

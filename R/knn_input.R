@@ -237,10 +237,6 @@ materialize_knn_range <- function(indices,
     )
 }
 
-knn_has_self_column <- function(indices, distances) {
-    strip_self_neighbors(indices, distances)$has_self
-}
-
 set_embedding_colnames <- function(layout, prefix) {
     if (!is.matrix(layout) && !is_float32_matrix(layout)) {
         layout <- as.matrix(
@@ -300,19 +296,4 @@ validate_n_components <- function(n_components) {
         stop("`n_components` must be a positive integer.", call. = FALSE)
     }
     n_components
-}
-
-finish_nn_result <- function(out,
-                                backend,
-                                k,
-                                self_query,
-                                exact = TRUE,
-                                metric = "euclidean") {
-    attr(out, "backend") <- backend
-    attr(out, "k") <- as.integer(k)
-    attr(out, "self_query") <- isTRUE(self_query)
-    attr(out, "exact") <- isTRUE(exact)
-    attr(out, "metric") <- metric
-    class(out) <- c("fastEmbedR_nn", "list")
-    out
 }

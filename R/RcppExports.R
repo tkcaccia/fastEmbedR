@@ -13,10 +13,6 @@ spectral_knn_init_cuda_cpp <- function(indices, distances, n_components, spectra
     .Call(`_fastEmbedR_spectral_knn_init_cuda_cpp`, indices, distances, n_components, spectral_n_iter, seed)
 }
 
-knn_embed_cuda_cpp <- function(indices, distances, init, objective, n_epochs, negative_sample_rate, learning_rate, min_dist, seed) {
-    .Call(`_fastEmbedR_knn_embed_cuda_cpp`, indices, distances, init, objective, n_epochs, negative_sample_rate, learning_rate, min_dist, seed)
-}
-
 knn_umap_cuda_fused_cpp <- function(indices, distances, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, spectral_n_iter, seed, optimizer_mode, n_components = 2L, binary_graph = FALSE) {
     .Call(`_fastEmbedR_knn_umap_cuda_fused_cpp`, indices, distances, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, spectral_n_iter, seed, optimizer_mode, n_components, binary_graph)
 }
@@ -27,10 +23,6 @@ knn_umap_cuda_fused_float_cpp <- function(indices, distances, n_epochs, negative
 
 knn_umap_cuda_fused_gpu_cpp <- function(gpu_knn, requested_k, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, spectral_n_iter, seed, optimizer_mode, binary_graph, n_components = 2L) {
     .Call(`_fastEmbedR_knn_umap_cuda_fused_gpu_cpp`, gpu_knn, requested_k, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, spectral_n_iter, seed, optimizer_mode, binary_graph, n_components)
-}
-
-umap_cuda_graph_dump_cpp <- function(indices, distances) {
-    .Call(`_fastEmbedR_umap_cuda_graph_dump_cpp`, indices, distances)
 }
 
 umap_cuda_optimize_coo_cpp <- function(heads, tails, weights, epochs_per_sample, init, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, optimizer_mode) {
@@ -113,10 +105,6 @@ silhouette_score_cuda_cpp <- function(layout, labels, n_label_levels) {
     .Call(`_fastEmbedR_silhouette_score_cuda_cpp`, layout, labels, n_label_levels)
 }
 
-rsvd_multiply_cuda_cpp <- function(left, right, transpose_left) {
-    .Call(`_fastEmbedR_rsvd_multiply_cuda_cpp`, left, right, transpose_left)
-}
-
 pca_tsvd_cuda_cpp <- function(data, n_components, center, scale, seed, requested_method, oversample, power) {
     .Call(`_fastEmbedR_pca_tsvd_cuda_cpp`, data, n_components, center, scale, seed, requested_method, oversample, power)
 }
@@ -155,10 +143,6 @@ knn_structure_score_metal_cpp <- function(layout, indices, keep, preserve_k, lab
 
 silhouette_score_metal_cpp <- function(layout, labels, n_label_levels) {
     .Call(`_fastEmbedR_silhouette_score_metal_cpp`, layout, labels, n_label_levels)
-}
-
-knn_embed_metal_cpp <- function(indices, distances, init, objective, n_epochs, negative_sample_rate, learning_rate, min_dist, seed) {
-    .Call(`_fastEmbedR_knn_embed_metal_cpp`, indices, distances, init, objective, n_epochs, negative_sample_rate, learning_rate, min_dist, seed)
 }
 
 knn_embed_metal_csr_cpp <- function(offsets, neighbors, weights, init, n_epochs, negative_sample_rate, learning_rate, min_dist, max_weight, repulsion_strength, seed, sampler_mode = 0L, start_epoch = 0L, total_epochs = -1L) {
@@ -241,14 +225,6 @@ validate_projection_knn_cpp <- function(indices, distances, n_reference, k) {
     .Call(`_fastEmbedR_validate_projection_knn_cpp`, indices, distances, n_reference, k)
 }
 
-mean_neighbor_rank_error_cpp <- function(high_indices, embed_indices, k) {
-    .Call(`_fastEmbedR_mean_neighbor_rank_error_cpp`, high_indices, embed_indices, k)
-}
-
-knn_recall_cpp <- function(approx_indices, exact_indices, k) {
-    .Call(`_fastEmbedR_knn_recall_cpp`, approx_indices, exact_indices, k)
-}
-
 majority_vote_knn_labels_cpp <- function(embed_indices, labels, k, n_label_levels) {
     .Call(`_fastEmbedR_majority_vote_knn_labels_cpp`, embed_indices, labels, k, n_label_levels)
 }
@@ -277,16 +253,8 @@ interpolate_landmark_layout_cpp <- function(landmark_layout, landmark_indices, p
     .Call(`_fastEmbedR_interpolate_landmark_layout_cpp`, landmark_layout, landmark_indices, projection_indices, projection_distances, n)
 }
 
-select_low_confidence_rows_cpp <- function(confidence, landmark_indices, fraction) {
-    .Call(`_fastEmbedR_select_low_confidence_rows_cpp`, confidence, landmark_indices, fraction)
-}
-
 project_embedding_knn_cpp <- function(reference_layout, projection_indices, projection_distances) {
     .Call(`_fastEmbedR_project_embedding_knn_cpp`, reference_layout, projection_indices, projection_distances)
-}
-
-project_embedding_affine_cpp <- function(reference_data, query_data, reference_layout, projection_indices, projection_distances, max_neighbors = 12L, ridge = 1e-3, max_extrapolation = 2.5) {
-    .Call(`_fastEmbedR_project_embedding_affine_cpp`, reference_data, query_data, reference_layout, projection_indices, projection_distances, max_neighbors, ridge, max_extrapolation)
 }
 
 project_embedding_affine_parallel_cpp <- function(reference_data_sexp, query_data_sexp, reference_layout_sexp, projection_indices, projection_distances_sexp, max_neighbors = 12L, ridge = 1e-3, max_extrapolation = 2.5, n_threads = 1L) {
@@ -429,24 +397,12 @@ knn_connectivity_range_cpp <- function(indices, col_start, n_cols) {
     .Call(`_fastEmbedR_knn_connectivity_range_cpp`, indices, col_start, n_cols)
 }
 
-knn_connectivity_cpp <- function(indices) {
-    .Call(`_fastEmbedR_knn_connectivity_cpp`, indices)
-}
-
 umap_graph_csr_cpp <- function(indices, distances, col_start, n_cols, edge_budget, n_threads) {
     .Call(`_fastEmbedR_umap_graph_csr_cpp`, indices, distances, col_start, n_cols, edge_budget, n_threads)
 }
 
-umap_float32_distance_profile_cpp <- function(distances, rows) {
-    .Call(`_fastEmbedR_umap_float32_distance_profile_cpp`, distances, rows)
-}
-
 umap_graph_csr_float_cpp <- function(indices, distances, col_start, n_cols, edge_budget, n_threads, force_wide = FALSE) {
     .Call(`_fastEmbedR_umap_graph_csr_float_cpp`, indices, distances, col_start, n_cols, edge_budget, n_threads, force_wide)
-}
-
-umap_graph_csr_cuda_like_cpp <- function(indices, distances, col_start, n_cols, edge_budget, n_threads) {
-    .Call(`_fastEmbedR_umap_graph_csr_cuda_like_cpp`, indices, distances, col_start, n_cols, edge_budget, n_threads)
 }
 
 umap_graph_csr_binary_union_cpp <- function(indices, col_start, n_cols, n_threads, force_wide = FALSE) {
@@ -457,10 +413,6 @@ fast_knn_umap_range_cpp <- function(indices, distances, col_start, n_cols, n_com
     .Call(`_fastEmbedR_fast_knn_umap_range_cpp`, indices, distances, col_start, n_cols, n_components, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, spectral_n_iter, n_threads, init_scale, seed, verbose)
 }
 
-fast_knn_umap_cpp <- function(indices, distances, n_components, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, spectral_n_iter, n_threads, init_scale, seed, verbose) {
-    .Call(`_fastEmbedR_fast_knn_umap_cpp`, indices, distances, n_components, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, spectral_n_iter, n_threads, init_scale, seed, verbose)
-}
-
 umap_cuda_diffusion_init_csr_cpp <- function(offsets, neighbors, weights, spectral_n_iter, n_threads, seed) {
     .Call(`_fastEmbedR_umap_cuda_diffusion_init_csr_cpp`, offsets, neighbors, weights, spectral_n_iter, n_threads, seed)
 }
@@ -469,28 +421,12 @@ fast_knn_umap_csr_init_cpp <- function(offsets, neighbors, weights, init_embeddi
     .Call(`_fastEmbedR_fast_knn_umap_csr_init_cpp`, offsets, neighbors, weights, init_embedding, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, n_threads, seed, verbose)
 }
 
-fast_knn_umap_csr_atomic_cpp <- function(offsets, neighbors, weights, init_embedding, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, n_threads, seed, verbose) {
-    .Call(`_fastEmbedR_fast_knn_umap_csr_atomic_cpp`, offsets, neighbors, weights, init_embedding, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, n_threads, seed, verbose)
-}
-
 fast_knn_umap_csr_clean_atomic_cpp <- function(offsets, neighbors, weights, init_embedding, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, n_threads, seed, decay_mode, verbose, start_epoch = 0L, total_epochs = -1L) {
     .Call(`_fastEmbedR_fast_knn_umap_csr_clean_atomic_cpp`, offsets, neighbors, weights, init_embedding, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, n_threads, seed, decay_mode, verbose, start_epoch, total_epochs)
 }
 
 fast_knn_umap_coo_replay_cpp <- function(heads, tails, weights, epochs_per_sample, init_embedding, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, n_threads, seed, sanitize_each_epoch, verbose) {
     .Call(`_fastEmbedR_fast_knn_umap_coo_replay_cpp`, heads, tails, weights, epochs_per_sample, init_embedding, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, n_threads, seed, sanitize_each_epoch, verbose)
-}
-
-knn_umap_refine_range_cpp <- function(indices, distances, init_embedding, col_start, n_cols, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, n_threads, seed, verbose) {
-    .Call(`_fastEmbedR_knn_umap_refine_range_cpp`, indices, distances, init_embedding, col_start, n_cols, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, n_threads, seed, verbose)
-}
-
-knn_umap_refine_cpp <- function(indices, distances, init_embedding, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, n_threads, seed, verbose) {
-    .Call(`_fastEmbedR_knn_umap_refine_cpp`, indices, distances, init_embedding, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, n_threads, seed, verbose)
-}
-
-knn_umap_refine_masked_cpp <- function(indices, distances, init_embedding, update_rows, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, n_threads, seed, verbose) {
-    .Call(`_fastEmbedR_knn_umap_refine_masked_cpp`, indices, distances, init_embedding, update_rows, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, n_threads, seed, verbose)
 }
 
 knn_umap_refine_rows_cpp <- function(indices, distances, row_ids, init_embedding, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, n_threads, seed, verbose) {
@@ -551,10 +487,6 @@ fastembedr_graph_cluster_cuda_devices_cpp <- function(from, to, weight, n_vertic
 
 graph_clustering_metal_available_cpp <- function() {
     .Call(`_fastEmbedR_graph_clustering_metal_available_cpp`)
-}
-
-graph_clustering_metal_error_cpp <- function() {
-    .Call(`_fastEmbedR_graph_clustering_metal_error_cpp`)
 }
 
 fastembedr_graph_cluster_metal_cpp <- function(from, to, weight, n_vertices, method = "leiden", resolution = 1.0, n_iterations = 10L, n_runs = 1L, seed = 1, force_wide = FALSE) {

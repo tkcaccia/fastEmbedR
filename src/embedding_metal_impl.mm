@@ -239,7 +239,6 @@ struct RefinePrepareParams {
 struct MetalEmbeddingState {
   id<MTLDevice> device;
   id<MTLLibrary> library;
-  id<MTLComputePipelineState> embed_pipeline;
   id<MTLComputePipelineState> embed_atomic_inplace_pipeline;
   id<MTLComputePipelineState> embed_clean_atomic_inplace_pipeline;
   id<MTLComputePipelineState> umap_compact_edge_pipeline;
@@ -454,7 +453,7 @@ MTLCompileOptions* metal_embedding_compile_options() {
 
 MetalEmbeddingState& metal_embedding_state() {
   static MetalEmbeddingState state{};
-  if (state.device != nil && state.embed_pipeline != nil &&
+  if (state.device != nil &&
       state.embed_atomic_inplace_pipeline != nil &&
       state.embed_clean_atomic_inplace_pipeline != nil &&
       state.umap_compact_edge_pipeline != nil &&
@@ -517,7 +516,6 @@ MetalEmbeddingState& metal_embedding_state() {
     Rcpp::stop("Failed to compile Metal embedding kernel: %s", ns_error_message(error).c_str());
   }
 
-  state.embed_pipeline = make_pipeline(state, "embed_epoch");
   state.embed_atomic_inplace_pipeline = make_pipeline(state, "embed_epoch_atomic_inplace");
   state.embed_clean_atomic_inplace_pipeline = make_pipeline(state, "embed_epoch_clean_atomic_inplace");
   state.umap_compact_edge_pipeline =
@@ -602,58 +600,6 @@ MetalEmbeddingState& metal_embedding_state() {
   return state;
 }
 
-std::uint32_t objective_id(const std::string& objective) {
-  if (objective == "umap") return kObjectiveUmap;
-  if (objective == "tsne") return kObjectiveTsne;
-  if (objective == "pacmap") return kObjectivePacmap;
-  if (objective == "trimap") return kObjectiveTrimap;
-  if (objective == "localmap") return kObjectiveLocalmap;
-  Rcpp::stop("Unknown Metal embedding objective: %s", objective.c_str());
-}
-
-void smooth_knn_weights(const NumericMatrix& distances,
-                        std::vector<float>& weights) {
-  const int n = distances.nrow();
-  const int k = distances.ncol();
-  const double target = std::log2(static_cast<double>(std::max(2, k)));
-  weights.assign(static_cast<std::size_t>(n) * k, 0.0f);
-
-  for (int i = 0; i < n; ++i) {
-    double rho = std::numeric_limits<double>::infinity();
-    for (int j = 0; j < k; ++j) {
-      const double d = distances(i, j);
-      if (d > 0.0 && d < rho) rho = d;
-    }
-    if (!std::isfinite(rho)) rho = 0.0;
-
-    double lo = 0.0;
-    double hi = std::numeric_limits<double>::infinity();
-    double sigma = 1.0;
-    for (int iter = 0; iter < 48; ++iter) {
-      double psum = 0.0;
-      for (int j = 0; j < k; ++j) {
-        const double d = distances(i, j) - rho;
-        psum += d <= 0.0 ? 1.0 : std::exp(-d / sigma);
-      }
-      if (std::abs(psum - target) < 1e-5) break;
-      if (psum > target) {
-        hi = sigma;
-        sigma = (lo + hi) / 2.0;
-      } else {
-        lo = sigma;
-        sigma = std::isinf(hi) ? sigma * 2.0 : (lo + hi) / 2.0;
-      }
-    }
-    sigma = std::max(sigma, 1e-6);
-
-    for (int j = 0; j < k; ++j) {
-      const double d = distances(i, j);
-      const double value = d <= rho ? 1.0 : std::exp(-(d - rho) / sigma);
-      weights[static_cast<std::size_t>(i) * k + j] = static_cast<float>(value);
-    }
-  }
-}
-
 std::pair<double, double> find_ab_params(const double spread, const double min_dist) {
   if (std::abs(spread - 1.0) < 1e-12 && std::abs(min_dist - 0.1) < 1e-12) {
     return {1.5769434601962196, 0.8950608781227859};
@@ -708,34 +654,6 @@ std::pair<double, double> find_ab_params(const double spread, const double min_d
   }
 
   return {best_a, best_b};
-}
-
-void prepare_knn(const IntegerMatrix& indices,
-                 const NumericMatrix& distances,
-                 std::vector<std::int32_t>& neighbors,
-                 std::vector<float>& weights) {
-  const int n = indices.nrow();
-  const int k = indices.ncol();
-  int min_idx = std::numeric_limits<int>::max();
-  int max_idx = std::numeric_limits<int>::min();
-  for (int i = 0; i < n; ++i) {
-    for (int j = 0; j < k; ++j) {
-      min_idx = std::min(min_idx, indices(i, j));
-      max_idx = std::max(max_idx, indices(i, j));
-    }
-  }
-  const int offset = (min_idx >= 1 && max_idx <= n) ? 1 : 0;
-
-  neighbors.resize(static_cast<std::size_t>(n) * k);
-  for (int i = 0; i < n; ++i) {
-    for (int j = 0; j < k; ++j) {
-      int nb = indices(i, j) - offset;
-      if (nb < 0 || nb >= n || nb == i) nb = i;
-      neighbors[static_cast<std::size_t>(i) * k + j] = nb;
-    }
-  }
-
-  smooth_knn_weights(distances, weights);
 }
 
 void prepare_umap_graph_adjacency(const IntegerMatrix& indices,
@@ -935,29 +853,6 @@ void prepare_umap_graph_adjacency(const IntegerMatrix& indices,
       }
     }
   }
-}
-
-void prepare_embedding_neighbors(const IntegerMatrix& indices,
-                                 const NumericMatrix& distances,
-                                 const std::uint32_t objective,
-                                 const int n_epochs,
-                                 std::vector<std::int32_t>& neighbors,
-                                 std::vector<float>& weights) {
-  if (objective == kObjectiveUmap) {
-    prepare_umap_graph_adjacency(indices, distances, n_epochs, neighbors, weights);
-  } else {
-    prepare_knn(indices, distances, neighbors, weights);
-  }
-}
-
-std::vector<float> init_to_float_2d(const NumericMatrix& init) {
-  const int n = init.nrow();
-  std::vector<float> out(static_cast<std::size_t>(n) * 2u);
-  for (int i = 0; i < n; ++i) {
-    out[static_cast<std::size_t>(i) * 2u] = static_cast<float>(init(i, 0));
-    out[static_cast<std::size_t>(i) * 2u + 1u] = static_cast<float>(init(i, 1));
-  }
-  return out;
 }
 
 struct TsneSparseMetalGraph {
@@ -1433,45 +1328,6 @@ float repulsive_coeff(float d2, constant EmbedParams& p) {
   return p.repulsion_strength * 2.0f / (1.0f + d2);
 }
 
-int positive_samples_this_epoch(float weight, constant EmbedParams& p, uint epoch) {
-  if (p.objective != 0u) return 1;
-  if (weight <= 0.0f) return 0;
-  float period = p.max_weight / max(weight, 1.0e-6f);
-  float now = float(epoch + 1u);
-  float previous = float(epoch);
-  int current_sample = int(floor(now / period));
-  int previous_sample = int(floor(previous / period));
-  int samples = current_sample - previous_sample;
-  return samples > 0 ? samples : 0;
-}
-
-int cumulative_umap_negative_samples(float active_epoch, float negative_period) {
-  if (negative_period <= 0.0f || !isfinite(negative_period)) return 0;
-  int samples = int(floor(((active_epoch - negative_period) / negative_period) + 1.0e-6f));
-  return samples > 0 ? samples : 0;
-}
-
-int negative_samples_this_epoch(float weight, constant EmbedParams& p, uint epoch) {
-  if (p.objective != 0u) return int(p.negative_sample_rate);
-  if (weight <= 0.0f || p.negative_sample_rate == 0u) return 0;
-  float period = p.max_weight / max(weight, 1.0e-6f);
-  float now = float(epoch + 1u);
-  float previous = float(epoch);
-  int current_sample = int(floor(now / period));
-  int previous_sample = int(floor(previous / period));
-  if (current_sample <= previous_sample) return 0;
-
-  float negative_period = period / float(p.negative_sample_rate);
-  int current_total = cumulative_umap_negative_samples(now, negative_period);
-  int previous_total = 0;
-  if (previous_sample > 0) {
-    float previous_active_epoch = ceil(float(previous_sample) * period);
-    previous_total = cumulative_umap_negative_samples(previous_active_epoch, negative_period);
-  }
-  int samples = current_total - previous_total;
-  return samples > 0 ? samples : 0;
-}
-
 int positive_samples_this_epoch_period(float period, constant EmbedParams& p, uint epoch) {
   if (p.objective != 0u) return 1;
   if (period <= 0.0f || !isfinite(period) || epoch == 0u) return 0;
@@ -1505,68 +1361,6 @@ int negative_samples_this_epoch_period(float period, constant EmbedParams& p, ui
   }
   int samples = current_total - previous_total;
   return samples > 0 ? samples : 0;
-}
-
-kernel void embed_epoch(
-  device const float2* current [[buffer(0)]],
-  device float2* next [[buffer(1)]],
-  device const int* neighbors [[buffer(2)]],
-  device const float* weights [[buffer(3)]],
-  constant EmbedParams& p [[buffer(4)]],
-  constant uint& epoch [[buffer(5)]],
-  uint gid [[thread_position_in_grid]]
-) {
-  if (gid >= p.n) return;
-
-  float2 yi = current[gid];
-  float2 delta = float2(0.0f, 0.0f);
-
-  for (uint e = 0; e < p.k; ++e) {
-    int nb = neighbors[gid * p.k + e];
-    if (nb < 0 || uint(nb) >= p.n || uint(nb) == gid) continue;
-    float w = weights[gid * p.k + e];
-    int positive_samples = positive_samples_this_epoch(w, p, epoch);
-    if (positive_samples <= 0) continue;
-    float2 diff = yi - current[uint(nb)];
-    float d2 = dot(diff, diff);
-
-    if (p.objective == 3u) {
-      uint samples = max(1u, p.negative_sample_rate);
-      float triplet_w = w / float(samples);
-      float pos_d2 = d2 + 1.0e-4f;
-      for (uint s = 0; s < samples; ++s) {
-        uint neg = deterministic_vertex(p.n, p.seed, epoch, gid, e, s);
-        if (neg == gid || neg == uint(nb)) continue;
-        float2 ndiff = yi - current[neg];
-        float neg_d2 = dot(ndiff, ndiff) + 1.0e-4f;
-        float denom = pos_d2 + neg_d2 + 1.0e-6f;
-        float scale = triplet_w / (denom * denom);
-        float pos_coeff = -2.0f * scale * neg_d2;
-        float neg_coeff =  2.0f * scale * pos_d2;
-        delta += float2(
-          clip4(pos_coeff * diff.x) + clip4(neg_coeff * ndiff.x),
-          clip4(pos_coeff * diff.y) + clip4(neg_coeff * ndiff.y)
-        );
-      }
-      continue;
-    }
-
-    float coeff = attractive_coeff(d2, w, p);
-    delta += float2(clip4(coeff * diff.x), clip4(coeff * diff.y));
-
-    uint neg_samples = uint(negative_samples_this_epoch(w, p, epoch));
-    for (uint s = 0; s < neg_samples; ++s) {
-      uint neg = deterministic_vertex(p.n, p.seed, epoch, gid, e, s);
-      if (neg == gid || neg == uint(nb)) continue;
-      float2 ndiff = yi - current[neg];
-      float nd2 = dot(ndiff, ndiff);
-      float rcoeff = repulsive_coeff(nd2, p);
-      delta += float2(clip4(rcoeff * ndiff.x), clip4(rcoeff * ndiff.y));
-    }
-  }
-
-  float alpha = p.learning_rate * (1.0f - float(epoch) / max(1.0f, float(p.n_epochs)));
-  next[gid] = yi + alpha * delta;
 }
 
 int fixed_delta(float value) {
@@ -9704,153 +9498,6 @@ NumericMatrix knn_umap_refine_rows_metal_impl(IntegerMatrix indices,
     [mask_buffer release];
     [embed_params_buffer release];
     [prepare_params_buffer release];
-    return out;
-  }
-}
-
-NumericMatrix knn_embed_metal_impl(IntegerMatrix indices,
-                                   NumericMatrix distances,
-                                   NumericMatrix init,
-                                   std::string objective,
-                                   int n_epochs,
-                                   int negative_sample_rate,
-                                   double learning_rate,
-                                   double min_dist,
-                                   int seed) {
-  if (indices.nrow() != distances.nrow() || indices.ncol() != distances.ncol()) {
-    Rcpp::stop("indices and distances must have the same dimensions");
-  }
-  if (init.nrow() != indices.nrow() || init.ncol() != 2) {
-    Rcpp::stop("Metal embedding currently requires a two-dimensional initialization.");
-  }
-  if (indices.ncol() > kMaxMetalNeighbors) {
-    Rcpp::stop("Metal embedding backend currently supports at most %d neighbors.", kMaxMetalNeighbors);
-  }
-  if (n_epochs < 1) Rcpp::stop("n_epochs must be positive");
-  if (negative_sample_rate < 0) Rcpp::stop("negative_sample_rate must be non-negative");
-  if (learning_rate <= 0.0) Rcpp::stop("learning_rate must be positive");
-  if (min_dist < 0.0) Rcpp::stop("min_dist must be non-negative");
-
-  @autoreleasepool {
-    MetalEmbeddingState& state = metal_embedding_state();
-
-    const int n = indices.nrow();
-    const std::uint32_t objective_code = objective_id(objective);
-    if (objective_code == kObjectiveUmap) {
-      Rcpp::stop("Internal Metal UMAP uses the CSR atomic-inplace path; call knn_embed_metal_csr_cpp.");
-    }
-    std::vector<std::int32_t> neighbors;
-    std::vector<float> weights;
-    prepare_embedding_neighbors(indices, distances, objective_code, n_epochs, neighbors, weights);
-    const int k = static_cast<int>(neighbors.size() / static_cast<std::size_t>(n));
-    std::vector<float> current = init_to_float_2d(init);
-    std::vector<float> next(current.size());
-    const auto ab = find_ab_params(1.0, min_dist);
-    const float max_weight = weights.empty() ? 1.0f :
-      std::max(*std::max_element(weights.begin(), weights.end()), 1.0e-6f);
-    const bool use_precomputed_schedule = false;
-    std::vector<float> epochs_per_sample;
-    if (use_precomputed_schedule) {
-      epochs_per_sample.resize(weights.size(), 0.0f);
-      for (std::size_t i = 0; i < weights.size(); ++i) {
-        const float w = weights[i];
-        epochs_per_sample[i] = w > 0.0f ? max_weight / std::max(w, 1.0e-6f) : 0.0f;
-      }
-    }
-
-    EmbedParams params{
-      static_cast<std::uint32_t>(n),
-      static_cast<std::uint32_t>(k),
-      static_cast<std::uint32_t>(n_epochs),
-      static_cast<std::uint32_t>(negative_sample_rate),
-      objective_code,
-      static_cast<std::uint32_t>(seed),
-      static_cast<float>(learning_rate),
-      static_cast<float>(ab.first),
-      static_cast<float>(ab.second),
-      max_weight,
-      1.0f
-    };
-
-    id<MTLBuffer> current_buffer = [state.device newBufferWithBytes:current.data()
-                                                             length:current.size() * sizeof(float)
-                                                            options:MTLResourceStorageModeShared];
-    id<MTLBuffer> next_buffer = [state.device newBufferWithLength:next.size() * sizeof(float)
-                                                          options:MTLResourceStorageModeShared];
-    id<MTLBuffer> neighbors_buffer = [state.device newBufferWithBytes:neighbors.data()
-                                                               length:neighbors.size() * sizeof(std::int32_t)
-                                                              options:MTLResourceStorageModeShared];
-    id<MTLBuffer> weights_buffer = [state.device newBufferWithBytes:weights.data()
-                                                             length:weights.size() * sizeof(float)
-                                                            options:MTLResourceStorageModeShared];
-    id<MTLBuffer> epochs_buffer = nil;
-    if (use_precomputed_schedule) {
-      epochs_buffer = [state.device newBufferWithBytes:epochs_per_sample.data()
-                                                length:epochs_per_sample.size() * sizeof(float)
-                                               options:MTLResourceStorageModeShared];
-    }
-    id<MTLBuffer> params_buffer = [state.device newBufferWithBytes:&params
-                                                            length:sizeof(EmbedParams)
-                                                           options:MTLResourceStorageModeShared];
-    if (current_buffer == nil || next_buffer == nil || neighbors_buffer == nil ||
-        weights_buffer == nil || params_buffer == nil ||
-        (use_precomputed_schedule && epochs_buffer == nil)) {
-      Rcpp::stop("Failed to allocate Metal embedding buffers.");
-    }
-
-    id<MTLComputePipelineState> embed_pipeline = state.embed_pipeline;
-    const NSUInteger threads_per_group = bounded_threads(embed_pipeline);
-    const MTLSize grid_size = MTLSizeMake(static_cast<NSUInteger>(n), 1, 1);
-    const MTLSize threadgroup_size = MTLSizeMake(threads_per_group, 1, 1);
-    const std::uint32_t epochs_per_command = kMetalEmbeddingEpochsPerCommand;
-
-    for (std::uint32_t epoch0 = 0; epoch0 < static_cast<std::uint32_t>(n_epochs); epoch0 += epochs_per_command) {
-      id<MTLCommandBuffer> command_buffer = [state.queue commandBuffer];
-      const std::uint32_t epoch_end = std::min<std::uint32_t>(
-        static_cast<std::uint32_t>(n_epochs),
-        epoch0 + epochs_per_command
-      );
-      for (std::uint32_t epoch = epoch0; epoch < epoch_end; ++epoch) {
-        id<MTLComputeCommandEncoder> encoder = [command_buffer computeCommandEncoder];
-        [encoder setComputePipelineState:embed_pipeline];
-        [encoder setBuffer:current_buffer offset:0 atIndex:0];
-        [encoder setBuffer:next_buffer offset:0 atIndex:1];
-        [encoder setBuffer:neighbors_buffer offset:0 atIndex:2];
-        [encoder setBuffer:weights_buffer offset:0 atIndex:3];
-        if (use_precomputed_schedule) {
-          [encoder setBuffer:epochs_buffer offset:0 atIndex:4];
-          [encoder setBuffer:params_buffer offset:0 atIndex:5];
-          [encoder setBytes:&epoch length:sizeof(std::uint32_t) atIndex:6];
-        } else {
-          [encoder setBuffer:params_buffer offset:0 atIndex:4];
-          [encoder setBytes:&epoch length:sizeof(std::uint32_t) atIndex:5];
-        }
-        [encoder dispatchThreads:grid_size threadsPerThreadgroup:threadgroup_size];
-        [encoder endEncoding];
-        std::swap(current_buffer, next_buffer);
-      }
-      [command_buffer commit];
-      [command_buffer waitUntilCompleted];
-      if (command_buffer.status == MTLCommandBufferStatusError) {
-        Rcpp::stop("Metal embedding command failed: %s", ns_error_message(command_buffer.error).c_str());
-      }
-    }
-
-    std::memcpy(current.data(), [current_buffer contents], current.size() * sizeof(float));
-    NumericMatrix out(n, 2);
-    for (int i = 0; i < n; ++i) {
-      out(i, 0) = static_cast<double>(current[static_cast<std::size_t>(i) * 2u]);
-      out(i, 1) = static_cast<double>(current[static_cast<std::size_t>(i) * 2u + 1u]);
-    }
-    if (use_precomputed_schedule) {
-      out.attr("metal_epoch_schedule") = "precomputed_epochs_per_sample";
-    }
-    [current_buffer release];
-    [next_buffer release];
-    [neighbors_buffer release];
-    [weights_buffer release];
-    if (epochs_buffer != nil) [epochs_buffer release];
-    [params_buffer release];
     return out;
   }
 }

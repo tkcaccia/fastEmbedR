@@ -190,54 +190,6 @@ fast_knn_opentsne_materialized <- function(
     run_opentsne_materialized_request(request)
 }
 
-fast_knn_opentsne_core <- function(
-    indices, distances = NULL, n_components = 2L, perplexity = NULL,
-    theta = 0.5, early_exaggeration_iter = NULL, n_iter = NULL,
-    learning_rate = "auto", early_exaggeration = "auto",
-    exaggeration = NULL, Y_init = NULL, initial_momentum = 0.8,
-    final_momentum = 0.8, min_gain = 0.01, max_step_norm = 5,
-    negative_gradient_method = "auto", record_costs = FALSE,
-    n_threads = NULL, seed = 42L, verbose = FALSE, backend = NULL,
-    auto_config = TRUE
-) {
-    backend <- resolve_embedding_backend(backend)
-    if (inherits(indices, "fastEmbedR_tsne_prepared")) {
-        if (!is.null(distances)) stop(
-            "Do not pass `distances` when `indices` is a prepared ",
-            "t-SNE object.", call. = FALSE)
-        knn <- indices$knn
-    } else {
-        knn <- normalize_opentsne_knn_input(
-            indices, distances, backend = backend)
-    }
-    Y_init <- resolve_opentsne_y_init(Y_init, knn$n, n_components)
-    fast_knn_opentsne_materialized(
-        knn$indices, knn$distances,
-        n_components = n_components,
-        perplexity = perplexity,
-        theta = theta,
-        early_exaggeration_iter = early_exaggeration_iter,
-        n_iter = n_iter,
-        learning_rate = learning_rate,
-        early_exaggeration = early_exaggeration,
-        exaggeration = exaggeration,
-        Y_init = Y_init,
-        initial_momentum = initial_momentum,
-        final_momentum = final_momentum,
-        min_gain = min_gain,
-        max_step_norm = max_step_norm,
-        negative_gradient_method = negative_gradient_method,
-        record_costs = record_costs,
-        n_threads = n_threads,
-        seed = seed,
-        verbose = verbose,
-        backend = backend,
-        auto_config = auto_config,
-        input_had_self = knn$has_self,
-        input_backend = knn$input_backend
-    )
-}
-
 #' Precompute reusable t-SNE KNN state
 #'
 #' `prepare_tsne_knn()` strips self-neighbors, trims to the requested

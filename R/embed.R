@@ -1381,52 +1381,6 @@ fill_landmark_rows <- function(selected, n, count, seed) {
     c(selected, sort(sample(remaining, need)))
 }
 
-sampled_score_indices <- function(x,
-                                    keep,
-                                    preserve_k,
-                                    backend,
-                                    n_threads = NULL) {
-    n <- nrow(x)
-    preserve_k <- as.integer(max(1L, min(preserve_k, n - 1L)))
-    keep <- as.integer(keep)
-    if (length(keep) == 0L) {
-        return(matrix(integer(0L), nrow = 0L, ncol = preserve_k))
-    }
-    out <- matrix(1L, nrow = length(keep), ncol = preserve_k)
-    query_k <- min(n, preserve_k + 1L)
-    batch_size <- max(256L, min(length(keep), as.integer(floor(2e6 / max(
-        1L,
-        query_k
-    )))))
-    starts <- seq.int(1L, length(keep), by = batch_size)
-    for (start in starts) {
-        end <- min(length(keep), start + batch_size - 1L)
-        rows <- start:end
-        batch_keep <- keep[rows]
-        raw <- fastembedr_native_query_knn(
-            x,
-            x[batch_keep, , drop = FALSE],
-            k = query_k,
-            metric = "euclidean",
-            n_threads = n_threads
-        )
-        for (local_i in seq_along(batch_keep)) {
-            row <- unique(raw$indices[local_i, raw$indices[local_i, ] !=
-                batch_keep[
-                    local_i
-                ]])
-            if (length(row) < preserve_k) {
-                fill <- setdiff(seq_len(n), c(batch_keep[local_i], row))
-                row <- c(row, fill)
-            }
-            out[rows[local_i], ] <- row[seq_len(preserve_k)]
-        }
-        rm(raw)
-        if (length(starts) > 1L) gc(FALSE)
-    }
-    out
-}
-
 #' Print an embedding result
 #'
 #' @param x A `fastEmbedR_embedding` object.

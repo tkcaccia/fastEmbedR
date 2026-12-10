@@ -320,7 +320,7 @@ test_that("native affine landmark projection returns finite local placements", {
         byrow = TRUE
     )
 
-    projected <- fastEmbedR:::project_embedding_affine_cpp(
+    projected <- fastEmbedR:::project_embedding_affine_parallel_cpp(
         reference_data,
         query_data,
         reference_layout,
@@ -328,14 +328,16 @@ test_that("native affine landmark projection returns finite local placements", {
         distances,
         4L,
         1e-3,
-        2.5
+        2.5,
+        1L
     )
 
     expect_equal(dim(projected$layout), c(3L, 2L))
     expect_true(all(is.finite(projected$layout)))
     expect_equal(as.numeric(projected$layout[1L, ]), c(0, 0), tolerance = 1e-12)
     expect_true(all(projected$confidence >= 0 & projected$confidence <= 1))
-    expect_equal(projected$method, "local_affine_knn_projection")
+    expect_equal(projected$method, "local_affine_knn_projection_parallel")
+    expect_equal(projected$n_threads, 1L)
 
     projected_parallel <- fastEmbedR:::project_embedding_affine_parallel_cpp(
         reference_data,
@@ -354,13 +356,6 @@ test_that("native affine landmark projection returns finite local placements", {
 })
 
 test_that("tsne landmark mode uses native exact CPU projection KNN", {
-    old <- options(
-        fastEmbedR.landmark_projection = "auto",
-        fastEmbedR.landmark_projection_min_rows = 1L,
-        fastEmbedR.landmark_projection_min_work = 0
-    )
-    on.exit(options(old), add = TRUE)
-
     set.seed(404)
     x <- rbind(
         matrix(rnorm(90L, 0, 0.25), 30L, 3L),

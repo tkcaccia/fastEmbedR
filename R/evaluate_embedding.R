@@ -93,11 +93,6 @@ embedding_clusters <- function(embedding, labels = NULL, seed = 4L) {
     as.integer(out)
 }
 
-majority_vote <- function(values) {
-    tab <- table(values)
-    names(tab)[which.max(tab)]
-}
-
 classification_from_embedding_nn <- function(embed_indices, labels, k) {
     labels <- as.factor(labels)
     k <- min(as.integer(k), ncol(embed_indices))

@@ -88,13 +88,6 @@ landmark_embedding_requested <- function(landmarks) {
     TRUE
 }
 
-resident_partial_landmarks_known <- function(data, landmarks) {
-    if (!is.numeric(landmarks) || length(landmarks) != 1L ||
-        !is.finite(landmarks) || landmarks <= 0) return(FALSE)
-    n <- nrow(data)
-    !is.null(n) && landmarks < n
-}
-
 landmark_selection_parts <- function(selection, n) {
     if (inherits(selection, "fastEmbedR_landmark_selection")) {
         if (!identical(as.integer(selection$n), as.integer(n))) {
@@ -123,33 +116,6 @@ landmark_selection_parts <- function(selection, n) {
         "`selection` must be returned by select_landmarks() or contain ",
         "row indices.", call. = FALSE
     )
-}
-
-normalize_landmark_selection <- function(selection, data) {
-    n <- nrow(data)
-    parts <- landmark_selection_parts(selection, n)
-    indices <- parts$indices
-    if (length(indices) < 2L || anyNA(indices) ||
-        any(indices < 1L) || any(indices > n)) {
-        stop("Landmark indices must identify at least two valid rows.",
-            call. = FALSE
-        )
-    }
-    query_indices <- setdiff(seq_len(n), indices)
-    method <- parts$method %||%
-        attr(indices, "selection_method") %||% "indices"
-    out <- list(
-        indices = as.integer(indices),
-        query_indices = as.integer(query_indices),
-        n = as.integer(n),
-        p = as.integer(ncol(data)),
-        n_landmarks = as.integer(length(indices)),
-        landmark_fraction = length(indices) / n,
-        method = method,
-        seed = as.integer(parts$seed %||% NA_integer_)
-    )
-    class(out) <- c("fastEmbedR_landmark_selection", "list")
-    out
 }
 
 new_landmark_projection_model <- function(

@@ -100,18 +100,6 @@ double silhouette_score_metal_impl(NumericMatrix,
   Rcpp::stop("Metal silhouette scoring backend is only available on macOS with Metal support.");
 }
 
-NumericMatrix knn_embed_metal_impl(IntegerMatrix,
-                                   NumericMatrix,
-                                   NumericMatrix,
-                                   std::string,
-                                   int,
-                                   int,
-                                   double,
-                                   double,
-                                   int) {
-  Rcpp::stop("Metal embedding backend is only available on macOS with Metal support.");
-}
-
 SEXP knn_embed_metal_csr_impl(IntegerVector,
                                        IntegerVector,
                                        SEXP,

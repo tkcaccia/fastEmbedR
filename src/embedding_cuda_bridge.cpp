@@ -28,15 +28,6 @@ NumericMatrix spectral_knn_init_cuda_impl(IntegerMatrix indices,
                                           int n_components,
                                           int spectral_n_iter,
                                           int seed);
-NumericMatrix knn_embed_cuda_impl(IntegerMatrix indices,
-                                  NumericMatrix distances,
-                                  NumericMatrix init,
-                                  std::string objective,
-                                  int n_epochs,
-                                  int negative_sample_rate,
-                                  double learning_rate,
-                                  double min_dist,
-                                  int seed);
 NumericMatrix knn_umap_cuda_fused_impl(IntegerMatrix indices,
                                        NumericMatrix distances,
                                        int n_epochs,
@@ -73,8 +64,6 @@ NumericMatrix knn_umap_cuda_fused_gpu_impl(SEXP gpu_knn,
                                            int optimizer_mode,
                                            bool binary_graph,
                                            int n_components);
-List umap_cuda_graph_dump_impl(IntegerMatrix indices,
-                               NumericMatrix distances);
 NumericMatrix umap_cuda_optimize_coo_impl(IntegerVector heads,
                                           IntegerVector tails,
                                           SEXP weights,
@@ -238,9 +227,6 @@ NumericVector knn_structure_score_cuda_impl(NumericMatrix layout,
 double silhouette_score_cuda_impl(NumericMatrix layout,
                                   IntegerVector labels,
                                   int n_label_levels);
-NumericMatrix rsvd_multiply_cuda_impl(NumericMatrix left,
-                                      NumericMatrix right,
-                                      bool transpose_left);
 List pca_tsvd_cuda_impl(SEXP data,
                         int n_components,
                         bool center,
@@ -299,22 +285,6 @@ NumericMatrix spectral_knn_init_cuda_cpp(IntegerMatrix indices,
                                          int seed) {
   return spectral_knn_init_cuda_impl(
     indices, distances, n_components, spectral_n_iter, seed
-  );
-}
-
-// [[Rcpp::export]]
-NumericMatrix knn_embed_cuda_cpp(IntegerMatrix indices,
-                                 NumericMatrix distances,
-                                 NumericMatrix init,
-                                 std::string objective,
-                                 int n_epochs,
-                                 int negative_sample_rate,
-                                 double learning_rate,
-                                 double min_dist,
-                                 int seed) {
-  return knn_embed_cuda_impl(
-    indices, distances, init, objective, n_epochs,
-    negative_sample_rate, learning_rate, min_dist, seed
   );
 }
 
@@ -403,12 +373,6 @@ NumericMatrix knn_umap_cuda_fused_gpu_cpp(SEXP gpu_knn,
     binary_graph,
     n_components
   );
-}
-
-// [[Rcpp::export]]
-List umap_cuda_graph_dump_cpp(IntegerMatrix indices,
-                              NumericMatrix distances) {
-  return umap_cuda_graph_dump_impl(indices, distances);
 }
 
 // [[Rcpp::export]]
@@ -1183,13 +1147,6 @@ double silhouette_score_cuda_cpp(NumericMatrix layout,
                                  IntegerVector labels,
                                  int n_label_levels) {
   return silhouette_score_cuda_impl(layout, labels, n_label_levels);
-}
-
-// [[Rcpp::export]]
-NumericMatrix rsvd_multiply_cuda_cpp(NumericMatrix left,
-                                     NumericMatrix right,
-                                     bool transpose_left) {
-  return rsvd_multiply_cuda_impl(left, right, transpose_left);
 }
 
 // [[Rcpp::export]]

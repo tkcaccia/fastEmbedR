@@ -352,15 +352,12 @@ public CUDA path stores the graph in row-major device memory and assigns one
 warp to each head row. Neighbor reads are coalesced, head updates are reduced
 within the warp, and tail updates use atomics only after that aggregation. The
 optimizer kernel fuses attraction, device-side negative sampling, repulsion,
-and coordinate updates. When
-`FASTEMBEDR_USE_CUVS=1`, exact/IVF-Flat search is invoked through the native
-cuVS C API, its KNN buffers remain on the selected CUDA device, and graph or
-affinity construction consumes those pointers directly. The owning R object
-contains external pointers with a finalizer; copying to ordinary R matrices is
-an explicit diagnostic operation. No CPU or companion-package fallback is
-used for a CUDA request. Full CUDA UMAP, prepared graph reuse, and landmark
-refinement support two- and three-dimensional output. Prepared 3D CUDA
-optimization uses snapshot updates.
+and coordinate updates. faissR selects and runs the CUDA neighbor search.
+When faissR returns device-resident KNN buffers, graph or affinity construction
+can consume them on that device. The owning R object retains the device
+buffers through external pointers with a finalizer. Full CUDA UMAP, prepared
+graph reuse, and landmark refinement support two- and three-dimensional
+output. Prepared 3D CUDA optimization uses snapshot updates.
 
 ## Interpolation-Based t-SNE From KNN
 

@@ -54,15 +54,6 @@ NumericVector knn_structure_score_metal_impl(NumericMatrix layout,
 double silhouette_score_metal_impl(NumericMatrix layout,
                                    IntegerVector labels,
                                    int n_label_levels);
-NumericMatrix knn_embed_metal_impl(IntegerMatrix indices,
-                                   NumericMatrix distances,
-                                   NumericMatrix init,
-                                   std::string objective,
-                                   int n_epochs,
-                                   int negative_sample_rate,
-                                   double learning_rate,
-                                   double min_dist,
-                                   int seed);
 SEXP knn_embed_metal_csr_impl(IntegerVector offsets,
                                        IntegerVector neighbors,
                                        SEXP weights,
@@ -251,22 +242,6 @@ double silhouette_score_metal_cpp(NumericMatrix layout,
                                   IntegerVector labels,
                                   int n_label_levels) {
   return silhouette_score_metal_impl(layout, labels, n_label_levels);
-}
-
-// [[Rcpp::export]]
-NumericMatrix knn_embed_metal_cpp(IntegerMatrix indices,
-                                  NumericMatrix distances,
-                                  NumericMatrix init,
-                                  std::string objective,
-                                  int n_epochs,
-                                  int negative_sample_rate,
-                                  double learning_rate,
-                                  double min_dist,
-                                  int seed) {
-  return knn_embed_metal_impl(
-    indices, distances, init, objective, n_epochs,
-    negative_sample_rate, learning_rate, min_dist, seed
-  );
 }
 
 // [[Rcpp::export]]

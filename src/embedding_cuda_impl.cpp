@@ -36,34 +36,6 @@ int fastembedr_cuda_last_umap_graph_capture();
 void fastembedr_cuda_last_umap_stage_times(
     double* graph, double* initialization, double* optimization);
 int fastembedr_cuda_opentsne_fft_grid_size(int n);
-int fastembedr_cuda_embed(const int* neighbors,
-                          const float* weights,
-                          const float* init,
-                          int n,
-                          int k,
-                          int objective,
-                          int n_epochs,
-                          int negative_sample_rate,
-                          float learning_rate,
-                          float a,
-                          float b,
-                          float max_weight,
-                          unsigned int seed,
-                          float* out);
-int fastembedr_cuda_embed_from_knn(const int* indices,
-                                   const double* distances,
-                                   const float* init,
-                                   int n,
-                                   int k,
-                                   int objective,
-                                   int n_epochs,
-                                   int negative_sample_rate,
-                                   float learning_rate,
-                                   float a,
-                                   float b,
-                                   unsigned int seed,
-                                   int index_offset,
-                                   float* out);
 int fastembedr_cuda_spectral_init_from_knn(const int* indices,
                                            const double* distances,
                                            int n,
@@ -254,17 +226,6 @@ int fastembedr_cuda_umap_from_device_knn_spectral_float(const int* device_indice
                                                         float* out);
 const int* cuda_int_device_ptr_from_external(SEXP ptr, const char* name);
 const float* cuda_float_device_ptr_from_external(SEXP ptr, const char* name);
-int fastembedr_cuda_umap_graph_dump_from_knn(const int* indices,
-                                             const double* distances,
-                                             int n,
-                                             int k,
-                                             int index_offset,
-                                             int* out_heads,
-                                             int* out_tails,
-                                             float* out_weights,
-                                             float* out_epochs_per_sample,
-                                             int* out_width,
-                                             int* out_capacity);
 int fastembedr_cuda_umap_optimize_coo(const int* heads,
                                       const int* tails,
                                       const float* weights,
@@ -418,13 +379,6 @@ int fastembedr_cuda_silhouette_score(const double* layout,
                                      int n,
                                      int n_label_levels,
                                      double* score);
-int fastembedr_cuda_matrix_multiply(const double* left,
-                                    const double* right,
-                                    int left_rows,
-                                    int left_cols,
-                                    int right_cols,
-                                    int transpose_left,
-                                    double* out);
 int fastembedr_cuda_pca_fit(const float* values,
                             int n,
                             int p,
@@ -462,97 +416,13 @@ int fastembedr_cuda_pca_fit_double(const double* values,
 namespace {
 
 constexpr int kMaxCudaNeighbors = 256;
-constexpr int kNativeCudaUmapPrepMinN = 500;
 constexpr int kMaxCudaProjectionNeighbors = 128;
 constexpr int kMaxCudaScoreNeighbors = 64;
 constexpr int kMaxCudaSilhouetteLabels = 128;
 
-enum ObjectiveId {
-  kObjectiveUmap = 0,
-  kObjectiveTsne = 1,
-  kObjectivePacmap = 2,
-  kObjectiveTrimap = 3,
-  kObjectiveLocalmap = 4
-};
-
-struct WeightedEdge {
-  std::uint64_t key;
-  float weight;
-  std::uint8_t direction;
-};
-
-std::uint64_t edge_key(const int a, const int b) {
-  return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(a)) << 32) |
-         static_cast<std::uint32_t>(b);
-}
-
-int key_head(const std::uint64_t key) {
-  return static_cast<int>(key >> 32);
-}
-
-int key_tail(const std::uint64_t key) {
-  return static_cast<int>(key & 0xffffffffu);
-}
-
-bool weighted_edge_less(const WeightedEdge& a, const WeightedEdge& b) {
-  return a.key < b.key;
-}
-
-int objective_id(const std::string& objective) {
-  if (objective == "umap") return kObjectiveUmap;
-  if (objective == "tsne") return kObjectiveTsne;
-  if (objective == "pacmap") return kObjectivePacmap;
-  if (objective == "trimap") return kObjectiveTrimap;
-  if (objective == "localmap") return kObjectiveLocalmap;
-  Rcpp::stop("Unknown CUDA embedding objective: %s", objective.c_str());
-}
-
 const char* cuda_embedding_error_message() {
   const char* msg = fastembedr_cuda_embedding_last_error();
   return msg == nullptr ? "unknown CUDA embedding error" : msg;
-}
-
-void smooth_knn_weights(const NumericMatrix& distances,
-                        std::vector<float>& weights) {
-  const int n = distances.nrow();
-  const int k = distances.ncol();
-  const double target = std::log2(static_cast<double>(std::max(2, k)));
-  weights.assign(static_cast<std::size_t>(n) * k, 0.0f);
-
-  for (int i = 0; i < n; ++i) {
-    double rho = std::numeric_limits<double>::infinity();
-    for (int j = 0; j < k; ++j) {
-      const double d = distances(i, j);
-      if (d > 0.0 && d < rho) rho = d;
-    }
-    if (!std::isfinite(rho)) rho = 0.0;
-
-    double lo = 0.0;
-    double hi = std::numeric_limits<double>::infinity();
-    double sigma = 1.0;
-    for (int iter = 0; iter < 48; ++iter) {
-      double psum = 0.0;
-      for (int j = 0; j < k; ++j) {
-        const double d = distances(i, j) - rho;
-        psum += d <= 0.0 ? 1.0 : std::exp(-d / sigma);
-      }
-      if (std::abs(psum - target) < 1e-5) break;
-      if (psum > target) {
-        hi = sigma;
-        sigma = (lo + hi) / 2.0;
-      } else {
-        lo = sigma;
-        sigma = std::isinf(hi) ? sigma * 2.0 : (lo + hi) / 2.0;
-      }
-    }
-    sigma = std::max(sigma, 1e-6);
-
-    for (int j = 0; j < k; ++j) {
-      const double d = distances(i, j);
-      const double value = d <= rho ? 1.0 : std::exp(-(d - rho) / sigma);
-      weights[static_cast<std::size_t>(i) * k + j] = static_cast<float>(value);
-    }
-  }
 }
 
 std::pair<double, double> find_ab_params(const double spread, const double min_dist) {
@@ -611,248 +481,6 @@ std::pair<double, double> find_ab_params(const double spread, const double min_d
   return {best_a, best_b};
 }
 
-void prepare_knn(const IntegerMatrix& indices,
-                 const NumericMatrix& distances,
-                 std::vector<int>& neighbors,
-                 std::vector<float>& weights) {
-  const int n = indices.nrow();
-  const int k = indices.ncol();
-  int min_idx = std::numeric_limits<int>::max();
-  int max_idx = std::numeric_limits<int>::min();
-  for (int i = 0; i < n; ++i) {
-    for (int j = 0; j < k; ++j) {
-      min_idx = std::min(min_idx, indices(i, j));
-      max_idx = std::max(max_idx, indices(i, j));
-    }
-  }
-  const int offset = (min_idx >= 1 && max_idx <= n) ? 1 : 0;
-
-  neighbors.resize(static_cast<std::size_t>(n) * k);
-  for (int i = 0; i < n; ++i) {
-    for (int j = 0; j < k; ++j) {
-      int nb = indices(i, j) - offset;
-      if (nb < 0 || nb >= n || nb == i) nb = i;
-      neighbors[static_cast<std::size_t>(i) * k + j] = nb;
-    }
-  }
-
-  smooth_knn_weights(distances, weights);
-}
-
-void prepare_umap_graph_adjacency(const IntegerMatrix& indices,
-                                  const NumericMatrix& distances,
-                                  const int n_epochs,
-                                  std::vector<int>& neighbors,
-                                  std::vector<float>& weights) {
-  const int n = indices.nrow();
-  const int k = indices.ncol();
-  int min_idx = std::numeric_limits<int>::max();
-  int max_idx = std::numeric_limits<int>::min();
-  for (int i = 0; i < n; ++i) {
-    for (int j = 0; j < k; ++j) {
-      min_idx = std::min(min_idx, indices(i, j));
-      max_idx = std::max(max_idx, indices(i, j));
-    }
-  }
-  const int offset = (min_idx >= 1 && max_idx <= n) ? 1 : 0;
-
-  const double target = std::log2(static_cast<double>(std::max(2, k)));
-  std::vector<double> sigmas(static_cast<std::size_t>(n), 1.0);
-  std::vector<double> rhos(static_cast<std::size_t>(n), 0.0);
-  for (int i = 0; i < n; ++i) {
-    double rho = std::numeric_limits<double>::infinity();
-    for (int j = 0; j < k; ++j) {
-      const double d = distances(i, j);
-      if (d > 0.0 && d < rho) rho = d;
-    }
-    if (!std::isfinite(rho)) rho = 0.0;
-    rhos[static_cast<std::size_t>(i)] = rho;
-
-    double lo = 0.0;
-    double hi = std::numeric_limits<double>::infinity();
-    double sigma = 1.0;
-    for (int iter = 0; iter < 48; ++iter) {
-      double psum = 0.0;
-      for (int j = 0; j < k; ++j) {
-        const double d = distances(i, j) - rho;
-        psum += d <= 0.0 ? 1.0 : std::exp(-d / sigma);
-      }
-      if (std::abs(psum - target) < 1e-5) break;
-      if (psum > target) {
-        hi = sigma;
-        sigma = (lo + hi) / 2.0;
-      } else {
-        lo = sigma;
-        sigma = std::isinf(hi) ? sigma * 2.0 : (lo + hi) / 2.0;
-      }
-    }
-    sigmas[static_cast<std::size_t>(i)] = std::max(sigma, 1e-6);
-  }
-
-  std::vector<WeightedEdge> directed;
-  directed.reserve(static_cast<std::size_t>(n) * k);
-  for (int i = 0; i < n; ++i) {
-    for (int j = 0; j < k; ++j) {
-      const int nb = indices(i, j) - offset;
-      if (nb < 0 || nb >= n || nb == i) continue;
-      const double d = distances(i, j);
-      const double rho = rhos[static_cast<std::size_t>(i)];
-      const double sigma = sigmas[static_cast<std::size_t>(i)];
-      const float w = static_cast<float>(d <= rho ? 1.0 : std::exp(-(d - rho) / sigma));
-      if (w > 0.0f) directed.push_back({edge_key(i, nb), w, 0u});
-    }
-  }
-
-  std::sort(directed.begin(), directed.end(), weighted_edge_less);
-  std::size_t write = 0;
-  for (std::size_t read = 0; read < directed.size(); ++read) {
-    if (write > 0 && directed[write - 1].key == directed[read].key) {
-      directed[write - 1].weight = std::max(directed[write - 1].weight, directed[read].weight);
-    } else {
-      if (write != read) directed[write] = directed[read];
-      ++write;
-    }
-  }
-  directed.resize(write);
-  std::vector<double>().swap(sigmas);
-  std::vector<double>().swap(rhos);
-
-  for (auto& edge : directed) {
-    const int head = key_head(edge.key);
-    const int tail = key_tail(edge.key);
-    edge.direction = head <= tail ? 1u : 0u;
-    edge.key = edge_key(std::min(head, tail), std::max(head, tail));
-  }
-  std::sort(directed.begin(), directed.end(), weighted_edge_less);
-
-  write = 0;
-  for (std::size_t pos = 0; pos < directed.size();) {
-    const std::uint64_t key = directed[pos].key;
-    const int a = key_head(key);
-    const int b = key_tail(key);
-    float forward = 0.0f;
-    float reverse = 0.0f;
-    while (pos < directed.size() && directed[pos].key == key) {
-      if (directed[pos].direction == 1u) {
-        forward = std::max(forward, directed[pos].weight);
-      } else {
-        reverse = std::max(reverse, directed[pos].weight);
-      }
-      ++pos;
-    }
-    const float w = forward + reverse - forward * reverse;
-    if (w > 1.0e-6f) {
-      directed[write++] = {key, w, 0u};
-    }
-  }
-  directed.resize(write);
-
-  float max_weight = 0.0f;
-  for (const auto& edge : directed) {
-    max_weight = std::max(max_weight, edge.weight);
-  }
-  const float min_sample_weight = n_epochs > 0 ?
-    max_weight / static_cast<float>(n_epochs) :
-    0.0f;
-
-  std::vector<int> row_counts(static_cast<std::size_t>(n), 0);
-  for (const auto& edge : directed) {
-    if (edge.weight < min_sample_weight) continue;
-    const int head = key_head(edge.key);
-    const int tail = key_tail(edge.key);
-    ++row_counts[static_cast<std::size_t>(head)];
-    ++row_counts[static_cast<std::size_t>(tail)];
-  }
-
-  std::vector<int> offsets(static_cast<std::size_t>(n) + 1u, 0);
-  for (int i = 0; i < n; ++i) {
-    offsets[static_cast<std::size_t>(i + 1)] =
-      offsets[static_cast<std::size_t>(i)] + row_counts[static_cast<std::size_t>(i)];
-  }
-  const int flat_size = offsets[static_cast<std::size_t>(n)];
-  std::vector<int> flat_neighbors(static_cast<std::size_t>(flat_size));
-  std::vector<float> flat_weights(static_cast<std::size_t>(flat_size));
-  std::vector<int> fill = offsets;
-
-  for (const auto& edge : directed) {
-    if (edge.weight < min_sample_weight) continue;
-    const int head = key_head(edge.key);
-    const int tail = key_tail(edge.key);
-    int pos = fill[static_cast<std::size_t>(head)]++;
-    flat_neighbors[static_cast<std::size_t>(pos)] = tail;
-    flat_weights[static_cast<std::size_t>(pos)] = edge.weight;
-    pos = fill[static_cast<std::size_t>(tail)]++;
-    flat_neighbors[static_cast<std::size_t>(pos)] = head;
-    flat_weights[static_cast<std::size_t>(pos)] = edge.weight;
-  }
-  std::vector<WeightedEdge>().swap(directed);
-
-  int width = 1;
-  std::vector<std::pair<int, float>> row;
-  for (int i = 0; i < n; ++i) {
-    const int begin = offsets[static_cast<std::size_t>(i)];
-    const int end = offsets[static_cast<std::size_t>(i + 1)];
-    row.clear();
-    row.reserve(static_cast<std::size_t>(end - begin));
-    for (int pos = begin; pos < end; ++pos) {
-      row.push_back({
-        flat_neighbors[static_cast<std::size_t>(pos)],
-        flat_weights[static_cast<std::size_t>(pos)]
-      });
-    }
-    auto row_less = [](const auto& a, const auto& b) {
-      if (a.second == b.second) return a.first < b.first;
-      return a.second > b.second;
-    };
-    if (static_cast<int>(row.size()) > kMaxCudaNeighbors) {
-      std::nth_element(
-        row.begin(),
-        row.begin() + kMaxCudaNeighbors,
-        row.end(),
-        row_less
-      );
-      row.resize(kMaxCudaNeighbors);
-    }
-    std::sort(row.begin(), row.end(), row_less);
-    const int row_size = static_cast<int>(row.size());
-    row_counts[static_cast<std::size_t>(i)] = row_size;
-    width = std::max(width, row_size);
-    for (int j = 0; j < row_size; ++j) {
-      flat_neighbors[static_cast<std::size_t>(begin + j)] = row[static_cast<std::size_t>(j)].first;
-      flat_weights[static_cast<std::size_t>(begin + j)] = row[static_cast<std::size_t>(j)].second;
-    }
-  }
-
-  neighbors.assign(static_cast<std::size_t>(n) * width, 0);
-  weights.assign(static_cast<std::size_t>(n) * width, 0.0f);
-  for (int i = 0; i < n; ++i) {
-    const int begin = offsets[static_cast<std::size_t>(i)];
-    const int row_size = row_counts[static_cast<std::size_t>(i)];
-    for (int j = 0; j < width; ++j) {
-      const std::size_t out = static_cast<std::size_t>(i) * width + j;
-      if (j < row_size) {
-        neighbors[out] = flat_neighbors[static_cast<std::size_t>(begin + j)];
-        weights[out] = flat_weights[static_cast<std::size_t>(begin + j)];
-      } else {
-        neighbors[out] = i;
-      }
-    }
-  }
-}
-
-void prepare_embedding_neighbors(const IntegerMatrix& indices,
-                                 const NumericMatrix& distances,
-                                 const int objective,
-                                 const int n_epochs,
-                                 std::vector<int>& neighbors,
-                                 std::vector<float>& weights) {
-  if (objective == kObjectiveUmap) {
-    prepare_umap_graph_adjacency(indices, distances, n_epochs, neighbors, weights);
-  } else {
-    prepare_knn(indices, distances, neighbors, weights);
-  }
-}
-
 std::vector<float> init_to_float_layout(
     const NumericMatrix& init, int n_components) {
   const int n = init.nrow();
@@ -866,10 +494,6 @@ std::vector<float> init_to_float_layout(
     }
   }
   return out;
-}
-
-std::vector<float> init_to_float_2d(const NumericMatrix& init) {
-  return init_to_float_layout(init, 2);
 }
 
 bool cuda_is_float32_s4(SEXP x) {
@@ -1410,38 +1034,6 @@ double silhouette_score_cuda_impl(NumericMatrix layout,
   return score;
 }
 
-NumericMatrix rsvd_multiply_cuda_impl(NumericMatrix left,
-                                      NumericMatrix right,
-                                      bool transpose_left) {
-  if (!fastembedr_cuda_available()) Rcpp::stop("No CUDA device is available.");
-  if (left.nrow() < 1 || left.ncol() < 1 || right.nrow() < 1 || right.ncol() < 1) {
-    Rcpp::stop("CUDA RSVD matrix multiply requires non-empty matrices.");
-  }
-  if (transpose_left) {
-    if (left.nrow() != right.nrow()) {
-      Rcpp::stop("CUDA RSVD cross-product received non-conformable matrices.");
-    }
-  } else if (left.ncol() != right.nrow()) {
-    Rcpp::stop("CUDA RSVD matrix multiply received non-conformable matrices.");
-  }
-
-  const int out_rows = transpose_left ? left.ncol() : left.nrow();
-  NumericMatrix out(out_rows, right.ncol());
-  const int status = fastembedr_cuda_matrix_multiply(
-    left.begin(),
-    right.begin(),
-    left.nrow(),
-    left.ncol(),
-    right.ncol(),
-    transpose_left ? 1 : 0,
-    out.begin()
-  );
-  if (status != 0) {
-    Rcpp::stop("CUDA RSVD matrix multiply failed: %s", cuda_embedding_error_message());
-  }
-  return out;
-}
-
 List pca_tsvd_cuda_impl(SEXP data,
                         int n_components,
                         bool center,
@@ -1634,92 +1226,6 @@ NumericMatrix spectral_knn_init_cuda_impl(IntegerMatrix indices,
       result(i, dim) = static_cast<double>(
         out[static_cast<std::size_t>(i) * n_components + dim]);
     }
-  }
-  return result;
-}
-
-NumericMatrix knn_embed_cuda_impl(IntegerMatrix indices,
-                                  NumericMatrix distances,
-                                  NumericMatrix init,
-                                  std::string objective,
-                                  int n_epochs,
-                                  int negative_sample_rate,
-                                  double learning_rate,
-                                  double min_dist,
-                                  int seed) {
-  if (indices.nrow() != distances.nrow() || indices.ncol() != distances.ncol()) {
-    Rcpp::stop("indices and distances must have the same dimensions");
-  }
-  if (init.nrow() != indices.nrow() || init.ncol() != 2) {
-    Rcpp::stop("CUDA embedding currently requires a two-dimensional initialization.");
-  }
-  if (indices.ncol() > kMaxCudaNeighbors) {
-    Rcpp::stop("CUDA embedding backend currently supports at most %d neighbors.", kMaxCudaNeighbors);
-  }
-  if (n_epochs < 1) Rcpp::stop("n_epochs must be positive");
-  if (negative_sample_rate < 0) Rcpp::stop("negative_sample_rate must be non-negative");
-  if (learning_rate <= 0.0) Rcpp::stop("learning_rate must be positive");
-  if (min_dist < 0.0) Rcpp::stop("min_dist must be non-negative");
-  if (!fastembedr_cuda_available()) Rcpp::stop("No CUDA device is available.");
-
-  const int n = indices.nrow();
-  const int objective_code = objective_id(objective);
-  std::vector<float> init_float = init_to_float_2d(init);
-  std::vector<float> out(init_float.size());
-  const auto ab = find_ab_params(1.0, min_dist);
-
-  const bool use_native_knn_prep =
-    objective_code != kObjectiveUmap || n >= kNativeCudaUmapPrepMinN;
-  int status = 0;
-  if (use_native_knn_prep) {
-    status = fastembedr_cuda_embed_from_knn(
-      indices.begin(),
-      distances.begin(),
-      init_float.data(),
-      n,
-      indices.ncol(),
-      objective_code,
-      n_epochs,
-      negative_sample_rate,
-      static_cast<float>(learning_rate),
-      static_cast<float>(ab.first),
-      static_cast<float>(ab.second),
-      static_cast<unsigned int>(seed),
-      knn_index_offset(indices),
-      out.data()
-    );
-  } else {
-    std::vector<int> neighbors;
-    std::vector<float> weights;
-    prepare_embedding_neighbors(indices, distances, objective_code, n_epochs, neighbors, weights);
-    const int prepared_k = static_cast<int>(neighbors.size() / static_cast<std::size_t>(n));
-    const float max_weight = weights.empty() ? 1.0f :
-      std::max(*std::max_element(weights.begin(), weights.end()), 1.0e-6f);
-    status = fastembedr_cuda_embed(
-      neighbors.data(),
-      weights.data(),
-      init_float.data(),
-      n,
-      prepared_k,
-      objective_code,
-      n_epochs,
-      negative_sample_rate,
-      static_cast<float>(learning_rate),
-      static_cast<float>(ab.first),
-      static_cast<float>(ab.second),
-      max_weight,
-      static_cast<unsigned int>(seed),
-      out.data()
-    );
-  }
-  if (status != 0) {
-    Rcpp::stop("CUDA embedding failed: %s", cuda_embedding_error_message());
-  }
-
-  NumericMatrix result(n, 2);
-  for (int i = 0; i < n; ++i) {
-    result(i, 0) = static_cast<double>(out[static_cast<std::size_t>(i) * 2u]);
-    result(i, 1) = static_cast<double>(out[static_cast<std::size_t>(i) * 2u + 1u]);
   }
   return result;
 }
@@ -1980,66 +1486,6 @@ NumericMatrix knn_umap_cuda_fused_gpu_impl(SEXP gpu_knn,
     fastembedr_cuda_last_umap_graph_capture() != 0;
   result.attr("cuda_graph_scope") = "complete_umap_epoch_loop";
   return result;
-}
-
-List umap_cuda_graph_dump_impl(IntegerMatrix indices,
-                               NumericMatrix distances) {
-  if (indices.nrow() != distances.nrow() || indices.ncol() != distances.ncol()) {
-    Rcpp::stop("indices and distances must have the same dimensions");
-  }
-  if (indices.ncol() > kMaxCudaNeighbors) {
-    Rcpp::stop("CUDA graph dump currently supports at most %d neighbors.", kMaxCudaNeighbors);
-  }
-  if (!fastembedr_cuda_available()) Rcpp::stop("No CUDA device is available.");
-
-  const int n = indices.nrow();
-  const int k = indices.ncol();
-  const int width = std::min(kMaxCudaNeighbors, std::max(k, 2 * k));
-  const int capacity = n * width;
-  std::vector<int> heads(static_cast<std::size_t>(capacity), -1);
-  std::vector<int> tails(static_cast<std::size_t>(capacity), -1);
-  std::vector<float> weights(static_cast<std::size_t>(capacity), 0.0f);
-  std::vector<float> epochs(static_cast<std::size_t>(capacity), 0.0f);
-  int reported_width = 0;
-  int reported_capacity = 0;
-  const int status = fastembedr_cuda_umap_graph_dump_from_knn(
-    indices.begin(),
-    distances.begin(),
-    n,
-    k,
-    knn_index_offset(indices),
-    heads.data(),
-    tails.data(),
-    weights.data(),
-    epochs.data(),
-    &reported_width,
-    &reported_capacity
-  );
-  if (status != 0) {
-    Rcpp::stop("CUDA UMAP graph dump failed: %s", cuda_embedding_error_message());
-  }
-  if (reported_capacity < 0 || reported_capacity > capacity) {
-    Rcpp::stop("CUDA UMAP graph dump returned an invalid capacity");
-  }
-
-  IntegerVector r_heads(reported_capacity);
-  IntegerVector r_tails(reported_capacity);
-  NumericVector r_weights(reported_capacity);
-  NumericVector r_epochs(reported_capacity);
-  for (int i = 0; i < reported_capacity; ++i) {
-    r_heads[i] = heads[static_cast<std::size_t>(i)];
-    r_tails[i] = tails[static_cast<std::size_t>(i)];
-    r_weights[i] = static_cast<double>(weights[static_cast<std::size_t>(i)]);
-    r_epochs[i] = static_cast<double>(epochs[static_cast<std::size_t>(i)]);
-  }
-  return List::create(
-    Rcpp::Named("heads") = r_heads,
-    Rcpp::Named("tails") = r_tails,
-    Rcpp::Named("weights") = r_weights,
-    Rcpp::Named("epochs_per_sample") = r_epochs,
-    Rcpp::Named("width") = reported_width,
-    Rcpp::Named("capacity") = reported_capacity
-  );
 }
 
 NumericMatrix umap_cuda_optimize_coo_impl(IntegerVector heads,

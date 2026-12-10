@@ -59,18 +59,6 @@ NumericMatrix spectral_knn_init_cuda_impl(IntegerMatrix,
   Rcpp::stop("CUDA spectral initialization is available only when the package is built with CUDA support.");
 }
 
-NumericMatrix knn_embed_cuda_impl(IntegerMatrix,
-                                  NumericMatrix,
-                                  NumericMatrix,
-                                  std::string,
-                                  int,
-                                  int,
-                                  double,
-                                  double,
-                                  int) {
-  Rcpp::stop("CUDA embedding backend is available only when the package is built with CUDA support.");
-}
-
 NumericMatrix knn_umap_cuda_fused_impl(IntegerMatrix,
                                        NumericMatrix,
                                        int,
@@ -114,11 +102,6 @@ NumericMatrix knn_umap_cuda_fused_gpu_impl(SEXP,
                                            bool,
                                            int) {
   Rcpp::stop("CUDA GPU-resident UMAP is available only when the package is built with CUDA support.");
-}
-
-List umap_cuda_graph_dump_impl(IntegerMatrix,
-                               NumericMatrix) {
-  Rcpp::stop("CUDA UMAP graph dump is available only when the package is built with CUDA support.");
 }
 
 NumericMatrix umap_cuda_optimize_coo_impl(IntegerVector,
@@ -327,12 +310,6 @@ double silhouette_score_cuda_impl(NumericMatrix,
                                   IntegerVector,
                                   int) {
   Rcpp::stop("CUDA scoring is available only when the package is built with CUDA support.");
-}
-
-NumericMatrix rsvd_multiply_cuda_impl(NumericMatrix,
-                                      NumericMatrix,
-                                      bool) {
-  Rcpp::stop("CUDA RSVD matrix multiply is available only when the package is built with CUDA support.");
 }
 
 List pca_tsvd_cuda_impl(SEXP,

@@ -85,7 +85,3 @@ resolve_embedding_backend <- function(backend) {
 embedding_knn_backend <- function(backend) {
     resolve_embedding_backend(backend)
 }
-
-fixed_embedding_knn_backend <- function(backend) {
-    embedding_knn_backend(backend)
-}

@@ -2,14 +2,6 @@ normalize_nn_threads <- function(n_threads) {
     resolve_n_cores(n_threads)
 }
 
-fastembedr_optional_namespace_available <- function(package) {
-    requireNamespace(package, quietly = TRUE)
-}
-
-fastembedr_optional_export <- function(package, name) {
-    getExportedValue(package, name)
-}
-
 fastembedr_cuda_knn_available <- function() {
     requireNamespace("faissR", quietly = TRUE) &&
         isTRUE(faissR::cuda_available()) &&
