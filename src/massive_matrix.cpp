@@ -8418,7 +8418,7 @@ List massive_tsne_pack_corrected_cpp(std::string input_path,
     [&](auto* ids, pairtiles::U first, pairtiles::U rows) {
       Rcpp::checkUserInterrupt();
       if constexpr (sizeof(*ids) == sizeof(std::uint32_t))
-        edit.apply_ids(ids, first, rows);
+        edit.apply_compact_ids(ids, first, rows);
     });
   const auto actual = pairtiles::add(header.directory,
     pairtiles::mul(header.cells, sizeof(pairtiles::Cell)));
@@ -8774,7 +8774,7 @@ List massive_tsne_optimize_cuda_cpp(
       } else {
         ids = compact->read(4 * pos, bytes);
       }
-      corrected.apply_ids(validation_buffer.data(), first, rows);
+      corrected.apply_compact_ids(validation_buffer.data(), first, rows);
       std::atomic<bool> valid{true};
       parallel_rows(rows, validation_workers,
         [&](std::uint64_t begin, std::uint64_t end, int) {
@@ -8932,14 +8932,15 @@ List massive_tsne_optimize_cuda_cpp(
           const auto offset = std::uint64_t(first) * row_bytes;
           if (prefetch) {
             ids = prefetch->take(slot);
-            corrected.apply_ids(static_cast<std::uint32_t*>(
-              const_cast<void*>(ids)), first, rows);
+            corrected.apply_compact_ids(static_cast<std::uint32_t*>(
+              const_cast<void*>(ids)), first, rows, false);
           } else if (!corrected.empty()) {
             void* host = nullptr;
             massive_tsne_cuda_check(fastembedr_massive_tsne_cuda_ids_host_slot(
               context.get(), 0, &host));
             compact->read_into(offset, bytes, host);
-            corrected.apply_ids(static_cast<std::uint32_t*>(host), first, rows);
+            corrected.apply_compact_ids(
+              static_cast<std::uint32_t*>(host), first, rows, false);
             ids = host;
           } else {
             ids = compact->read(offset, bytes);
@@ -9220,7 +9221,7 @@ List massive_read_compact_tsne_edges_cpp(std::string indices_path,
     if (width != sizeof(std::uint32_t))
       Rcpp::stop("Sparse t-SNE neighbor changes require uint32 IDs.");
     auto* stream_buffer = const_cast<unsigned char*>(ids);
-    corrected.apply_ids(reinterpret_cast<std::uint32_t*>(stream_buffer),
+    corrected.apply_compact_ids(reinterpret_cast<std::uint32_t*>(stream_buffer),
                         first, count);
   }
   const bool valid = width == sizeof(std::uint64_t) ?

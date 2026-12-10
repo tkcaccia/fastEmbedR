@@ -210,8 +210,22 @@ validate_umap_supplied_knn <- function(nn, backend, n, n_neighbors) {
             stop("`n_neighbors` is larger than the supplied KNN width.",
                 call. = FALSE)
         }
-        return(materialize_knn_range(knn$indices, knn$distances,
-            knn$col_start, n_neighbors))
+        result <- materialize_knn_range(knn$indices, knn$distances,
+            knn$col_start, n_neighbors)
+        result$metric <- nn$metric %||% attr(nn, "metric", exact = TRUE)
+        result$index_base <- nn$index_base %||%
+            attr(nn, "index_base", exact = TRUE)
+        repair <- nn$neighbor_repair %||%
+            attr(nn, "neighbor_repair", exact = TRUE)
+        validate_embedding_neighbor_repair_metadata(repair, n)
+        dropped <- knn$n_neighbors - n_neighbors
+        if (!is.null(repair) && !knn$has_self &&
+            (dropped == 0L || (repair$changed_rows > 0L &&
+                dropped < repair$slots))) {
+            repair$slots <- repair$slots - dropped
+            result$neighbor_repair <- repair
+        }
+        return(result)
     }
     nn <- fastembedr_as_gpu_knn(nn)
     if (!identical(backend, "cuda")) {
@@ -511,8 +525,17 @@ run_umap_matrix_request <- function(data, n_neighbors,
         x, nn, n_neighbors, metric, state, devices
     )
     repair_time <- proc.time()
-    if (identical(metric, "euclidean") && (is.null(nn) ||
-        (!standardize && is.null(pca_dims)))) {
+    repair <- identical(metric, "euclidean")
+    if (repair && !is.null(nn)) {
+        graph <- knn_state$knn
+        repair <- !standardize && is.null(pca_dims) &&
+            !fastembedr_is_gpu_knn(graph) && is.null(graph$neighbor_repair) &&
+            identical(graph$metric %||% "euclidean", "euclidean") &&
+            (isTRUE(graph$index_base == 1L) ||
+                (is.null(graph$index_base) &&
+                    identical(knn_index_base(nn$indices), "one")))
+    }
+    if (repair) {
         knn_state$knn <- repair_embedding_neighbors_if_available(x,
             knn_state$knn, 1L, n.cores = state$n_threads)
     }

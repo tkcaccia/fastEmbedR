@@ -349,7 +349,8 @@ List run_metal_tsne_2d_file(
           auto* block = static_cast<std::uint32_t*>([col contents]);
           compact_source->read(reinterpret_cast<char*>(block), bytes);
           if (!*compact_source) Rcpp::stop("Cannot read compact t-SNE IDs.");
-          if (corrections) corrections->apply_ids(block, first, rows);
+          if (corrections)
+            corrections->apply_compact_ids(block, first, rows, false);
           id<MTLCommandBuffer> batch = [state.queue commandBuffer];
           metal_tsne_compact_scatter(batch, compact_pipeline, col,
             work.current, compact_force, first, rows, mass);

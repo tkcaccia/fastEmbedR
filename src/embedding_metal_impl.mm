@@ -10420,7 +10420,7 @@ List massive_tsne_optimize_metal_impl(
         source.read(reinterpret_cast<char*>(block), bytes);
         if (!source || !tsne_compact_ids_valid(block, first, rows, n))
           Rcpp::stop("Invalid or repeated compact Metal t-SNE neighbor ID.");
-        if (!corrected.empty()) corrected.apply_ids(block, first, rows);
+        corrected.apply_compact_ids(block, first, rows, false);
         first += rows;
         Rcpp::checkUserInterrupt();
       }

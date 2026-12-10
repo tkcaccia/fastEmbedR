@@ -694,15 +694,18 @@ test_that("file-backed fbin views allow automatic CUDA CAGRA planning", {
         ncol = 96L, access = "stream"), class = "fastEmbedR_massive_matrix")
     outer <- massive_matrix_rows(source, 1001L, 50000001L)
     view <- massive_matrix_rows(outer, 2L, 50000000L)
+    local_mocked_bindings(file_cagra_compact_supported_cpp = function() FALSE,
+        .package = "faissR")
     local_mocked_bindings(
+        massive_available_ram_bytes = function() 24 * 1024^3,
         fastembedr_knn_selection = function(backend, n, p, ..., file_backed,
                 allow_cuda_profile, memory_limit_bytes) {
             expect_identical(backend, "cuda")
             expect_equal(c(n, p), c(view$nrow, view$ncol))
             expect_true(file_backed)
             expect_true(allow_cuda_profile)
-            expect_equal(memory_limit_bytes, 22 * 1024^3)
-            list(method = "cagra_sharded")
+            expect_equal(memory_limit_bytes, 12 * 1024^3)
+            list(backend = backend, method = "cagra_sharded")
         },
         precompute_knn_file_cagra_sharded = function(data, ...) {
             expect_identical(data, view)
@@ -711,8 +714,8 @@ test_that("file-backed fbin views allow automatic CUDA CAGRA planning", {
         .package = "fastEmbedR"
     )
     found <- precompute_knn_backed(view, 30L,
-        "euclidean", "cuda", 1L, "unused", "22GB", NULL, FALSE, FALSE,
-        100L, 0.99, 0L
+        "euclidean", "cuda", 1L, "unused", list(ram = "22GB", vram = "12GB"),
+        NULL, FALSE, FALSE, 100L, 0.99, 0L
     )
     expect_identical(found, "sharded")
     expect_error(fastembedr_resident_knn_policy(list(

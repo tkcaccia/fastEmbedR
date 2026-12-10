@@ -7,11 +7,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include "tsne_compact_ids.h"
 
 class EmbeddingNeighborCorrections {
  public:
   EmbeddingNeighborCorrections(SEXP corrections, std::uint64_t vertices,
-      int k) : k_(k) {
+      int k) : k_(k), vertices_(vertices) {
     if (Rf_isNull(corrections)) return;
     const Rcpp::List data(corrections);
     const SEXP row_input = data["rows"], id_input = data["ids"],
@@ -66,12 +67,19 @@ class EmbeddingNeighborCorrections {
     return static_cast<float>(correction_values_[index(row, col)]);
   }
 
-  void apply_ids(std::uint32_t* ids, std::uint64_t origin,
-      std::uint64_t rows) const {
+  void apply_compact_ids(std::uint32_t* ids, std::uint64_t origin,
+      std::uint64_t rows, bool validate_original = true) const {
+    if (empty()) return;
+    if (k_ != kTsneCompactDegree)
+      Rcpp::stop("Embedding corrections require the compact t-SNE degree.");
     for (auto row = first(origin + 1);
         row != end() && static_cast<std::uint64_t>(*row) - origin <= rows;
         ++row) {
-      auto* neighbors = ids + (*row - origin - 1) * k_;
+      const auto index = static_cast<std::uint64_t>(*row) - 1;
+      auto* neighbors = ids + (index - origin) * k_;
+      if (validate_original &&
+          !tsne_compact_ids_valid(neighbors, index, 1, vertices_))
+        Rcpp::stop("Invalid original t-SNE neighbor IDs before repair.");
       for (int col = first_slot(); col < k_; ++col) {
         const auto target = static_cast<std::uint32_t>(id(row, col));
         if (std::find(neighbors, neighbors + col, target) != neighbors + col)
@@ -87,6 +95,7 @@ class EmbeddingNeighborCorrections {
       static_cast<std::ptrdiff_t>(col - first_slot()) * correction_count_;
   }
   int k_;
+  std::uint64_t vertices_;
   const int* correction_rows_ = nullptr;
   const int* correction_ids_ = nullptr;
   const double* correction_values_ = nullptr;

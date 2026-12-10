@@ -124,12 +124,21 @@ embedding_graph_corrections <- function(graph) {
     if (is.null(corrections)) return(NULL)
     repair <- graph[["neighbor_repair"]]
     validate_embedding_neighbor_repair_metadata(repair, graph$n_vertices)
-    if (is.null(repair) || repair$changed_rows != length(corrections$rows) ||
-        !is.integer(corrections$rows) || !is.integer(corrections$ids))
+    if (is.null(repair) || !is.list(corrections) ||
+        repair$changed_rows != length(corrections$rows) ||
+        !is.integer(corrections$rows) || !is.integer(corrections$ids) ||
+        !identical(ncol(corrections$ids), as.integer(repair$slots)))
         stop("Invalid embedding graph corrections.", call. = FALSE)
-    identity <- massive_checkpoint_input_files_identity(
-        repair$source_graph$paths)
-    if (!identical(identity, repair$source_graph)) stop(
+    source <- repair$source_graph
+    paths <- graph$indices_path
+    if (identical(graph$edge_value, "distance"))
+        paths <- c(paths, graph$values_path)
+    if (is.null(source) || !massive_checkpoint_same_paths(
+        paths, source$paths[seq_along(paths)])) stop(
+        "Embedding graph corrections do not match the KNN files.",
+        call. = FALSE)
+    identity <- massive_checkpoint_input_files_identity(source$paths)
+    if (!identical(identity, source)) stop(
         "The source KNN graph changed after duplicate correction.",
         call. = FALSE)
     corrections

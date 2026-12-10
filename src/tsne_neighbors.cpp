@@ -2542,19 +2542,8 @@ class ResidentTsneIds {
       input.read(reinterpret_cast<char*>(block),
         count * kTsneCompactDegree * sizeof(Id));
       if (!input) Rcpp::stop("Resident compact t-SNE read was incomplete.");
-      if constexpr (std::is_same_v<Id, std::uint32_t>) {
-        if (!corrections.empty()) {
-          const auto last = corrections.end();
-          for (auto row = corrections.first(first + 1); row != last &&
-               static_cast<std::uint64_t>(*row) <= first + count; ++row) {
-            const auto index = static_cast<std::uint64_t>(*row) - 1;
-            if (!tsne_compact_ids_valid(block +
-                (index - first) * kTsneCompactDegree, index, 1, rows))
-              Rcpp::stop("Invalid original t-SNE neighbor IDs before repair.");
-          }
-          corrections.apply_ids(block, first, count);
-        }
-      }
+      if constexpr (std::is_same_v<Id, std::uint32_t>)
+        corrections.apply_compact_ids(block, first, count);
       first += count;
       Rcpp::checkUserInterrupt();
     }

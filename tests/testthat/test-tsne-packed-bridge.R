@@ -85,6 +85,13 @@ test_that("packing saved corrections binds corrected IDs and build caps", {
         "disk budget")
     expect_error(massive_tsne_pack_corrected(graph, output, 12L, 1, "16MB"),
         "RAM budget")
+    invalid <- ids
+    invalid[30L, 12L] <- 12L
+    invalid_path <- file.path(work, "invalid.u32")
+    writeBin(as.integer(invalid), invalid_path, size = 4L, endian = "little")
+    expect_error(massive_tsne_pack_corrected_cpp(invalid_path, output, n,
+        12L, 16 * 1024^2, 16 * 1024^2, graph$neighbor_corrections),
+        "Invalid original t-SNE neighbor IDs")
     expect_false(any(file.exists(c(output, paste0(output, ".part")))))
     fixed <- massive_tsne_pack_corrected(graph, output, 12L, "16MB", "16MB")
     packed <- massive_tsne_packed_receipt(fixed)

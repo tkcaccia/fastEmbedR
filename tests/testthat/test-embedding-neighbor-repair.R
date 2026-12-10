@@ -235,6 +235,14 @@ test_that("sparse corrections match independently materialized graphs", {
         expect_identical(a, b)
         expect_true(any(a$from <= 34L & a$to > 34L & a$weight > 0))
     }
+    directed <- massive_umap_memberships(sparse, checkpoint = TRUE)
+    reference <- massive_umap_memberships(copied)
+    global <- function(graph, name) massive_umap_fuzzy_graph(
+        graph, file.path(root, name), sort_method = "global",
+        checkpoint = TRUE, memory_limit = "128MB")
+    expect_identical(
+        massive_read_graph_edges(global(directed, "global"), 1L, 100L),
+        massive_read_graph_edges(global(reference, "global-copy"), 1L, 100L))
     expect_identical(tools::md5sum(fixture$paths), before)
 })
 
@@ -254,6 +262,31 @@ test_that("automatic repair preserves a graph without distinct anchors", {
         class = "faissr_duplicate_repair_insufficient_anchors")
 })
 
+test_that("sparse corrections belong to the graph they were built from", {
+    skip_if_not(is.function(get0("faissr_duplicate_graph_repairs",
+        envir = asNamespace("faissR"), inherits = FALSE)))
+    root <- tempfile("neighbor-repair-binding-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    saved <- neighbor_repair_saved_fixture(root)
+    fixed <- repair_embedding_neighbors(saved$data, saved$graph, slots = 2L)
+    expect_identical(embedding_graph_corrections(fixed),
+        fixed$neighbor_corrections)
+    dir.create(file.path(root, "other"))
+    other <- neighbor_repair_saved_fixture(file.path(root, "other"),
+        duplicates = FALSE)$graph
+    other$neighbor_repair <- fixed$neighbor_repair
+    other$neighbor_corrections <- fixed$neighbor_corrections
+    expect_error(massive_read_graph_edges(other, 1L, 1L),
+        "corrections do not match")
+    direct <- massive_tsne_saved_direct_ids(other, 30)
+    expect_error(massive_read_graph_edges(direct, 1L, 1L),
+        "corrections do not match")
+    fixed$neighbor_repair$slots <- 1L
+    expect_error(embedding_graph_corrections(fixed),
+        "Invalid embedding graph corrections")
+})
+
 test_that("resident neighbors can use matching features on disk", {
     skip_if_not(is.function(get0("faissr_duplicate_graph_repairs",
         envir = asNamespace("faissR"), inherits = FALSE)))
@@ -270,4 +303,43 @@ test_that("resident neighbors can use matching features on disk", {
     expect_error(repair_embedding_neighbors(
         massive_matrix_rows(saved$data, 1L, 99L), fixture$nn),
         "matching feature matrix")
+})
+
+test_that("UMAP preserves corrections when adapting supplied neighbors", {
+    skip_if_not(is.function(get0("faissr_duplicate_graph_repairs",
+        envir = asNamespace("faissR"), inherits = FALSE)))
+    fixture <- neighbor_repair_fixture()
+    fixed <- repair_embedding_neighbors(fixture$data, fixture$nn,
+        slots = 2L, n.cores = 1L)
+    for (mode in c("fuzzy", "binary")) {
+        fit <- umap(fixture$data, nn = fixed, graph_mode = mode,
+            backend = "cpu", n.cores = 1L, keep_knn = TRUE)
+        expect_identical(fit$parameters$neighbor_repair, fixed$neighbor_repair)
+        expect_identical(fit$knn$neighbor_repair, fixed$neighbor_repair)
+        expect_identical(fit$knn$indices, fixed$indices)
+    }
+    narrowed <- validate_umap_supplied_knn(fixed, "cpu", 100L, 29L)
+    expect_equal(narrowed$neighbor_repair$slots, 1L)
+    expect_equal(narrowed$neighbor_repair$changed_rows, 34L)
+    expect_identical(narrowed$indices[, 29L], fixed$indices[, 29L])
+    trimmed <- validate_umap_supplied_knn(fixed, "cpu", 100L, 28L)
+    expect_null(trimmed$neighbor_repair)
+    expect_identical(trimmed$indices, fixture$nn$indices[, 1:28])
+})
+
+test_that("UMAP leaves unsupported supplied repair inputs usable", {
+    skip_if_not(is.function(get0("faissr_duplicate_graph_repairs",
+        envir = asNamespace("faissR"), inherits = FALSE)))
+    fixture <- neighbor_repair_fixture()
+    zero <- fixture$nn
+    zero$indices <- zero$indices - 1L
+    non_euclidean <- fixture$nn
+    attr(non_euclidean, "metric") <- "cosine"
+    for (input in list(zero, non_euclidean)) {
+        fit <- umap(fixture$data, nn = input, keep_knn = TRUE,
+            backend = "cpu", n.cores = 1L)
+        expect_identical(fit$knn$indices, input$indices)
+        expect_null(fit$parameters$neighbor_repair)
+        expect_true(all(is.finite(fit$layout)))
+    }
 })

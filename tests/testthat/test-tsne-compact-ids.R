@@ -113,6 +113,23 @@ test_that("direct t-SNE rejects a changed saved KNN graph", {
         "Graph changed since validation")
 })
 
+test_that("compact corrections cannot hide invalid original IDs", {
+    n <- 41L
+    k <- 30L
+    ids <- as.integer(outer(seq_len(k), seq_len(n) - 1L, "+") %% n + 1L)
+    ids[k] <- 1L
+    path <- tempfile(fileext = ".u32")
+    on.exit(unlink(path))
+    writeBin(ids, path, size = 4L, endian = "little")
+    patch <- list(rows = 1L, ids = matrix(32L), distances = matrix(1))
+    expect_error(massive_read_compact_tsne_edges_cpp(path, n, 1, 1L,
+        4096, patch), "Invalid original t-SNE neighbor IDs")
+    ids[k] <- 31L
+    writeBin(ids, path, size = 4L, endian = "little")
+    edges <- massive_read_compact_tsne_edges_cpp(path, n, 1, 1L, 4096, patch)
+    expect_equal(edges$to[k], 32)
+})
+
 test_that("CUDA direct IDs match weighted t-SNE for full entropy", {
     skip_if_not(embedding_cuda_available_cpp())
     check_compact_tsne_ids("cuda")
