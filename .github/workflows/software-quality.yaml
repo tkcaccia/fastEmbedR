@@ -23,7 +23,7 @@ jobs:
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:
           extra-packages: |
-            github::tkcaccia/faissR@25b55bc08f7070ba435e1a76ea3296cdd39b9a3c
+            github::tkcaccia/faissR@57f5dccfcbb174be611ac115f4c2c463d661df8a
             any::covr
             any::testthat
           needs: coverage

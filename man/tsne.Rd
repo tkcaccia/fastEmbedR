@@ -95,8 +95,8 @@ source, reference, neighbor count, and backend must match.}
 \item{backend}{Execution backend: \code{"cpu"}, \code{"cuda"}, or \code{"metal"}. CPU KNN
 uses faissR Flat exact search below 5,000 rows, FAISS HNSW for larger
 Euclidean searches, and faissR HNSW for other supported metrics.
-For Metal and CUDA, faissR selects native Flat or IVF-Flat as described
-in \code{\link[=precompute_knn]{precompute_knn()}}. Resident CUDA fits can request multiple devices.
+For Metal and CUDA, faissR selects an eligible search method as
+described in \code{\link[=precompute_knn]{precompute_knn()}}. Resident CUDA fits can request devices.
 Unsupported GPU requests raise an error.
 One-call file-backed Metal t-SNE prepares neighbors with
 faissR's native Metal search. The pipeline records that stage.
@@ -142,11 +142,11 @@ Other methods fail explicitly. GPU FFT requires compiled native symbols.}
 \item{record_costs}{If \code{TRUE}, compute diagnostic KL/cost traces.
 CUDA and three-dimensional Metal fits reject this option explicitly.}
 
-\item{auto_config}{If \code{TRUE}, choose missing t-SNE settings with a native
-C++ opt-SNE-inspired policy. The policy uses \code{n / early_exaggeration} for
-\code{"auto"} learning rate, chooses missing iteration limits, and enables
-KLD-based early stopping on small CPU runs where the monitor is not
-prohibitively expensive. Explicit user-supplied values are respected.}
+\item{auto_config}{If \code{TRUE}, use the native policy for missing
+perplexity and iteration values. The default schedule runs 250
+early-exaggeration and 500 normal iterations. With \code{"auto"}, the
+opt-SNE-inspired learning rate is \code{n / 12} for this policy. Explicit
+iteration counts and numeric learning rates take precedence.}
 
 \item{landmarks}{\code{FALSE} (the default) embeds all observations. A fraction
 in \verb{(0, 1)}, a positive landmark count, or explicit row indices enables
@@ -272,15 +272,15 @@ t-SNE methods and provides independent CPU, Metal, and CUDA kernels.
 The t-SNE API exposes the principal
 scientifically consequential optimizer controls: perplexity,
 initialization, iteration counts, early and normal exaggeration,
-learning rate, momentum, and clipping. FFT repulsion is fixed. Setting
-\code{auto_config = FALSE} disables automatic iteration and stopping choices;
-explicit values always override automatic values. The matrix-input function
-deliberately does not expose a nearest-neighbor index type or tuning
-parameters: it uses the backend router with the requested recall tier.
+learning rate, momentum, and clipping. FFT repulsion is fixed.
+Both phases run for their resolved iteration counts. The matrix-input
+function delegates index and tuning choices to faissR, using the
+requested recall tier.
 Supply an externally generated KNN object to \code{\link[=tsne_knn]{tsne_knn()}} when search
 policy must be controlled independently. The resolved settings are in
 \code{fit$parameters}. Affinities default to compact support with
-\code{k = ceiling(perplexity)} non-self neighbors. For Euclidean fits with
+\code{k = ceiling(perplexity)} non-self neighbors. At equal integer perplexity
+and support the conditional weights are uniform. For Euclidean fits with
 \code{k = perplexity}, matching input features, and a host graph, rows whose
 neighbors are all exact duplicates can get two distinct neighbors.
 The fit records any applied correction in \code{parameters$neighbor_repair}.

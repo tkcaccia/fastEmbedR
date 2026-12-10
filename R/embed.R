@@ -798,11 +798,11 @@ validate_pca_request <- function(ncomp, tsne_init, n.cores) {
 #' scores/loadings also remain float32. The API intentionally has no
 #' decomposition method menu and does not call Python. Explicit unavailable GPU
 #' requests fail instead of being reported as GPU work.
-#' For difficult low-rank CPU rSVD fits, compare loading subspaces across
-#' seeds or with a centered reference on the same input. The smallest
-#' singular value of the cross-product of two orthonormal loading bases
-#' measures their least-aligned direction. If agreement is poor, refit with
-#' `power_iterations = 3L` and reassess. Extra iterations add matrix passes.
+#' For difficult CPU rSVD fits, compare loading subspaces across seeds
+#' or with a centered reference on the same input. The smallest singular
+#' value of the cross-product of two orthonormal loading bases measures
+#' their least-aligned direction. If agreement is poor, increase
+#' `power_iterations` and reassess. Extra iterations add matrix passes.
 #'
 #' @param x Numeric matrix/data frame, `float::float32` matrix, or
 #'   [massive_matrix()] file descriptor with observations in rows.
@@ -811,9 +811,10 @@ validate_pca_request <- function(ncomp, tsne_init, n.cores) {
 #'   In out-of-core mode, supply a matching [massive_matrix()] descriptor;
 #'   projected scores are written beside `output` as `.test.f32`.
 #'   Projected coordinates are returned in `scores_test`.
-#' @param center If `TRUE`, mean-center columns before decomposition.
-#' @param scale If `TRUE`, scale centered columns to unit sample standard
-#'   deviation before decomposition.
+#' @param center Logical scalar. If `TRUE`, mean-center columns before
+#'   decomposition.
+#' @param scale Logical scalar. If `TRUE`, scale centered columns to unit
+#'   sample standard deviation before decomposition.
 #' @param backend PCA backend: `"cpu"`, `"cuda"`, or `"metal"`.
 #' @param n.cores Positive integer CPU worker limit. Small stages use fewer
 #'   workers automatically. BLAS and native preprocessing use this limit in
@@ -872,10 +873,12 @@ validate_pca_request <- function(ncomp, tsne_init, n.cores) {
 #'   on the requested devices.
 #'   The route is recorded in `projection_backend`.
 #' @param power_iterations Nonnegative integer number of power iterations
-#'   for full resident CPU rSVD. `NULL` uses the default for the fitted rank.
-#'   Covariance, file-backed, landmark, and GPU fits require `NULL`. The
-#'   returned `power` gives the effective count, which is zero when the
-#'   sketch already spans the full dimension.
+#'   for full resident CPU rSVD. With `NULL`, a fitted rank of 20 or less
+#'   uses three iterations for inputs with at least five million matrix
+#'   entries and one iteration for smaller inputs. Higher ranks use two
+#'   iterations. Covariance, file-backed, landmark, and GPU fits require
+#'   `NULL`. The returned `power` gives the effective count, which is zero
+#'   when the sketch already spans the full dimension.
 #' @return A `fastEmbedR_pca` list with `scores`, `loadings`,
 #'   `singular_values`, centering/scaling vectors, backend metadata, and
 #'   decomposition metadata. When `tsne_init = TRUE`, the list also
@@ -902,6 +905,11 @@ pca <- function(x, ncomp = 2L, xtest = NULL, center = TRUE,
         chunk_rows = NULL, memory_limit = "available", checkpoint = FALSE,
         resume = FALSE, devices = NULL, landmarks = FALSE, storage = NULL,
         power_iterations = NULL) {
+    if (!is.logical(center) || !is.logical(scale) ||
+        length(center) != 1L || length(scale) != 1L ||
+        is.na(center) || is.na(scale)) {
+        stop("`center` and `scale` must be TRUE or FALSE.", call. = FALSE)
+    }
     automatic <- missing(massive)
     memory_missing <- missing(memory_limit)
     x <- fastembedr_pca_resident_data(x, storage, memory_limit,
@@ -947,7 +955,8 @@ fastembedr_rsvd_tuning <- function(n, p, rank, backend) {
             if (rank <= 20L) 1L else 2L
     } else {
         oversample <- 20L
-        power <- if (rank <= 20L) 1L else 2L
+        power <- if (rank <= 20L && large_input) 3L else
+            if (rank <= 20L) 1L else 2L
     }
     if (identical(backend, "metal")) {
         sketch <- min(n - 1, p)

@@ -476,7 +476,8 @@ graph_cluster_input_controls <- function(graph, landmarks, k,
 #' `graph_cluster()` clusters a matrix, compact graph, or file-backed input
 #' with a native
 #' multilevel Louvain implementation, a Leiden local-move/refine/aggregate
-#' implementation. Louvain and Leiden have CPU, CUDA, and Metal
+#' implementation. The Leiden refinement selects eligible merges greedily.
+#' Louvain and Leiden have CPU, CUDA, and Metal
 #' implementations. No Python,
 #' `igraph`, cuGraph, or external clustering function is called at run time.
 #'
@@ -618,9 +619,6 @@ graph_cluster_input_controls <- function(graph, landmarks, k,
 #'
 #' Traag VA, Waltman L, van Eck NJ. From Louvain to Leiden: guaranteeing
 #' well-connected communities. Sci Rep. 2019;9:5233.
-#'
-#' Pons P, Latapy M. Computing communities in large networks using random
-#' walks. J Graph Algorithms Appl. 2006;10:191-218.
 #'
 #' Wolf FA et al. PAGA: graph abstraction reconciles clustering with
 #' trajectory inference through a topology preserving map of single cells.

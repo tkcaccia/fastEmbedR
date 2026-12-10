@@ -109,16 +109,13 @@ clustering-result readers. The same call returns a matrix for matrix
 sources, an integer label vector for full-graph clustering, or membership
 and confidence for landmark clustering.
 
-The one-call functions and `precompute_knn()` intentionally hide the KNN
-algorithm choice. Their `backend` accepts only `"cpu"`, `"metal"`, or
-`"cuda"`. CPU KNN uses faissR Flat exact search below 5,000 observations and
-compiled faissR HNSW for larger searches across supported metrics. Metal uses native exact/IVF-Flat;
-CUDA uses RAPIDS cuVS
-exact or IVF-Flat search and keeps its output resident on the device. A CUDA
-KNN object should therefore be reused with a CUDA embedding
-backend. A host KNN result from another tool may still be
-supplied as a plain list containing `indices` and `distances`; fastEmbedR never
-calls that tool itself.
+The one-call functions and `precompute_knn()` delegate search to faissR.
+The selector uses the backend, matrix shape, metric, recall tier, and
+eligible storage routes. A resident CUDA KNN object holding device
+buffers can be reused by a CUDA embedding. Host KNN results from
+other tools can be supplied as a list of `indices` and `distances`.
+A target recall tier is a tuning input. Use independent
+exact-reference queries to measure recall.
 
 ## Distance Metrics
 
@@ -173,15 +170,14 @@ count. The current release selects and records the remaining optimizer policy:
 | initialization | reusable | package-native graph initialization; use `umap_init()` to compute and reuse it |
 | update mode | internal | backend-native asynchronous/atomic schedule; no synchronous GPU mode |
 
-These settings materially affect compactness, optimization effort, and the
-attraction/repulsion balance. They are fixed to keep one release policy and
-one validated update schedule aligned across CPU, Metal, and CUDA; they are not
-claimed to be universally optimal for every scientific question.
+These settings affect compactness, optimization effort, and the
+attraction/repulsion balance. The table describes the resident host-distance
+policy. Prepared and device-resident routes record the settings they use.
 
-The one-call nearest-neighbor router also hides index parameters. It targets
-recall 0.99 and chooses the validated CPU, Metal, or CUDA route. To control the
-search independently, provide an external KNN object to `umap_knn()` or
-`tsne_knn()`.
+The public `target_recall` argument selects a faissR tuning tier of 0.90,
+0.95, or 0.99. The default is 0.99. Compare observed recall only on audited
+rows. Pass supplied neighbors to `umap_knn()` or `tsne_knn()` to control
+the search independently.
 
 Resolved choices are not hidden from results:
 
@@ -623,18 +619,13 @@ and stage-specific controls.
 
 ## Automatic Parameters
 
-`tsne()` and `tsne_knn()` use `auto_config = TRUE` by default. Missing
-t-SNE settings are resolved in native C++ using the opt-SNE strategy:
-
-- `"auto"` learning rate becomes `n / early_exaggeration`.
-- Early exaggeration can stop at the local maximum of KLD relative change.
-- The normal phase can stop when KLD improvement drops below the opt-SNE
-  threshold.
-
-The KLD monitor is enabled only where it is computationally honest: small CPU
-FFT runs. Large FFT and GPU runs keep opt-SNE's learning-rate/default-limit
-policy but do not perform a hidden CPU O(n^2) KLD poll or report it as GPU
-work.
+`tsne()` and `tsne_knn()` use `auto_config = TRUE` by default. Under this
+policy, missing iteration counts resolve to 250 early-exaggeration and
+500 normal iterations, with an opt-SNE-inspired automatic learning rate
+of `n / 12`. Both phases run for their resolved lengths. Explicit counts
+and numeric learning rates take precedence. Compact support defaults to
+`ceiling(perplexity)`. Matching integer perplexity and support gives
+uniform conditional weights.
 
 `umap()` and `umap_knn()` also choose internal defaults from the supplied KNN
 distance profile in C++. This keeps the public API small while preserving the

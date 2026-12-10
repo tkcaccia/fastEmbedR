@@ -102,11 +102,11 @@ Other methods fail explicitly. GPU FFT requires compiled native symbols.}
 \item{record_costs}{If \code{TRUE}, compute diagnostic KL/cost traces.
 CUDA and three-dimensional Metal fits reject this option explicitly.}
 
-\item{auto_config}{If \code{TRUE}, choose missing t-SNE settings with a native
-C++ opt-SNE-inspired policy. The policy uses \code{n / early_exaggeration} for
-\code{"auto"} learning rate, chooses missing iteration limits, and enables
-KLD-based early stopping on small CPU runs where the monitor is not
-prohibitively expensive. Explicit user-supplied values are respected.}
+\item{auto_config}{If \code{TRUE}, use the native policy for missing
+perplexity and iteration values. The default schedule runs 250
+early-exaggeration and 500 normal iterations. With \code{"auto"}, the
+opt-SNE-inspired learning rate is \code{n / 12} for this policy. Explicit
+iteration counts and numeric learning rates take precedence.}
 
 \item{devices}{Optional distinct CUDA device indices for one resident
 2D or 3D fit with NCCL. KNN affinities remain in host RAM.}

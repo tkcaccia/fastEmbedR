@@ -13,37 +13,38 @@
 [Benchmark repository](https://github.com/tkcaccia/fastEmbedR-extra)
 
 `fastEmbedR` is a native R/C++ package for fast dimensionality reduction from
-nearest-neighbor graphs. Its UMAP implementation is deliberately opinionated:
-it provides one recorded optimizer policy validated across CPU, Metal, and
-CUDA, rather than a drop-in interface for arbitrary UMAP parameter sweeps. Its
-primary contributions are:
+nearest-neighbor graphs. UMAP records the optimizer policy and the actual
+execution route. Benchmark evidence is specific to its package revision,
+backend, input, and settings. The package provides:
 
 - UMAP from KNN input;
 - interpolation-based t-SNE from KNN input;
 - native CPU, Apple Metal, and CUDA embedding backends where available;
 - float32 input/output support with float32 native optimizer buffers;
-- explicit backend reporting, with no silent CPU fallback labelled as GPU;
-- faissR CPU Flat and HNSW KNN; faissR supplies Apple Metal
-  exact/IVF-Flat KNN for one-call embeddings;
-- GPU-resident CUDA exact and IVF-Flat KNN through faissR.
+- explicit backend and stage reporting;
+- faissR neighbor search on CPU, Metal, and CUDA. Eligible GPU workflows
+  can use Flat, IVF-Flat, or CAGRA.
 
-Resident 2D Metal UMAP currently uses one CPU thread for the first half of
-its optimizer epochs, followed by the native Metal optimizer. The fit records
-both stage lengths. Resident 3D Metal UMAP runs its optimizer entirely on
-Metal. File-backed Metal UMAP follows a separate route: a native Metal
-snapshot optimizer followed by 25 ordered CPU epochs in 2D or 50 in 3D.
-The fit reports both stages and their times.
+Metal UMAP chooses its optimizer based on the dimension, graph, and storage
+route. Ordinary resident 2D CSR fits can use an ordered CPU warm stage.
+Compact resident 2D and wide graph fits use native Metal optimizers.
+File-backed fits can use compact Metal graph handling or a streamed
+Metal path with ordered CPU finishing. Inspect the stage metadata for
+the route taken by a given fit.
 
 The t-SNE implementation combines sparse perplexity affinities, two-phase
 optimization, interpolation/FFT repulsion, and fixed-reference transformation
-in native CPU, Metal, and CUDA kernels. The production default uses compact
-affinity support with `ceiling(perplexity)` non-self candidate neighbors.
+in native CPU, Metal, and CUDA kernels. The default schedule is 250
+early-exaggeration and 500 normal iterations. Compact affinity support uses
+`ceiling(perplexity)` non-self candidate neighbors by default. When support
+and perplexity are equal, the conditional weights are uniform.
 
 Publication benchmark scripts, dataset manifests, HPC launchers, and data
 acquisition instructions are maintained separately in
 [`tkcaccia/fastEmbedR-extra`](https://github.com/tkcaccia/fastEmbedR-extra).
-The package repository does not distribute benchmark datasets or manuscript
-files.
+See the [manuscript and supplement][manuscript] and the
+[replication index][replication] in the companion repository. The archive
+requires repository access.
 
 Hardware evidence is reported at three distinct levels: full benchmark
 validation, strict real-device smoke/correctness testing, and build-level
@@ -84,15 +85,11 @@ fuzzy graph; full-data t-SNE uses PCA. Prepared file-backed graphs can be
 reused, and their matching checkpoints support recovery. A prepared resident
 UMAP graph starts a new fit; it does not resume an interrupted optimizer.
 
-For the one-call functions `tsne()` and `umap()`, the embedding backend is
-deliberately limited to `backend = "cpu"`, `"metal"`, or `"cuda"`. Internal
-CPU one-call embeddings use faissR Flat below 5,000 observations and HNSW
-otherwise. The native faissR selector chooses Flat or IVF-Flat for CUDA
-and Metal using the input shape, neighbor count, recall tier, and backend
-limits. The default 0.99 tier selects Flat for GPU inputs with at least
-500,000 rows and 256 columns. The 1,024-feature ImageNet input selects Flat
-at every supported tier. Single-GPU file-backed Flat reuses each reference
-shard across query batches. An unavailable GPU backend raises an error.
+The faissR method selector accounts for backend, input shape, metric,
+neighbor count, requested recall tier, and the eligible storage routes.
+The recall tier is a tuning target. Measured recall requires an audit over
+specified queries. Reusable KNN results carry their method and selection
+provenance. An unavailable backend raises an error.
 
 ## Quick Start
 
@@ -107,7 +104,7 @@ y_tsne <- fastEmbedR::tsne(
   x,
   perplexity = 10,
   backend = "cpu",
-  n.cores = 4,
+  n.cores = 2,
   seed = 1
 )
 
@@ -115,7 +112,7 @@ y_umap <- fastEmbedR::umap(
   x,
   n_neighbors = 15,
   backend = "cpu",
-  n.cores = 4,
+  n.cores = 2,
   seed = 1
 )
 
@@ -124,7 +121,7 @@ plot(y_umap, pch = 21, bg = labels)
 
 # Precompute once and reuse the identical neighbors.
 knn <- fastEmbedR::precompute_knn(
-  x, k = 15, backend = "cpu", n.cores = 4
+  x, k = 15, backend = "cpu", n.cores = 2
 )
 y_from_knn <- fastEmbedR::umap(knn, backend = "cpu", seed = 1)
 ```
@@ -133,20 +130,19 @@ Set session defaults with base R options when several calls should use the
 same backend and CPU limit. Explicit function arguments still take precedence.
 
 ```r
-old_options <- options(backend = "cpu", n.cores = 4L)
+old_options <- options(backend = "cpu", n.cores = 2L)
 fit <- fastEmbedR::umap(x)
 options(old_options)
 ```
 
 `umap()` and `umap_knn()` use the standard fuzzy UMAP graph by default. Set
 `graph_mode = "binary"` only for the explicit adjacency-only sensitivity mode.
-The public UMAP API exposes `n_neighbors`, metric, graph mode, preprocessing,
-backend, seed, output dimension, and CPU thread count. Epochs, `min_dist`,
-spread, learning rate, repulsion strength, negative-sample rate, KNN index
-tuning, and optimizer mode follow the package policy and are recorded in
-`fit$parameters`; they are not public sweep arguments. Users whose analysis
-depends on varying those controls should use a general-purpose implementation
-such as `uwot` or `umap-learn`.
+The public UMAP API exposes neighborhood size, metric, graph mode,
+preprocessing, backend, seed, output dimension, and CPU workers. The
+optimizer policy resolves epochs, `min_dist`, learning rate, initialization
+scale, and other settings. The returned parameters record those values.
+Use [the API guide][api] for the route-specific initialization and
+checkpoint controls.
 
 When a one-call function receives a `float::float32` matrix, its returned
 `layout` remains float32 to reduce host memory. Plot the embedding object
@@ -222,7 +218,7 @@ before installing the packages.
 
 ```r
 install.packages("remotes")
-remotes::install_github("tkcaccia/faissR@25b55bc08f7070ba435e1a76ea3296cdd39b9a3c")
+remotes::install_github("tkcaccia/faissR@57f5dccfcbb174be611ac115f4c2c463d661df8a")
 remotes::install_github("tkcaccia/fastEmbedR")
 ```
 
@@ -284,3 +280,7 @@ mapped to both package and upstream source files.
   https://github.com/tkcaccia/fastEmbedR/blob/main/inst/COPYRIGHTS
 [third-party]:
   https://github.com/tkcaccia/fastEmbedR/blob/main/inst/THIRD_PARTY_DEPENDENCIES.json
+[manuscript]:
+  https://github.com/tkcaccia/fastEmbedR-extra/tree/main/manuscript/jss/outputs
+[replication]:
+  https://github.com/tkcaccia/fastEmbedR-extra/tree/main/manuscript/jss/replication

@@ -387,12 +387,10 @@ run_precompute_knn <- function(x, k, metric, policy, n_threads,
 #' For resident inputs, CPU uses Flat below 5,000 observations and
 #' HNSW for larger inputs. Euclidean HNSW checks a full-reference pilot.
 #' Cosine and correlation use shape-based HNSW tuning and report recall as
-#' unaudited. CUDA and Metal choose between Flat and IVF-Flat according to
-#' the input shape, search effort, and backend limits. The policy uses `k`
-#' and `target_recall` where they affect the available search. For GPU
-#' inputs with at least 500,000 rows and 256 columns, a target of 0.99
-#' selects Flat. Inputs with at least 500,000 rows and 1,024 columns select
-#' Flat at all three tiers.
+#' unaudited. For CUDA and Metal, faissR selects an eligible Flat, IVF-Flat,
+#' or CAGRA route using the input shape, metric, `k`, requested recall tier,
+#' storage route, and capacity. Inspect `knn_selection` for the selected
+#' method and its rationale.
 #'
 #' Approximate search uses the requested tier to tune search effort. Pilot
 #' and sampled recall refer to the rows checked. Exact routes report exact
@@ -405,9 +403,10 @@ run_precompute_knn <- function(x, k, metric, policy, n_threads,
 #' Flat holds one reference shard at a time and reuses it across query
 #' batches. Metal IVF requires a passing capacity check and checkpointing to
 #' be off. A failed IVF pilot raises an error. File-backed KNN supports
-#' Euclidean distance. The
-#' result is a `fastEmbedR_massive_graph` descriptor; construct UMAP fuzzy
-#' weights or t-SNE affinities from it before full-graph fitting.
+#' Euclidean distance. The result is a `fastEmbedR_massive_graph`
+#' descriptor. Prepare UMAP fuzzy weights or weighted t-SNE affinities
+#' for reuse. Eligible rank-30 t-SNE routes also accept the saved IDs
+#' directly at perplexity 30.
 #'
 #' Resident CUDA Flat and IVF results stay on the device when `devices` is
 #' omitted and can be passed directly to [umap_knn()] or [tsne_knn()] with

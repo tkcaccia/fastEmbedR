@@ -71,7 +71,7 @@ reproducible script:
 fit_cpu <- fastEmbedR::umap(
     x,
     backend = "cpu",
-    n.cores = 4,
+    n.cores = 2,
     seed = 4
 )
 
@@ -79,7 +79,7 @@ tsne_cpu <- fastEmbedR::tsne(
     x,
     perplexity = 10,
     backend = "cpu",
-    n.cores = 4,
+    n.cores = 2,
     seed = 4
 )
 
@@ -103,7 +103,7 @@ For an interactive session, set defaults once and omit `backend` and
 `n.cores` from later calls:
 
 ```r
-old_options <- options(backend = "cpu", n.cores = 4L)
+old_options <- options(backend = "cpu", n.cores = 2L)
 
 u <- fastEmbedR::umap(x)
 t <- fastEmbedR::tsne(x, perplexity = 10)
@@ -238,23 +238,25 @@ fit_tsne$parameters[c(
 The two embedding functions deliberately expose different levels of control.
 t-SNE exposes perplexity/support, initialization, iteration counts, early
 and normal exaggeration, learning rate, and momentum. Repulsion uses FFT for
-both 2D and 3D output. Set `auto_config = FALSE` when automatic
-iteration or stopping choices are not appropriate.
+both 2D and 3D output. The default schedule uses 250 early-exaggeration
+and 500 normal iterations. The default automatic learning rate uses the
+opt-SNE-inspired `n / 12` rule. Both phases run in full.
 
-UMAP is an opinionated high-throughput implementation, not a general-purpose
-hyperparameter interface. Users select
-`n_neighbors`, metric, graph mode, preprocessing, backend, seed, and CPU thread
-count. The release policy selects the remaining values and records them in
-`fit$parameters`: 500 epochs below 10,000 observations and 200 for larger
-ordinary profiles (at least 300 for high-variability profiles), five negative
-samples, spread 1, repulsion strength 1, `min_dist` 0.01 or 0.1 under the
-wide-shell rule, and learning rate 1 or 1.25 under the same rule.
+UMAP users select `n_neighbors`, metric, graph mode, preprocessing,
+backend, seed, and CPU thread count. The ordinary optimizer defaults to
+500 epochs below 10,000 observations and 200 at or above that size.
+Its base configuration uses five negative samples, spread 1, repulsion
+strength 1, `min_dist = 0.01`, and learning rate 1. Where a resident fit
+has host neighbor distances available, its distance-profile policy may
+adjust epochs, minimum distance, learning rate, and initial scale.
+Inspect the effective settings in `fit$parameters`.
 
-`umap_init()` makes package-native initialization reusable, but `umap()` does
-not accept arbitrary initial coordinates. The nearest-neighbor router targets
-recall 0.99 and intentionally hides index tuning; supply an external KNN object
-when search policy must be controlled independently. Fixed seeds do not ensure
-bitwise Metal or CUDA identity because atomic update order can differ.
+`umap_init()` makes the package's resident initialization reusable. The
+prepared file-backed workflow also accepts starting coordinates through
+`init`. For matrix-input KNN, `target_recall` selects a tuning tier of
+0.90, 0.95, or 0.99. Provide an external KNN object to control search
+independently. Atomic update order can vary on Metal and CUDA even with
+a fixed seed.
 
 These settings affect cluster compactness, convergence effort, and the balance
 between attractive and repulsive updates. Fixing them keeps one tested policy
@@ -795,10 +797,12 @@ faster because every retained edge receives the maximum sampling frequency.
 ## Interpolation-based t-SNE implementation
 
 The affinity definition and Kullback--Leibler objective follow van der Maaten
-and Hinton. Interpolation-based repulsion follows FIt-SNE, while the automatic
-two-phase optimization policy is informed by opt-SNE and related t-SNE
-implementations. The compact policy uses `ceiling(perplexity)` non-self
-affinity candidates.
+and Hinton. Interpolation-based repulsion follows FIt-SNE, and the
+automatic learning rate is informed by opt-SNE. The compact policy uses
+`ceiling(perplexity)` non-self candidates. Matching integer perplexity
+and support yields uniform conditional weights, as in the equal-weight
+setting studied by Böhm et al. Wider support retains distance-dependent
+weights.
 
 CPU uses a retained FFT-grid workspace, Metal uses package-native scatter,
 transform, gather, attraction, and optimizer kernels, and CUDA combines native
@@ -810,11 +814,10 @@ procedure and keeps the fitted reference coordinates unchanged.
 ## Graph clustering and landmarking
 
 `knn_graph()` builds weighted sparse graphs using shared-neighbor, inverse-
-distance, or binary edges. `graph_cluster()` provides native Louvain, Leiden,
-implementations. Louvain and Leiden have CPU, Metal, and
-CUDA routes. The implementations are
-tested against `igraph` on matched weighted graphs, but `igraph` is not a
-runtime dependency.
+distance, or binary edges. `graph_cluster()` provides native Louvain and
+Leiden on CPU, Metal, and CUDA. The Leiden refinement selects admissible
+merges greedily. The original algorithm uses randomized selection.
+The package compares outputs with `igraph` on matched weighted graphs.
 
 Landmark workflows separate selection, reference embedding, projection KNN,
 local correction, and optional fixed-reference refinement. They are explicit
@@ -879,8 +882,8 @@ Before publishing an embedding analysis:
     communities in large networks. J Stat Mech 2008;2008:P10008.
 11. Traag VA, Waltman L, van Eck NJ. From Louvain to Leiden: guaranteeing
     well-connected communities. Sci Rep 2019;9:5233.
-12. Pons P, Latapy M. Computing communities in large networks using random
-    walks. J Graph Algorithms Appl 2006;10:191-218.
+12. Böhm JN, Berens P, Kobak D. Attraction-repulsion spectrum in neighbor
+    embeddings. J Mach Learn Res 2022;23(95):1-32.
 
 ```{r session-info}
 sessionInfo()

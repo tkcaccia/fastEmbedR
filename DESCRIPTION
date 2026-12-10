@@ -13,12 +13,9 @@ Copyright: See inst/COPYRIGHTS and inst/NOTICE for source-level ownership,
     adapted components, and optional linked dependencies.
 Description: Native UMAP and interpolation-based t-SNE embeddings, PCA, and
     Louvain and Leiden graph clustering for data matrices or
-    precomputed nearest-neighbor graphs. One-call workflows use native CPU
-    exact or FAISS HNSW search and faissR's native Apple Metal exact or
-    IVF-Flat search. One-call CUDA UMAP and t-SNE matrix KNN use faissR's
-    FAISS GPU provider, including private multi-GPU routes. Reusable
-    precomputed CUDA KNN also uses faissR's native FAISS GPU provider.
-    Preprocessing, graph or affinity
+    precomputed nearest-neighbor graphs. The 'faissR' package selects
+    and runs nearest-neighbor search for CPU, Apple Metal, and CUDA
+    workflows. Preprocessing, graph or affinity
     construction, fixed-reference transforms, and optimizers report their
     CPU, Metal, or CUDA execution backend. Experimental landmark and
     file-backed routes address larger inputs with method-specific backend

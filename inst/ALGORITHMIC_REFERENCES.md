@@ -10,8 +10,6 @@ permissively licensed project.
   communities in large networks. J Stat Mech. 2008;2008:P10008.
 - Traag VA, Waltman L, van Eck NJ. From Louvain to Leiden: guaranteeing
   well-connected communities. Sci Rep. 2019;9:5233.
-- Pons P, Latapy M. Computing communities in large networks using random
-  walks. J Graph Algorithms Appl. 2006;10:191-218.
 - NetworKit repository: <https://github.com/networkit/networkit>, commit
   `7b74f6af90bc0865c6c0937a206df63df331b712`
 - NetworKit license: MIT

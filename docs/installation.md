@@ -11,17 +11,14 @@
 
 A CPU build needs R 4.6 or later, Rcpp, faissR (including its FAISS
 dependency), and the C++17 toolchain configured for that R installation.
-It does not need CUDA or cuVS. In-memory CPU exact searches use faissR Flat;
-larger Euclidean searches call its compiled HNSW interface. Cosine and
-correlation HNSW remain package-native.
+This build uses faissR Flat and HNSW for resident CPU neighbor search.
 
 Install faissR first, following its
 [installation guide](https://github.com/tkcaccia/faissR/blob/main/docs/installation.md).
 The development checks use
-[`25b55bc`](https://github.com/tkcaccia/faissR/commit/25b55bc08f7070ba435e1a76ea3296cdd39b9a3c),
-which provides the private C++ selector and file-backed Flat interfaces.
-Use this revision for a matched development installation even when an
-older build has the same package version.
+[`57f5dcc`](https://github.com/tkcaccia/faissR/commit/57f5dccfcbb174be611ac115f4c2c463d661df8a).
+For a matched installation, use the revision recorded in the analysis
+manifest.
 
 The required faissR release must be available in the Bioconductor software
 repository or CRAN before submitting fastEmbedR to CRAN. A Bioconductor

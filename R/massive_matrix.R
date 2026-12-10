@@ -15,6 +15,15 @@
 #' @param format One of `"f32"` or `"fbin"`; inferred from the suffix.
 #' @param access `"stream"` or `"mmap"` for file sources.
 #' @return A lightweight `fastEmbedR_massive_matrix` descriptor.
+#' @examples
+#' local({
+#'     x <- matrix(as.double(1:12), nrow = 4L, byrow = TRUE)
+#'     path <- tempfile(fileext = ".f32")
+#'     on.exit(unlink(path))
+#'     writeBin(as.double(t(x)), path, size = 4L, endian = "little")
+#'     source <- massive_matrix(path, nrow = 4L, ncol = 3L)
+#'     massive_read_rows(source, first = 1L, n = 2L)
+#' })
 #' @export
 massive_matrix <- function(x, nrow = NULL, ncol = NULL,
                             format = NULL,

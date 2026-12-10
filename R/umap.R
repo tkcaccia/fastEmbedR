@@ -30,7 +30,7 @@
 #' @param backend Execution backend: `"cpu"`, `"cuda"`, or `"metal"`. CPU KNN
 #'   uses faissR Flat exact search below 5,000 rows, FAISS HNSW for larger
 #'   Euclidean searches, and faissR HNSW for other supported metrics.
-#'   For Metal and CUDA, faissR selects native Flat or IVF-Flat as described
+#'   For Metal and CUDA, faissR selects an eligible search method as described
 #'   in [precompute_knn()]. Resident CUDA fits can request multiple devices.
 #'   Resident 2D Metal fits with at least 100,000 rows and integer CSR
 #'   offsets optimize a compact edge list on Metal for all epochs.
@@ -74,11 +74,16 @@
 #' update mode are selected internally. The resolved values and rule names are
 #' stored in `fit$parameters`.
 #'
-#' The default policy uses 500 epochs below 10,000 observations and 200 epochs
-#' for larger inputs, increasing to 300 for high-variability distance profiles;
-#' five negative samples, spread 1, and repulsion strength 1 are fixed. Minimum
-#' distance is normally 0.01 and becomes 0.1 only under the documented
-#' wide-shell profile; learning rate is correspondingly 1 or 1.25. Use
+#' The resident host-distance policy uses 500 epochs below 10,000 rows and
+#' 200 for larger inputs. In the large-input wide-shell profile, a distance
+#' coefficient of variation of at least 1 and a median rank-distance ratio
+#' of at least 1.25 select minimum distance 0.1, learning rate 1.25, and
+#' initialization scale 5. The ratio uses ranks up to 50 and 15, bounded by
+#' the available neighbors. Other large profiles with a coefficient of
+#' variation of at least 0.60 use 300 epochs. The base settings are minimum
+#' distance 0.01 and learning rate 1. Five negative samples, spread 1, and
+#' repulsion strength 1 are fixed. Other routes record their effective
+#' policies and any supplied initialization. Use
 #' [umap_init()] to precompute and reuse package-native initial coordinates,
 #' or [umap_knn()] to supply an externally controlled KNN graph. These controls
 #' are scientifically consequential; fixing them is a scope
@@ -370,8 +375,8 @@ umap_input_storage <- function(data, landmarks, massive, automatic,
 #'   or `"out_of_core_graph"`. When omitted, a prepared file-backed graph
 #'   selects full-graph mode; a file-backed matrix selects a full fit unless
 #'   landmarks are supplied. A file-backed graph fit needs file-backed `init`.
-#'   Build the graph with [massive_umap_fuzzy_graph()]. The experimental
-#'   CUDA full-graph route requires a device-resident 2D layout.
+#'   Build the graph with [massive_umap_fuzzy_graph()]. CUDA full-graph fits
+#'   keep the 2D or 3D coordinate layout on the selected devices.
 #' @param init File-backed 2D or 3D initial coordinates for experimental
 #'   full-graph UMAP. A resident CPU graph fit can instead compute its
 #'   own spectral initialization in RAM.

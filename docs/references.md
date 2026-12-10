@@ -28,7 +28,7 @@ when they influenced design, benchmarking, or backend engineering.
 13. McInnes L, Healy J, Saul N, Grossberger L. UMAP: Uniform Manifold Approximation and Projection. J Open Source Softw 2018;3:861.
 14. Blondel VD, Guillaume JL, Lambiotte R, Lefebvre E. Fast unfolding of communities in large networks. J Stat Mech 2008;2008:P10008.
 15. Traag VA, Waltman L, van Eck NJ. From Louvain to Leiden: guaranteeing well-connected communities. Sci Rep 2019;9:5233.
-16. Pons P, Latapy M. Computing communities in large networks using random walks. J Graph Algorithms Appl 2006;10:191-218.
+16. Böhm JN, Berens P, Kobak D. Attraction-repulsion spectrum in neighbor embeddings. J Mach Learn Res 2022;23(95):1-32.
 17. Staudt CL, Sazonovs A, Meyerhenke H. NetworKit: a tool suite for large-scale complex network analysis. Network Sci 2016;4:508-530.
 18. RAPIDS Development Team. RAPIDS cuGraph: GPU-accelerated graph analytics
     [software]. Available from: https://github.com/rapidsai/cugraph.
@@ -37,10 +37,9 @@ when they influenced design, benchmarking, or backend engineering.
 
 - `uwot` and `Rtsne` are benchmark/reference implementations only. Their source
   code is not vendored into `fastEmbedR`.
-- fastEmbedR contains the compact native CPU/Metal and optional direct cuVS
-  CUDA KNN routes needed by one-call embeddings. The CUDA adapter
-  was distilled from the pinned faissR commit recorded in `inst/COPYRIGHTS`,
-  but fastEmbedR does not invoke that R package.
+- faissR supplies current KNN selection and search on CPU, Metal, and CUDA.
+  fastEmbedR consumes the neighbor results in its own graph and embedding
+  routines. See `inst/COPYRIGHTS` for the retained source provenance.
 - openTSNE, FIt-SNE, t-SNE-CUDA, and opt-SNE informed the t-SNE optimization
   design. The public package implementation is native C++/Metal/CUDA code.
 - AppleSiliconFFT informed the native Metal FFT-grid engineering. The package

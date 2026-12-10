@@ -16,14 +16,11 @@ interpolation-based t-SNE. UMAP follows the fuzzy simplicial-set graph formulati
 introduced by McInnes and colleagues [7,13]. The t-SNE path follows the
 probabilistic neighbor-embedding objective of van der Maaten and Hinton [1],
 with modern interpolation-based optimization ideas from FIt-SNE and openTSNE [3-4].
-The package is intentionally KNN-first. CPU one-call KNN uses faissR Flat
-search or faissR HNSW. Metal exact/IVF-Flat KNN runs in faissR. One-call
-CUDA matrix KNN uses faissR's FAISS GPU route; selected other CUDA routes
-use the Apache-2.0 RAPIDS cuVS C API. Embedding does not call Python or
-`reticulate`. Graph/affinity
-construction,
-initialization, stochastic optimization, native fixed-reference transforms,
-backend reporting, and quality metrics remain inside fastEmbedR.
+faissR owns the CPU, CUDA, and Metal nearest-neighbor search and the
+associated method selection. fastEmbedR owns graph and affinity
+construction, initialization, stochastic optimization, fixed-reference
+transforms, backend reporting, and quality metrics. The embedding
+workflow runs in R and native compiled code.
 
 The public package surface is deliberately small:
 
@@ -112,63 +109,18 @@ backend, and CPU thread count; it applies the same internally selected search
 policy as the one-call embedding functions. The KNN-input functions also
 accept a plain host list of indices and distances from another implementation.
 
-For fewer than 5,000 observations, the CPU route uses package-owned exhaustive
-float32 distance evaluation and deterministic top-k selection. Every candidate
-is examined, so recall is one by construction. The same rule applies to
-query-to-reference search with fewer than 5,000 reference rows.
+The one-call API delegates method selection and KNN computation to faissR.
+The selector receives the backend, reference and query shapes, `k`, recall
+tier, metric, and eligible storage routes. CPU uses Flat for small resident
+self searches and HNSW for larger ones. Eligible GPU routes include Flat,
+IVF-Flat and CAGRA. File-backed Flat reuses each reference shard across
+bounded query batches. The selected method, target, and any sampled recall
+are reported separately.
 
-For larger Euclidean in-memory inputs, fastEmbedR calls faissR's public
-`faissR_hnsw_search_v1` C-callable interface through its native bridge; it
-does not call an R function from faissR. The target recall is 0.99. faissR
-selects `M`,
-`efConstruction`, and `efSearch` using its calibration policy. The
-result records the actual FAISS HNSW engine and effort parameters; the recall
-target is not a per-call recall measurement or guarantee on unseen data.
-If faissR cannot run Euclidean HNSW, the matrix fit fails rather than switching
-to native HNSW. Cosine and correlation also use faissR HNSW and report the actual engine.
-
-File-backed, sharded CPU search builds bounded FAISS HNSW partitions through
-faissR. Its recall must be evaluated separately from in-memory fits.
-
-The Metal implementation has two routes. Exact search assigns one SIMD group
-to each candidate distance and merges per-group top-k lists on device. IVF-Flat
-first forms a deterministic 128-dimensional signed float32 projection for
-coarse routing. Four native centroid-assignment/update passes then pack the
-inverted lists. For large, high-dimensional inputs, a four-SIMD-group kernel
-scans selected lists in projected space and retains an internal shortlist. It
-starts at 288 candidates and can expand to 384 or 512 candidates. A second
-kernel exact-reranks only that shortlist using the original full-dimensional
-vectors, in bounded query batches. Four deterministic 64-row pilot strata
-spread across the dataset jointly select shortlist size and `nprobe`. If no
-shortlist reaches the requested recall tier plus a generalization margin, the
-same Metal backend uses direct exact reranking of selected lists. Candidate
-routing is approximate; every returned neighbor and distance is based on
-full-dimensional exact reranking. This fused list-scan/top-k organization was
-informed by FAISS [8] and MLXPorts/Faiss-mlx. Their exact commits and
-permissive licenses are retained under `inst/LICENSES/`.
-The native result reports mean and minimum identity recall across the pilot
-rows and the largest approximate-to-exact kth-distance ratio. The requested
-recall target applies to the pilot mean; it does not certify every row.
-
-The one-call API delegates method selection to a private native faissR
-interface. The selector receives the requested backend, reference and query
-dimensions, `k`, recall tier, metric, and eligible storage routes.
-
-- Resident CPU uses faissR Flat below 5,000 observations and HNSW otherwise.
-- CUDA and Metal use native Flat or IVF-Flat. At 0.99 recall, inputs with
-  at least 500,000 rows and 256 columns select Flat. Inputs with at least
-  500,000 rows and 1,024 columns select Flat at every supported tier.
-  Approximate routes record the tuning settings and the scope of their
-  recall checks.
-- Single-GPU file-backed Flat builds each reference shard once and reuses it
-  across bounded query batches. The graph records the actual backend and
-  method. Metal IVF requires sufficient shared memory and a run without
-  checkpointing.
-- Resident `precompute_knn()` on CUDA retains device-resident neighbor
-  buffers when the device is selected implicitly. The result records its
-  storage and the downstream KNN interface can reuse it.
-- KNN-input functions accept the index and distance matrices as already
-  measured data and do not repeat neighbor search.
+Resident CUDA `precompute_knn()` can retain device-resident neighbor buffers.
+CAGRA can return host neighbors, and file-backed search writes graph files.
+KNN-input optimizers consume the supplied graph, and their timing excludes
+the search that produced it.
 
 This separation makes benchmark timing interpretable: KNN time, affinity/graph
 construction time, embedding time, and projection/transform time can be
@@ -512,10 +464,10 @@ or eliminate the memory advantage.
 
 The configurability is deliberately asymmetric. t-SNE exposes perplexity
 and support, initialization, iteration counts, exaggeration, learning rate,
-momentum, and clipping. FFT repulsion is fixed. Its native helper supplies
-opt-SNE-inspired learning-rate and iteration defaults only when values are
-omitted [6], and `auto_config = FALSE` disables automatic iteration/stopping
-choices.
+momentum, and clipping. FFT repulsion is fixed. The native default policy uses the opt-SNE-inspired
+learning rate `n / 12` [6] and a fixed 250-iteration early-exaggeration phase
+plus 500 normal iterations. Explicit counts and numeric learning rates
+override the defaults.
 
 UMAP preserves one package-owned policy across CPU, Metal, and CUDA. The user
 selects neighbors, metric, graph mode, backend, seed, and preprocessing; the

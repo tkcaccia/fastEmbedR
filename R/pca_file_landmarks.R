@@ -142,8 +142,7 @@ pca_file_landmarks <- function(x, ncomp, xtest, center, scale,
         "File-backed PCA landmarks need a disk-backed massive_matrix().",
         call. = FALSE)
     massive_checkpoint_validate_controls(checkpoint, resume)
-    validated <- validate_massive_pca(x, ncomp, xtest, center, scale,
-        backend, tsne_init)
+    validated <- validate_massive_pca(x, ncomp, xtest, backend, tsne_init)
     count <- pca_file_landmark_count(landmarks, x$nrow,
         validated$rank)
     if (count == x$nrow) {

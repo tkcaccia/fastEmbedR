@@ -21,12 +21,12 @@ unavailable explicit accelerator request raises an error.
 
 | Function | CPU | Metal | CUDA | Notes |
 | --- | --- | --- | --- | --- |
-| `precompute_knn()` / one-call embedding KNN | faissR Flat exact below 5,000 rows; faissR HNSW otherwise | faissR native Metal exact or IVF-Flat | `precompute_knn()` retains native resident CUDA output; one-call `tsne()` and `umap()` use faissR FAISS GPU Flat or IVF-Flat with host output | These CUDA routes have different output residency. Multi-GPU one-call KNN uses experimental FAISS replicas and requires recall and speed audits. |
+| `precompute_knn()` / one-call embedding KNN | faissR Flat or HNSW | faissR Flat, IVF-Flat, or CAGRA where admitted | faissR Flat, IVF-Flat, or CAGRA where admitted | Method and buffer residency depend on eligibility, shape, capacity, and the selected devices. The result records the actual method. |
 | `umap_init()` | native sparse graph initialization | native Metal initialization from prepared graph state | native CUDA initialization when compiled | Returns reusable graph and initial coordinates; a raw CUDA diagnostic call may materialize KNN on the host, whereas ordinary one-call CUDA UMAP remains resident. |
-| `umap_knn()` | native C++ CSR graph and optimizer | 2D: ordered CPU half followed by native Metal `atomic_inplace` half; 3D: native Metal optimizer | native CUDA pure-atomic optimizer; experimental resident NCCL multi-GPU route | The 2D Metal CPU and GPU epoch counts are returned in metadata. Coordinated CUDA builds the CSR graph in host RAM and keeps layouts and updates on GPUs. Small 5-8-device routing checks passed; large-data quality and speed remain unqualified. |
-| `umap()` | faissR Flat/HNSW, then `umap_knn()` | faissR native Metal KNN, then staged 2D or native 3D Metal UMAP | faissR FAISS GPU KNN with host output, then native CUDA UMAP | Multiple-device one-call matrix fits use experimental FAISS GPU replicas. Metal IVF exact-reranks candidates in the original dimensions. |
+| `umap_knn()` | native CSR graph and optimizer | native Metal optimizer, with an ordered CPU warm stage for ordinary 2D CSR where selected | native CUDA optimizer; coordinated multi-device routes where supported | Metal compact 2D and wide tiled routes run natively; inspect the reported stage counts for the selected route. |
+| `umap()` | faissR KNN, then CPU UMAP | faissR Metal KNN, then the selected Metal UMAP route | faissR CUDA KNN, then CUDA UMAP | The fit records KNN and optimizer backends separately. |
 | `tsne_knn()` | native C++ FFT-grid optimizer | native Metal FFT-grid optimizer | native CUDA FFT-grid optimizer using cuFFT; experimental resident NCCL multi-GPU route | Use `Y_init` or `init_data` for explicit PCA initialization. Coordinated CUDA builds sparse affinities in host RAM and keeps optimizer state on the GPUs. Small 5-8-device routing checks passed; larger quality, memory, and speed remain unqualified. |
-| `tsne()` | faissR Flat/HNSW, then `tsne_knn()` | faissR native Metal KNN, then Metal t-SNE | faissR FAISS GPU KNN with host output, then CUDA t-SNE | CPU uses exact search below 5,000 rows. Multiple-device one-call matrix fits use experimental FAISS GPU replicas. The package does not call Python openTSNE in public functions. |
+| `tsne()` | faissR KNN, then CPU t-SNE | faissR Metal KNN, then Metal t-SNE | faissR CUDA KNN, then CUDA t-SNE | The default schedule uses 250 early-exaggeration and 500 normal iterations. |
 | `pca()` / t-SNE PCA init | float32 blocked rSVD with OpenBLAS or native products; bounded covariance for narrow, large resident float32 input | native float32 MPS block-subspace rSVD; resident landmark score projection uses native Metal multiplication | package-native rSVD; optional RAPIDS RAFT TSVD; experimental resident multi-GPU covariance PCA | Resident and file-backed `landmarks` fit selected rows and project all input rows. File-backed PCA accepts a count, fraction or `TRUE` through `pca()` with bounded score access; explicit row indices and partial-landmark resume are pending. CPU and single-device CUDA projection use CPU; multi-GPU CUDA projects on requested devices. Resident multi-GPU PCA accepts double and float32 matrices with at most 2,048 columns. The returned `device_rows` gives completed covariance and score-projection rows in `gpu_devices` order. `timing` reports covariance, CPU eigendecomposition, and projection separately. Small 5-8-device routing checks passed; large-data quality and speed remain unqualified. Metal landmark projection matched CPU on a 100-row device check (maximum difference `5.23e-7`). GPU requests never silently fall back to CPU. |
 | `transform_tsne()` | native fixed-reference transform | native Metal projection/transform kernels where available | native CUDA projection/transform kernels where built | Used by t-SNE landmarking. |
 | `select_landmarks()` | native selection | shared selection | shared selection | Selection is independent of the embedding method and can be reused. |
@@ -62,9 +62,9 @@ are separate implementations and must be tested outside UCT HPC.
 
 | Metric | CPU | Metal | CUDA | Notes |
 | --- | --- | --- | --- | --- |
-| `euclidean` | faissR Flat/HNSW | native exact/IVF-Flat | cuVS exact/IVF-Flat | Exact CPU search is selected below 5,000 rows. |
-| `cosine` | faissR Flat/HNSW | native exact/IVF-Flat | native cuVS | Exact CPU search is selected below 5,000 rows. |
-| `correlation` | faissR Flat/HNSW | native exact/IVF-Flat | native cuVS | Correlation uses centered, normalized vectors. |
+| `euclidean` | faissR Flat/HNSW | faissR Metal Flat/IVF-Flat/CAGRA | faissR CUDA Flat/IVF-Flat/CAGRA | Method eligibility depends on shape, search, and storage route. |
+| `cosine` | faissR Flat/HNSW | faissR Metal Flat/IVF-Flat | faissR CUDA Flat/IVF-Flat | The backend searches normalized vectors. |
+| `correlation` | faissR Flat/HNSW | faissR Metal Flat/IVF-Flat | faissR CUDA Flat/IVF-Flat | Correlation uses centered, normalized vectors. |
 
 ## Backend Labels
 
@@ -167,26 +167,20 @@ checks. Resident wide UMAP has no optimizer checkpoint or mid-fit resume;
 the separate file-backed route supports validated recovery. No Metal
 multi-GPU path is claimed on this single-GPU Mac.
 
-Metal one-call KNN uses the faissR selector to choose Flat or IVF-Flat.
-The selector accounts for the data dimensions, neighbor count, recall tier,
-and supported Metal routes. File-backed Flat holds one shared-memory
-reference shard across query blocks. Metal IVF needs a passing capacity
-check for file-backed input. Large IVF searches use a 128-dimensional
-signed float32 projection, four native centroid passes, a four-SIMD-group
-projected shortlist, and full-dimensional exact reranking. The shortlist grows
-internally from 288 to 384 or 512 candidates when needed. Four deterministic
-pilot strata select shortlist size and `nprobe`; direct Metal reranking is the
-safety fallback. Failure to reach the requested pilot recall is reported
-instead of silently switching to CPU.
+The faissR selector chooses from eligible Metal Flat, IVF-Flat, or CAGRA
+routes by input shape, requested recall, and storage capacity. File-backed
+Flat holds a shared-memory reference shard across query blocks. Inspect
+the selected method and any audit metadata alongside performance results.
 
 Exact Metal search caches rows in threadgroup memory through 1,024 dimensions.
 The global-memory Flat kernel supports up to 16,384 columns. Metal IVF
 supports up to 1,024 columns and uses 32-bit buffer offsets. Flat addresses
 buffers with 64-bit offsets. Unsupported shapes raise an error.
 
-Resident 2D Metal UMAP uses an ordered, single-thread CPU warm stage followed
-by the native `atomic_inplace` Metal optimizer. The public result records both
-stage lengths. Resident 3D Metal UMAP uses the native optimizer throughout.
+Ordinary resident 2D Metal CSR can use a single-thread CPU warm stage
+before the Metal optimizer. Compact resident 2D and wide graph routes use
+native Metal optimizer stages, as does the ordinary 3D route. The result
+records the selected route and any CPU and Metal stage lengths.
 File-backed 2D UMAP with at least 100,000 rows uses the compact Metal
 optimizer when the memory and SSD budgets admit it and checkpointing is
 off. It packs the CSR graph once, caches a bounded prefix in unified memory,

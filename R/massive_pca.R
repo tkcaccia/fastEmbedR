@@ -472,8 +472,7 @@ massive_pca_wide_action_run <- function(source, moments, basis,
     list(value = do.call(action_fn, args), per_device = NULL)
 }
 
-validate_massive_pca <- function(x, ncomp, xtest, center, scale,
-                                    backend, tsne_init) {
+validate_massive_pca <- function(x, ncomp, xtest, backend, tsne_init) {
     if (!inherits(x, "fastEmbedR_massive_matrix")) {
         stop("EXPERIMENTAL out-of-core PCA requires massive_matrix(x).",
             call. = FALSE)
@@ -493,12 +492,6 @@ validate_massive_pca <- function(x, ncomp, xtest, center, scale,
         stop("`tsne_init` must be TRUE or FALSE.", call. = FALSE)
     }
     massive_pca_validate_xtest(x, xtest)
-    if (!is.logical(center) || !is.logical(scale) ||
-        length(center) != 1L || length(scale) != 1L ||
-        is.na(center) || is.na(scale)) {
-        stop("`center` and `scale` must be TRUE or FALSE.",
-            call. = FALSE)
-    }
     rank <- integer_scalar(ncomp)
     if (is.na(rank) || rank < 1L || rank > x$ncol ||
         rank >= x$nrow || x$ncol > .Machine$integer.max) {
@@ -1375,8 +1368,7 @@ run_massive_pca <- function(x, ncomp, xtest, center, scale, backend,
                             chunk_rows, memory_limit, checkpoint, resume,
                             devices) {
     massive_checkpoint_validate_controls(checkpoint, resume)
-    validated <- validate_massive_pca(x, ncomp, xtest, center,
-        scale, backend, tsne_init)
+    validated <- validate_massive_pca(x, ncomp, xtest, backend, tsne_init)
     rank <- validated$rank
     backend <- validated$backend
     devices <- massive_validate_devices(devices, backend, x$nrow)

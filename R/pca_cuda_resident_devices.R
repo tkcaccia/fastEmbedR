@@ -5,8 +5,7 @@ resident_cuda_pca_matrix <- function(x) {
     is.matrix(x) && is.double(x)
 }
 
-pca_resident_cuda_input <- function(x, ncomp, center, scale,
-        backend, devices) {
+pca_resident_cuda_input <- function(x, ncomp, backend, devices) {
     backend <- validate_pca_backend(resolve_embedding_backend(backend))
     if (backend != "cuda") stop(
         "Resident PCA `devices` requires CUDA; no fallback was used.",
@@ -14,9 +13,6 @@ pca_resident_cuda_input <- function(x, ncomp, center, scale,
     if (!resident_cuda_pca_matrix(x)) stop(
         "Resident multi-GPU PCA requires a double or float32 matrix.",
         call. = FALSE)
-    if (!is.logical(center) || length(center) != 1L || is.na(center) ||
-        !is.logical(scale) || length(scale) != 1L || is.na(scale)) stop(
-        "`center` and `scale` must be TRUE or FALSE.", call. = FALSE)
     rank <- integer_scalar(ncomp)
     if (is.na(rank) || rank < 1L || rank > ncol(x) ||
         rank >= nrow(x) || ncol(x) > 2048L) stop(
@@ -31,8 +27,7 @@ pca_resident_cuda_input <- function(x, ncomp, center, scale,
 
 pca_resident_cuda_fit <- function(x, ncomp, xtest, center, scale,
         backend, seed, tsne_init, devices) {
-    request <- pca_resident_cuda_input(x, ncomp, center, scale,
-        backend, devices)
+    request <- pca_resident_cuda_input(x, ncomp, backend, devices)
     devices <- request$devices
     identity <- massive_cuda_device_uuids(devices)
     seed <- integer_scalar(seed)

@@ -19,10 +19,10 @@ x <- scale(as.matrix(iris[, 1:4]))
 labels <- iris$Species
 
 y_tsne <- fastEmbedR::tsne(
-  x, perplexity = 10, backend = "cpu", n.cores = 4, seed = 1
+  x, perplexity = 10, backend = "cpu", n.cores = 2, seed = 1
 )$layout
 y_umap <- fastEmbedR::umap(
-  x, n_neighbors = 15, backend = "cpu", n.cores = 4,
+  x, n_neighbors = 15, backend = "cpu", n.cores = 2,
   graph_mode = "fuzzy", seed = 1
 )$layout
 
@@ -37,7 +37,7 @@ fit <- fastEmbedR::tsne(
   x,
   perplexity = 30,
   backend = "cpu",
-  n.cores = 4,
+  n.cores = 2,
   seed = 1
 )
 
@@ -47,13 +47,10 @@ fit$metrics
 
 Use `backend = "metal"` on Apple Silicon or `backend = "cuda"` on a CUDA build.
 Explicit GPU requests fail clearly if the backend is unavailable.
-For matrix input, CPU uses exhaustive exact search below 5,000 observations
-and compiled faissR HNSW for larger Euclidean searches. Other supported
-CPU metrics use faissR HNSW. Metal uses faissR's native exact or IVF-Flat KNN.
-CUDA one-call embeddings use faissR's FAISS GPU Flat or IVF-Flat KNN and
-materialize its neighbor result in host memory. With multiple CUDA devices,
-the experimental FAISS replica route divides queries across those GPUs.
-Its recall and speed need a source-locked audit before performance claims.
+faissR chooses the neighbor search for matrix input based on the backend,
+data shape, storage route, metric, and recall tier. Inspect the fit's
+parameters or precompute neighbors explicitly to control the geometry and
+timing boundary.
 The default compact non-self
 affinity support is `ceiling(perplexity)`. The supplied KNN is trimmed to that
 width. Use `tsne_knn()` with a plain
@@ -68,7 +65,7 @@ fit <- fastEmbedR::umap(
   x,
   n_neighbors = 30,
   backend = "cpu",
-  n.cores = 4,
+  n.cores = 2,
   seed = 1
 )
 

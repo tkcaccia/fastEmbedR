@@ -37,10 +37,11 @@ In out-of-core mode, supply a matching \code{\link[=massive_matrix]{massive_matr
 projected scores are written beside \code{output} as \code{.test.f32}.
 Projected coordinates are returned in \code{scores_test}.}
 
-\item{center}{If \code{TRUE}, mean-center columns before decomposition.}
+\item{center}{Logical scalar. If \code{TRUE}, mean-center columns before
+decomposition.}
 
-\item{scale}{If \code{TRUE}, scale centered columns to unit sample standard
-deviation before decomposition.}
+\item{scale}{Logical scalar. If \code{TRUE}, scale centered columns to unit
+sample standard deviation before decomposition.}
 
 \item{backend}{PCA backend: \code{"cpu"}, \code{"cuda"}, or \code{"metal"}.}
 
@@ -113,10 +114,12 @@ uses \code{options(storage = ...)}. Explicit \code{"resident"} on a
 values fail before fitting.}
 
 \item{power_iterations}{Nonnegative integer number of power iterations
-for full resident CPU rSVD. \code{NULL} uses the default for the fitted rank.
-Covariance, file-backed, landmark, and GPU fits require \code{NULL}. The
-returned \code{power} gives the effective count, which is zero when the
-sketch already spans the full dimension.}
+for full resident CPU rSVD. With \code{NULL}, a fitted rank of 20 or less
+uses three iterations for inputs with at least five million matrix
+entries and one iteration for smaller inputs. Higher ranks use two
+iterations. Covariance, file-backed, landmark, and GPU fits require
+\code{NULL}. The returned \code{power} gives the effective count, which is zero
+when the sketch already spans the full dimension.}
 }
 \value{
 A \code{fastEmbedR_pca} list with \code{scores}, \code{loadings},
@@ -161,11 +164,11 @@ the call. A single-threaded BLAS can still report one effective thread. With
 scores/loadings also remain float32. The API intentionally has no
 decomposition method menu and does not call Python. Explicit unavailable GPU
 requests fail instead of being reported as GPU work.
-For difficult low-rank CPU rSVD fits, compare loading subspaces across
-seeds or with a centered reference on the same input. The smallest
-singular value of the cross-product of two orthonormal loading bases
-measures their least-aligned direction. If agreement is poor, refit with
-\code{power_iterations = 3L} and reassess. Extra iterations add matrix passes.
+For difficult CPU rSVD fits, compare loading subspaces across seeds
+or with a centered reference on the same input. The smallest singular
+value of the cross-product of two orthonormal loading bases measures
+their least-aligned direction. If agreement is poor, increase
+\code{power_iterations} and reassess. Extra iterations add matrix passes.
 }
 \examples{
 fit <- pca(

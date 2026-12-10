@@ -58,7 +58,7 @@ jobs:
       - name: Check runner prerequisites
         run: |
           xcrun --find metal
-          Rscript -e 'stopifnot(requireNamespace("Rcpp"), requireNamespace("testthat"), requireNamespace("withr"), requireNamespace("knitr"), requireNamespace("rmarkdown"))'
+          Rscript -e 'stopifnot(requireNamespace("Rcpp"), requireNamespace("testthat"), requireNamespace("knitr"), requireNamespace("rmarkdown"))'
       - name: Validate native Metal implementation
         run: bash .github/scripts/run-hardware-validation.sh metal validation-artifacts/metal
       - name: Archive Metal evidence
@@ -80,7 +80,7 @@ jobs:
         run: |
           nvidia-smi
           "${NVCC:-${CUDA_HOME:-/usr/local/cuda}/bin/nvcc}" --version
-          Rscript -e 'stopifnot(requireNamespace("Rcpp"), requireNamespace("testthat"), requireNamespace("withr"), requireNamespace("knitr"), requireNamespace("rmarkdown"))'
+          Rscript -e 'stopifnot(requireNamespace("Rcpp"), requireNamespace("testthat"), requireNamespace("knitr"), requireNamespace("rmarkdown"))'
       - name: Validate native CUDA implementation
         env:
           FASTEMBEDR_USE_CUDA: "1"
