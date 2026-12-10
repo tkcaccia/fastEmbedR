@@ -733,8 +733,10 @@ massive_tsne_resource_plan <- function(graph, init, path,
     }
     fraction <- if (backend == "cpu" && graph_access == "resident_ids")
         0.9 else 0.8
-    if (peak > fraction * limit) stop(
-        "t-SNE optimizer exceeds `memory_limit`.", call. = FALSE)
+    if (peak > fraction * limit) stop(sprintf(paste0(
+        "t-SNE optimizer exceeds `memory_limit`. Estimated peak is %.2f GiB, ",
+        "with %.2f GiB usable after reserve."), peak / 1024^3,
+        fraction * limit / 1024^3), call. = FALSE)
     if (coords * 4 > 0.8 * massive_disk_available_cpp(path)) stop(
         "t-SNE output exceeds free disk space.", call. = FALSE)
     list(peak_ram = peak, peak_vram = resource$peak_vram %||% NA_real_,

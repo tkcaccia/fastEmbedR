@@ -1236,7 +1236,8 @@ class FixedCsrGraphSource {
 
   template <typename Function>
   std::uint64_t visit(std::uint64_t first, std::uint64_t count,
-                      Function consume, bool interrupt = true) {
+                      Function consume, bool interrupt = true,
+                      std::uint32_t tile_edges = 65536) {
     if (first < 1 || first > vertices_ || count < 1 ||
         count > vertices_ - first + 1) {
       Rcpp::stop("Invalid CSR graph row range.");
@@ -1264,7 +1265,7 @@ class FixedCsrGraphSource {
     FastembedrCsrTileRow<decltype(row_offset)> cursor(count, row_offset);
     std::uint64_t row = 0;
     Id previous = 0;
-    fastembedr_csr_edge_tiles(begin, end, 65536,
+    fastembedr_csr_edge_tiles(begin, end, tile_edges,
       [&](std::uint64_t block, std::uint32_t items) {
       const auto* ids = indices_.read(checked_product(block, sizeof(Id)),
                                       checked_product(items, sizeof(Id)));
@@ -1348,7 +1349,7 @@ class FixedCsrGraphSource {
           // CUDA t-SNE checks each edge during attraction and uses this
           // boundary check to preserve ordering across fragments of a row.
           const int check_end = validate_edges ? stop :
-            std::min(stop, start + 1);
+            start + static_cast<int>(start < stop);
           for (int edge = start; !cached && edge < check_end; ++edge) {
             const auto pos = static_cast<std::size_t>(edge) * 4;
             const auto target = read_u32(ids + pos);
@@ -5949,6 +5950,55 @@ List massive_symmetrize_graph_cpp(std::string indices_path,
     });
 }
 
+namespace {
+
+std::string graph_file_identity(const std::string& path, bool input) {
+  const auto message = "Cannot identify graph " +
+    std::string(input ? "input file: " : "publication file: ") + path;
+  std::ostringstream identity;
+#if defined(__unix__) || defined(__APPLE__)
+  struct stat info {};
+  const int status = input ? stat(path.c_str(), &info) :
+    lstat(path.c_str(), &info);
+  if (status != 0 || !S_ISREG(info.st_mode)) Rcpp::stop(message);
+  identity << info.st_dev << '/' << info.st_ino << '/' << info.st_size;
+#ifdef __APPLE__
+  const auto modified = info.st_mtimespec;
+  const auto changed = info.st_ctimespec;
+#else
+  const auto modified = info.st_mtim;
+  const auto changed = info.st_ctim;
+#endif
+  identity << '/' << modified.tv_sec << '/' << modified.tv_nsec;
+  if (input) identity << '/' << changed.tv_sec << '/' << changed.tv_nsec;
+#elif defined(_WIN32)
+  const auto wide = std::filesystem::u8path(path).wstring();
+  const HANDLE file = CreateFileW(wide.c_str(), FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+    OPEN_EXISTING, input ? 0 : FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (file == INVALID_HANDLE_VALUE) Rcpp::stop(message);
+  BY_HANDLE_FILE_INFORMATION info {};
+  FILE_BASIC_INFO basic {};
+  const bool ok = GetFileInformationByHandle(file, &info) &&
+    (!input || GetFileInformationByHandleEx(file, FileBasicInfo,
+      &basic, sizeof(basic)));
+  CloseHandle(file);
+  if (!ok || (info.dwFileAttributes &
+      (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+    Rcpp::stop(message);
+  identity << info.dwVolumeSerialNumber << '/' << info.nFileIndexHigh
+    << '/' << info.nFileIndexLow << '/' << info.nFileSizeHigh
+    << '/' << info.nFileSizeLow << '/' << info.ftLastWriteTime.dwHighDateTime
+    << '/' << info.ftLastWriteTime.dwLowDateTime;
+  if (input) identity << '/' << basic.ChangeTime.QuadPart;
+#else
+  Rcpp::stop(message);
+#endif
+  return identity.str();
+}
+
+}  // namespace
+
 // [[Rcpp::export]]
 Rcpp::CharacterVector massive_graph_publication_identity_cpp(
     Rcpp::CharacterVector paths) {
@@ -5960,40 +6010,8 @@ Rcpp::CharacterVector massive_graph_publication_identity_cpp(
     if (status.type() == std::filesystem::file_type::not_found) continue;
     if (error || !std::filesystem::is_regular_file(status))
       Rcpp::stop("Graph publication needs regular files: " + path);
-    std::ostringstream identity;
-#if defined(__unix__) || defined(__APPLE__)
-    struct stat info {};
-    if (lstat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode))
-      Rcpp::stop("Cannot identify graph publication file: " + path);
-    identity << info.st_dev << '/' << info.st_ino << '/' << info.st_size;
-#ifdef __APPLE__
-    const auto modified = info.st_mtimespec;
-#else
-    const auto modified = info.st_mtim;
-#endif
-    identity << '/' << modified.tv_sec << '/' << modified.tv_nsec;
-#elif defined(_WIN32)
-    const auto wide = std::filesystem::u8path(path).wstring();
-    const HANDLE file = CreateFileW(wide.c_str(), FILE_READ_ATTRIBUTES,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (file == INVALID_HANDLE_VALUE)
-      Rcpp::stop("Cannot open graph publication file: " + path);
-    BY_HANDLE_FILE_INFORMATION info {};
-    const bool ok = GetFileInformationByHandle(file, &info);
-    CloseHandle(file);
-    if (!ok || (info.dwFileAttributes &
-        (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
-      Rcpp::stop("Cannot identify graph publication file: " + path);
-    identity << info.dwVolumeSerialNumber << '/' << info.nFileIndexHigh
-      << '/' << info.nFileIndexLow << '/' << info.nFileSizeHigh
-      << '/' << info.nFileSizeLow << '/' << info.ftLastWriteTime.dwHighDateTime
-      << '/' << info.ftLastWriteTime.dwLowDateTime;
-#else
-    Rcpp::stop("Graph publication file identities are unavailable.");
-#endif
-    // Changing the hard-link count may change ctime, not this identity.
-    result[i] = identity.str();
+    // Changing the hard-link count may change ctime.
+    result[i] = graph_file_identity(path, false);
   }
   return result;
 }
@@ -6727,7 +6745,8 @@ void massive_umap_scan(Graph& graph, int chunk_rows,
           float weight, std::uint64_t position) {
       consume(source - 1, target - 1, weight,
               edge_start + position);
-    });
+    }, true, static_cast<std::uint32_t>(
+      std::min<std::uint64_t>(65536, max_edges)));
     first += count;
     Rcpp::checkUserInterrupt();
   }
@@ -7657,9 +7676,12 @@ UmapRankProgress massive_umap_rank_epoch(CsrGraphSource& graph,
 }
 #endif
 
+template <typename Verify>
 void massive_umap_cuda_write(void* context, const std::string& output,
                              std::uint64_t vertices, int chunk_rows,
-                             int dimensions, bool multi_device) {
+                             int dimensions, bool multi_device,
+                             Verify verify_inputs) {
+  verify_inputs();
   const auto rows = std::min(chunk_rows, 8192);
   std::vector<float> buffer(
     static_cast<std::size_t>(rows) * dimensions);
@@ -7687,6 +7709,7 @@ void massive_umap_cuda_write(void* context, const std::string& output,
     first += count;
     Rcpp::checkUserInterrupt();
   }
+  verify_inputs();
   sink.finish(checked_product(vertices, dimensions * 4));
 }
 
@@ -7760,24 +7783,46 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
         fastembedr_massive_cuda_select_device(previous);
     }
   } restore{previous_device};
+  const auto csr_option = Rf_GetOption1(
+    Rf_install("fastEmbedR.cuda_umap_csr_device_cache"));
+  const bool want_csr_cache = Rf_isNull(csr_option) ? cache_graph :
+    TYPEOF(csr_option) == LGLSXP && Rf_xlength(csr_option) == 1 &&
+    LOGICAL(csr_option)[0] == TRUE;
+  const bool direct_csr = !multi_device && want_csr_cache;
+  const auto row_capacity = std::min(chunk_rows, edge_capacity);
+  const auto counts_option = Rf_GetOption1(
+    Rf_install("fastEmbedR.cuda_umap_csr_tile_counts"));
+  const bool use_counts = direct_csr &&
+    (Rf_isNull(counts_option) || (TYPEOF(counts_option) == LGLSXP &&
+     Rf_xlength(counts_option) == 1 && LOGICAL(counts_option)[0] == TRUE));
+  const auto graph_identity = [&]() {
+    return std::array<std::string, 3>{graph_file_identity(offsets_path, true),
+      graph_file_identity(indices_path, true),
+      graph_file_identity(weights_path, true)};
+  };
+  const auto identity = use_counts ? graph_identity() :
+    std::array<std::string, 3>{};
   const auto initial_visits = whole_number(visits_done, "edge visits");
   CsrGraphSource graph(offsets_path, indices_path, weights_path,
                        n_vertices, "stream");
   FileMatrixSource init(init_path, init_format, "stream",
                         n_vertices, dimensions);
+  const auto staged_rows = std::min(chunk_rows, 8192);
+  const double staging_bytes = static_cast<double>(staged_rows) * dimensions * 4;
+  const double edge_bytes = 16.0 * edge_capacity *
+    (multi_device ? device_ids.size() : 1);
+  const double csr_bytes = 8.0 * edge_capacity + 12.0 * row_capacity + 8.0;
   const auto host_bytes = 128.0 * 1024 * 1024 +
-    static_cast<double>(edge_capacity) * 16 *
-      (multi_device ? device_ids.size() : 1) +
-    static_cast<double>(std::min(chunk_rows, 8192)) *
-      dimensions * 4 +
+    (direct_csr ? std::max(edge_bytes, csr_bytes) : edge_bytes) + staging_bytes +
     (layout_storage == "managed" ?
       static_cast<double>(graph.vertices()) * dimensions * 4 : 0);
   if (!std::isfinite(memory_limit_bytes) ||
       host_bytes > memory_limit_bytes) {
     Rcpp::stop("Massive CUDA UMAP exceeds the RAM budget.");
   }
+  if (direct_csr) graph.prepare_cuda_rows(row_capacity, edge_capacity);
   float max_weight = 0.0f;
-  massive_umap_scan(graph, chunk_rows, edge_capacity,
+  massive_umap_scan(graph, std::min(staged_rows, edge_capacity), edge_capacity,
     [&](std::uint64_t, std::uint64_t, float weight, std::uint64_t) {
       max_weight = std::max(max_weight, weight);
     });
@@ -7826,11 +7871,6 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   std::unique_ptr<void, decltype(destroy)> context(raw, destroy);
   const double device_limit = device_memory_limit == 0 ?
     memory_limit_bytes : device_memory_limit;
-  const auto csr_option = Rf_GetOption1(
-    Rf_install("fastEmbedR.cuda_umap_csr_device_cache"));
-  const bool want_csr_cache = Rf_isNull(csr_option) ? cache_graph :
-    TYPEOF(csr_option) == LGLSXP && Rf_xlength(csr_option) == 1 &&
-    LOGICAL(csr_option)[0] == TRUE;
   std::uint64_t csr_prefix = 0;
   const int cache = ((cache_graph || want_csr_cache) && !multi_device &&
       n_epochs - start_epoch > 1) ?
@@ -7838,39 +7878,60 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       device_limit, want_csr_cache ? &csr_prefix : nullptr) : 0;
   if (cache == 0) csr_prefix = 0;
   if (cache < 0) massive_umap_cuda_check(1);
-  const auto init_rows = std::min(chunk_rows, 8192);
-  std::vector<float> init_buffer(
-    static_cast<std::size_t>(init_rows) * dimensions);
-  for (std::uint64_t first = 0; first < graph.vertices();) {
-    const auto count = static_cast<int>(std::min<std::uint64_t>(
-      init_rows, graph.vertices() - first));
-    init.read_rows(first, count, init_buffer.data());
-    for (int i = 0; i < count * dimensions; ++i) {
-      if (!std::isfinite(init_buffer[i])) {
-        Rcpp::stop("Massive CUDA UMAP initialization is non-finite.");
+  {
+    std::vector<float> init_buffer(
+      static_cast<std::size_t>(staged_rows) * dimensions);
+    for (std::uint64_t first = 0; first < graph.vertices();) {
+      const auto count = static_cast<int>(std::min<std::uint64_t>(
+        staged_rows, graph.vertices() - first));
+      init.read_rows(first, count, init_buffer.data());
+      for (int i = 0; i < count * dimensions; ++i) {
+        if (!std::isfinite(init_buffer[i])) {
+          Rcpp::stop("Massive CUDA UMAP initialization is non-finite.");
+        }
       }
-    }
-    int upload_status = 1;
+      int upload_status = 1;
 #ifdef FASTEMBEDR_HAS_NCCL
-    if (multi_device) upload_status =
-      fastembedr_massive_umap_multigpu_upload(context.get(),
-        static_cast<int>(first), count, init_buffer.data());
-    else
+      if (multi_device) upload_status =
+        fastembedr_massive_umap_multigpu_upload(context.get(),
+          static_cast<int>(first), count, init_buffer.data());
+      else
 #endif
-      upload_status = fastembedr_massive_umap_cuda_upload(
-        context.get(), static_cast<int>(first), count,
-        init_buffer.data());
-    massive_umap_cuda_check(upload_status);
-    first += count;
+        upload_status = fastembedr_massive_umap_cuda_upload(
+          context.get(), static_cast<int>(first), count,
+          init_buffer.data());
+      massive_umap_cuda_check(upload_status);
+      first += count;
+    }
   }
-  const bool direct_csr = !multi_device && want_csr_cache;
   const auto coo_capacity = !multi_device && !direct_csr ? edge_capacity : 0;
   std::vector<int> heads(coo_capacity), tails(coo_capacity);
   std::vector<float> weights(coo_capacity), periods(coo_capacity);
-  const auto row_capacity = std::min(chunk_rows, edge_capacity);
   std::vector<int> row_ends(direct_csr ? row_capacity : 0);
-  if (!row_ends.empty()) graph.prepare_cuda_rows(row_capacity, edge_capacity);
   const float min_weight = max_weight / n_epochs;
+  // Retain eligibility counts with original spans after structural validation.
+  // The optimizer still receives the complete, unmodified CSR tiles.
+  struct TileCount {
+    std::uint64_t start;
+    int first_row;
+    int rows;
+    int length;
+    int eligible;
+  };
+  constexpr std::size_t count_limit = 4 * 1024 * 1024 / sizeof(TileCount);
+  const bool reuse_counts = use_counts && direct_csr && csr_prefix < graph.edges();
+  const auto count_capacity = reuse_counts ? static_cast<std::size_t>(
+    std::min({static_cast<double>(count_limit),
+      (memory_limit_bytes - host_bytes) / sizeof(TileCount),
+      static_cast<double>(graph.vertices()) + graph.edges() / edge_capacity})) : 0;
+  std::vector<TileCount> tile_counts;
+  tile_counts.reserve(count_capacity);
+  const auto verify_identity = [&]() {
+    if (count_capacity && graph_identity() != identity) {
+      Rcpp::stop("CUDA UMAP CSR source changed during optimization.");
+    }
+  };
+  verify_identity();
   double edge_visits = static_cast<double>(initial_visits);
   double uploaded_edges = 0;
   std::uint64_t csr_cached_used = 0;
@@ -7939,15 +8000,40 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
         std::chrono::steady_clock::now() - began).count();
       edge_visits += cached_edge_visits;
     } else if (!row_ends.empty()) {
+      verify_identity();
+      std::size_t tile_index = 0;
       for (std::uint64_t first = 1; first <= graph.vertices();) {
         const auto visit_started = std::chrono::steady_clock::now();
         const auto rows = graph.bounded_rows(first, row_capacity,
                                              edge_capacity, true);
         const auto before_steps = device_step_seconds;
-        graph.visit_cuda_rows<true>(first, rows, edge_capacity, row_ends.data(),
-          min_weight, [&](const void* ids, const void* values, int edges,
-                          int eligible, std::uint64_t block) {
+        // A high-degree row can span batches and exhaust the count cache
+        // midway through the row. Keep full validation for spanning rows.
+        const bool saved_count = epoch > start_epoch &&
+          tile_index < tile_counts.size() &&
+          (rows > 1 || graph.offset(first) - graph.offset(first - 1) <=
+            static_cast<std::uint64_t>(edge_capacity));
+        const auto consume = [&](const void* ids, const void* values,
+                                  int edges, int eligible, std::uint64_t block) {
+            if (count_capacity) {
+              if (epoch == start_epoch && tile_counts.size() < count_capacity) {
+                tile_counts.push_back({block, static_cast<int>(first),
+                  static_cast<int>(rows), edges, eligible});
+              } else if (tile_index < tile_counts.size()) {
+                const auto& saved = tile_counts[tile_index];
+                if (saved.start != block || saved.length != edges ||
+                    saved.first_row != static_cast<int>(first) ||
+                    saved.rows != static_cast<int>(rows))
+                  Rcpp::stop("CUDA UMAP CSR tile changed during optimization.");
+                if (ids && saved_count) eligible = saved.eligible;
+              }
+              ++tile_index;
+            }
             const bool keep = umap_csr_cache_contains(csr_prefix, block, edges);
+            if (count_capacity && epoch == 0 && !keep) {
+              edge_visits += eligible;
+              return;
+            }
             if (eligible == 0 && !keep) return;
             const auto start = std::chrono::steady_clock::now();
             massive_umap_cuda_check(fastembedr_massive_umap_cuda_step_csr(
@@ -7966,7 +8052,15 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
                 csr_cached_used += edges;
               }
             }
-          }, epoch > start_epoch ? csr_prefix : 0);
+          };
+        const auto cached = epoch > start_epoch ? csr_prefix : 0;
+        if (saved_count) {
+          graph.visit_cuda_rows<false, false>(first, rows, edge_capacity,
+            row_ends.data(), min_weight, consume, cached);
+        } else {
+          graph.visit_cuda_rows<true>(first, rows, edge_capacity,
+            row_ends.data(), min_weight, consume, cached);
+        }
         graph_visit_seconds += std::max(0.0,
           std::chrono::duration<double>(
             std::chrono::steady_clock::now() - visit_started).count() -
@@ -7976,6 +8070,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       }
       if (csr_prefix && epoch > start_epoch)
         edge_visits += cached_edge_visits;
+      verify_identity();
     } else {
       const double before_visits = edge_visits;
       for (std::uint64_t first = 1; first <= graph.vertices();) {
@@ -8038,13 +8133,13 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
         std::to_string(epoch + 1) + ".f32";
       massive_umap_cuda_write(context.get(), snapshot,
                               graph.vertices(), chunk_rows,
-                              dimensions, multi_device);
+                              dimensions, multi_device, verify_identity);
       Rcpp::Function callback(checkpoint_callback);
       callback(epoch + 1, snapshot, 0.0, 0.0, edge_visits);
     }
   }
   massive_umap_cuda_write(context.get(), output, graph.vertices(),
-                          chunk_rows, dimensions, multi_device);
+                          chunk_rows, dimensions, multi_device, verify_identity);
   double synchronization_seconds = 0;
 #ifdef FASTEMBEDR_HAS_NCCL
   if (multi_device) synchronization_seconds =
@@ -8055,7 +8150,9 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   if (!row_ends.empty()) stream_resources = List::create(
     Rcpp::Named("uploaded_graph_edges_this_call") = uploaded_edges,
     Rcpp::Named("graph_upload_payload_bytes") = uploaded_bytes,
-    Rcpp::Named("cached_csr_edges") = static_cast<double>(csr_cached_used));
+    Rcpp::Named("cached_csr_edges") = static_cast<double>(csr_cached_used),
+    Rcpp::Named("eligibility_metadata_bytes") =
+      static_cast<double>(tile_counts.capacity()) * sizeof(TileCount));
   return List::create(
     Rcpp::Named("backend_used") = multi_device ?
       "native_cuda_umap_coordinated_nccl" :
@@ -8074,6 +8171,8 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     Rcpp::Named("per_device_edge_visits") = per_device_visits,
     Rcpp::Named("per_device_row_visits") = per_device_rows,
     Rcpp::Named("delta_scale") = delta_scale,
+    Rcpp::Named("host_workspace_bytes_estimate") = host_bytes +
+      static_cast<double>(tile_counts.capacity()) * sizeof(TileCount),
     Rcpp::Named("graph_visit_seconds") = graph_visit_seconds,
     Rcpp::Named("device_step_seconds") = device_step_seconds,
     Rcpp::Named("owner_wall_seconds") = owner_wall_seconds,
@@ -9838,8 +9937,9 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
   double estimated = cpu_bytes + metal_bytes + cuda_host_bytes;
   const double device_limit = device_memory_limit == 0 ?
     memory_limit : device_memory_limit;
+  // An automatic CUDA limit is bounded by live free device memory below.
   if (estimated > memory_limit || (use_cuda &&
-      (!std::isfinite(device_limit) || device_limit <= 0)) ||
+      (std::isnan(device_limit) || device_limit <= 0)) ||
       values > std::numeric_limits<std::size_t>::max() / sizeof(double)) {
     Rcpp::stop("Streamed spectral initialization exceeds RAM budget.");
   }

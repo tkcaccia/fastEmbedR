@@ -2979,7 +2979,11 @@ __global__ void embed_epoch_coo_atomic_kernel(float* layout,
   if (gid >= n_edges_capacity) return;
 
   const int head = heads[gid];
-  const int tail = tails[gid] - static_cast<int>(csr);
+  int tail = tails[gid];
+  if constexpr (csr) {
+    if (tail <= 0) return;
+    --tail;
+  }
   if (head < 0 || head >= p.n || tail < 0 || tail >= p.n || head == tail) return;
 
   float weight = 0.0f;

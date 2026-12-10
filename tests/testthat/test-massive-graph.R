@@ -3242,7 +3242,12 @@ test_that("CUDA streams fuzzy UMAP edges without CPU fallback", {
     expect_true(csr[[2L]]$parameters$csr_device_cache)
     expect_equal(csr[[2L]]$resources$cached_csr_edges, graph$n_edges)
     uploaded <- csr[[1L]]$resources$uploaded_graph_edges_this_call
-    expect_gte(uploaded, csr[[1L]]$updates$edge_visits)
+    # Logical visits include the idle epoch-zero batch. Uploads can skip it.
+    expect_gte(uploaded + graph$n_edges, csr[[1L]]$updates$edge_visits)
+    no_cache_work <- csr[[1L]]$resources
+    expect_gte(no_cache_work$estimated_peak_ram_bytes, 128 * 1024^2 +
+        no_cache_work$layout_ram_bytes +
+        no_cache_work$eligibility_metadata_bytes)
     expect_lt(csr[[2L]]$resources$graph_upload_payload_bytes,
         csr[[1L]]$resources$graph_upload_payload_bytes)
     expect_equal(csr[[2L]]$updates$edge_visits, fitted$updates$edge_visits)

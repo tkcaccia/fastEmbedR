@@ -375,8 +375,8 @@ test_that("auto RAM probe respects host and container reports", {
     available <- fastEmbedR:::massive_linux_available_ram(
         meminfo, v2, v1)
     expect_equal(available, 805306368)
-    expect_warning(fastEmbedR:::massive_linux_cgroup_v2_available(
-        v2, file.path(directory, "missing-cgroup")), NA)
+    expect_warning(fastEmbedR:::massive_linux_cgroup_available(
+        v2, file.path(directory, "missing-cgroup"), 2L), NA)
     expect_equal(fastEmbedR:::massive_auto_memory_limit(
         "8GB", available), available)
     writeLines("max", file.path(v2, "memory.max"))
@@ -414,6 +414,43 @@ test_that("auto RAM probe respects host and container reports", {
         "unavailable")))
     expect_error(fastEmbedR:::massive_auto_memory_limit(
         "8GB", NA_real_), "cannot determine available RAM")
+})
+
+test_that("Linux cgroup headroom credits inactive clean file pages", {
+    v1 <- tempfile()
+    v2 <- tempfile()
+    group <- tempfile()
+    meminfo <- tempfile()
+    on.exit(unlink(c(v1, v2, group, meminfo), recursive = TRUE))
+    writeLines("MemAvailable: 450000000 kB", meminfo)
+    writeLines("0::/ada/job_1/child", group)
+    parent <- file.path(v2, "ada", "job_1")
+    dir.create(file.path(parent, "child"), recursive = TRUE)
+    writeLines("335544320000", file.path(parent, "memory.max"))
+    writeLines("122000000000", file.path(parent, "memory.current"))
+    available <- function() massive_linux_available_ram(meminfo, v2,
+        v1, group)
+    expect_equal(available(), 213544320000)
+    local_mocked_bindings(massive_available_ram_bytes = available,
+        massive_disk_available_cpp = function(...) 1e12,
+        .package = "fastEmbedR")
+    graph <- list(n_vertices = 1e9, n_edges = 30e9, index_dtype = "uint32",
+        weight_method = "tsne_uniform_ids")
+    plan <- function() massive_tsne_resource_plan(graph, list(ncol = 2L),
+        "unused.f32", 335544320000, "cpu", NULL, "resident_ids")
+    expect_error(plan(), "with 178.99 GiB usable")
+    writeLines(c("inactive_file 121000000000", "file_dirty 1000000000",
+        "file_writeback 500000000"), file.path(parent, "memory.stat"))
+    expect_equal(available(), 333044320000)
+    expect_equal(plan()$peak_ram, 288536870920)
+    writeLines("7:cpu,memory:/ada/job_1", group)
+    target <- file.path(v1, "ada", "job_1")
+    dir.create(target, recursive = TRUE)
+    writeLines("20000", file.path(target, "memory.limit_in_bytes"))
+    writeLines("12000", file.path(target, "memory.usage_in_bytes"))
+    writeLines(c("total_inactive_file 8000", "total_dirty 4000"),
+        file.path(target, "memory.stat"))
+    expect_equal(available(), 12000)
 })
 
 test_that("auto PCA cannot materialize beyond detected free RAM", {

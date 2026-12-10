@@ -248,7 +248,11 @@ __global__ void embed_epoch_coo_atomic_3d_kernel(
   const int id = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (id >= edges) return;
   const int head = heads[id];
-  const int tail = tails[id] - static_cast<int>(csr);
+  int tail = tails[id];
+  if constexpr (csr) {
+    if (tail <= 0) return;
+    --tail;
+  }
   if (head < 0 || head >= p.n || tail < 0 || tail >= p.n ||
       head == tail) return;
   float weight = 0.0f;

@@ -353,7 +353,8 @@ massive_umap_cuda_result <- function(result, plan, built,
     result$resources$device_graph_cache_bytes <- cache_bytes
     stream <- built$stream_resources
     result$resources$graph_feeder <- built$graph_feeder
-    result$resources <- c(result$resources, stream)
+    result$resources <- massive_umap_cuda_stream_resources(
+        result$resources, stream, built$host_workspace_bytes_estimate)
     result$resources$device_step_timing_scope <-
         if (is.null(plan$devices)) "kernel_wait" else
         "host_pack_copy_enqueue_and_slot_wait"
@@ -379,6 +380,12 @@ massive_umap_cuda_result <- function(result, plan, built,
             length(plan$devices) * device_layout
         } else 0
     result
+}
+
+massive_umap_cuda_stream_resources <- function(resources, stream, workspace) {
+    resources$estimated_peak_ram_bytes <- max(
+        resources$estimated_peak_ram_bytes, workspace %||% 0)
+    c(resources, stream)
 }
 
 massive_umap_cuda_resource_memory <- function(resources, plan,
@@ -570,8 +577,8 @@ massive_umap_optimize_plan <- function(graph, init, output,
         cpu_update, spectral)
     devices <- massive_umap_plan_storage(devices, backend,
         graph, init, layout_storage)
-    identity <- if (length(devices) > 0L)
-        massive_cuda_device_uuids(devices) else NULL
+    identity <- if (length(devices)) massive_cuda_device_uuids(devices)
+        else NULL
     controls <- massive_umap_validate_controls(n_epochs, negative_sample_rate,
         learning_rate, min_dist, repulsion_strength, seed, chunk_rows)
     if (backend == "cuda" && is.null(devices) &&
@@ -590,7 +597,7 @@ massive_umap_optimize_plan <- function(graph, init, output,
     edge_capacity <- if (backend == "cuda") {
         massive_umap_cuda_capacity(graph, layout$bytes,
             controls$chunk_rows, layout$limit, init$ncol, layout_storage,
-            devices, device_limit,
+            devices, device_limit, csr = isTRUE(controls$csr_device_cache),
             max_batch = if (is.list(memory_limit)) 4000000L else 1000000L)
     } else layout$metal_capacity
     list(output = path, layout_bytes = layout$bytes, backend = backend,
@@ -669,7 +676,7 @@ massive_umap_cuda_capacity <- function(graph, layout_bytes,
                                         dimensions, layout_storage,
                                         devices = NULL,
                                         device_limit = Inf,
-                                        max_batch = 1000000L) {
+                                        max_batch = 1000000L, csr = FALSE) {
     free_bytes <- if (is.null(devices)) {
         massive_cuda_memory_cpp()$free_bytes
     } else massive_auto_cuda_free(devices, graph$n_vertices)
@@ -684,10 +691,16 @@ massive_umap_cuda_capacity <- function(graph, layout_bytes,
     } else 0
     host_batches <- max(1L, length(devices))
     per_edge <- if (length(devices) > 1L) 48 else 16
+    host_bytes <- limit - 128 * 1024^2 - host_layout -
+        min(chunk_rows, 8192L) * dimensions * 4
+    host_capacity <- host_bytes / (per_edge * host_batches)
+    if (csr) {
+        csr_bytes <- host_bytes - 8
+        host_capacity <- min(host_capacity,
+            max(csr_bytes / 20, (csr_bytes - 12 * chunk_rows) / 8))
+    }
     capacity <- floor(min(graph$n_edges, max_batch, available / per_edge,
-        (limit - 128 * 1024^2 - host_layout -
-            min(chunk_rows, 8192L) * dimensions * 4) /
-            (per_edge * host_batches)))
+        host_capacity))
     if (!is.finite(capacity) || capacity < 1) {
         stop("CUDA layout or edge batch exceeds the RAM/VRAM ",
             "budget; no CPU fallback was used.", call. = FALSE)

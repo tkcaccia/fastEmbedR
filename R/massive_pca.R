@@ -24,26 +24,50 @@ massive_cgroup_number <- function(path) {
     suppressWarnings(as.numeric(value))
 }
 
-massive_linux_cgroup_v2_available <- function(v2, cgroup) {
+massive_cgroup_inactive_file <- function(directory, version, used) {
+    path <- file.path(directory, "memory.stat")
+    if (!file.exists(path)) return(0)
+    lines <- tryCatch(readLines(path,
+        warn = FALSE), error = function(e) character())
+    keys <- if (version == 2L) c("inactive_file", "file_dirty",
+        "file_writeback") else c("total_inactive_file", "total_dirty",
+        "total_writeback")
+    read_field <- function(key) {
+        field <- grep(paste0("^", key, " [0-9]+$"), lines, value = TRUE)
+        if (length(field) != 1L) return(0)
+        as.numeric(sub("^.* ", "", field))
+    }
+    values <- vapply(keys, read_field, 0)
+    if (any(!is.finite(values)) || values[[1L]] > used) return(0)
+    max(0, values[[1L]] - sum(values[-1L]))
+}
+
+massive_cgroup_available <- function(directory, version) {
+    names <- if (version == 2L) c("memory.max", "memory.current") else
+        c("memory.limit_in_bytes", "memory.usage_in_bytes")
+    limit <- massive_cgroup_number(file.path(directory, names[[1L]]))
+    used <- massive_cgroup_number(file.path(directory, names[[2L]]))
+    if (!is.finite(limit) || !is.finite(used) || used < 0) return(NA_real_)
+    # Linux charges inactive file cache to the cgroup until it reclaims it.
+    cache <- massive_cgroup_inactive_file(directory, version, used)
+    max(0, limit - (used - cache))
+}
+
+massive_linux_cgroup_available <- function(root, cgroup, version) {
     if (!file.exists(cgroup)) return(NA_real_)
     lines <- tryCatch(readLines(cgroup, warn = FALSE),
         error = function(e) character())
-    found <- grep("^0::/", lines, value = TRUE)
+    pattern <- if (version == 2L) "^0::/" else
+        "^[0-9]+:([^:,]+,)*memory(,[^:,]+)*:/"
+    found <- grep(pattern, lines, value = TRUE)
     if (length(found) != 1L) return(NA_real_)
-    relative <- sub("^0::/", "", found)
+    relative <- sub(pattern, "", found)
     segments <- strsplit(relative, "/", fixed = TRUE)[[1L]]
     if (any(segments %in% c(".", ".."))) return(NA_real_)
     available <- NA_real_
     repeat {
-        directory <- file.path(v2, relative)
-        limit <- massive_cgroup_number(file.path(directory, "memory.max"))
-        used <- massive_cgroup_number(file.path(directory,
-            "memory.current"))
-        if (is.finite(limit) && is.finite(used)) {
-            free <- max(0, limit - used)
-            available <- if (is.na(available)) free else
-                min(available, free)
-        }
+        free <- massive_cgroup_available(file.path(root, relative), version)
+        if (is.finite(free)) available <- min(available, free, na.rm = TRUE)
         if (!nzchar(relative)) break
         relative <- dirname(relative)
         if (identical(relative, ".")) relative <- ""
@@ -61,20 +85,10 @@ massive_linux_available_ram <- function(meminfo = "/proc/meminfo",
     if (length(found) != 1L) return(NA_real_)
     available <- as.numeric(sub(
         "^MemAvailable:[[:space:]]+([0-9]+).*", "\\1", found)) * 1024
-    nested <- massive_linux_cgroup_v2_available(v2, cgroup)
-    if (is.finite(nested)) available <- min(available, nested)
-    roots <- list(
-        c(file.path(v2, "memory.max"),
-            file.path(v2, "memory.current")),
-        c(file.path(v1, "memory.limit_in_bytes"),
-            file.path(v1, "memory.usage_in_bytes")))
-    for (paths in roots) {
-        limit <- massive_cgroup_number(paths[[1L]])
-        used <- massive_cgroup_number(paths[[2L]])
-        if (is.finite(limit) && is.finite(used))
-            available <- min(available, max(0, limit - used))
-    }
-    available
+    min(available, massive_linux_cgroup_available(v2, cgroup, 2L),
+        massive_linux_cgroup_available(v1, cgroup, 1L),
+        massive_cgroup_available(v2, 2L),
+        massive_cgroup_available(v1, 1L), na.rm = TRUE)
 }
 
 massive_macos_available_ram <- function(report = NULL) {
