@@ -37,6 +37,7 @@ reference:
     contents:
       - knn_graph
       - precompute_knn
+      - repair_embedding_neighbors
       - select_landmarks
       - project_landmark_model
       - transform_tsne
