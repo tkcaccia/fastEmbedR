@@ -343,3 +343,25 @@ test_that("UMAP leaves unsupported supplied repair inputs usable", {
         expect_true(all(is.finite(fit$layout)))
     }
 })
+
+test_that("UMAP neighbor repair accepts fractional byte budgets", {
+    skip_if_not(is.function(get0("faissr_duplicate_graph_repairs",
+        envir = asNamespace("faissR"), inherits = FALSE)))
+    available <- massive_macos_available_ram(c(
+        "The system has 8589934592 (524288 pages).",
+        "System-wide memory free percentage: 35%"))
+    expect_gt(available, floor(available))
+    testthat::local_mocked_bindings(
+        massive_available_ram_bytes = function() available,
+        .package = "fastEmbedR")
+    fixture <- neighbor_repair_fixture()
+    fit <- umap(fixture$data, nn = fixture$nn, keep_knn = TRUE,
+        backend = "cpu", n.cores = 1L)
+    expect_equal(fit$parameters$neighbor_repair$changed_rows, 34L)
+    expect_identical(fit$knn$indices[, 1:29], fixture$nn$indices[, 1:29])
+    expect_true(all(is.finite(fit$layout)))
+
+    explicit <- repair_embedding_neighbors(fixture$data, fixture$nn,
+        memory_limit = "0.1GB", n.cores = 1L)
+    expect_identical(explicit$neighbor_repair, fit$knn$neighbor_repair)
+})

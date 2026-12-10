@@ -51,7 +51,7 @@ repair_embedding_neighbors <- function(data, nn, slots = 1L, output = NULL,
     validate_embedding_neighbor_repair_metadata(prior, input$n)
     if (!is.null(prior) && prior$changed_rows > 0L) stop(
         "Graph repair requires the original KNN graph.", call. = FALSE)
-    limit <- massive_memory_bytes(memory_limit)
+    limit <- floor(massive_memory_bytes(memory_limit))
     repair <- get0("faissr_duplicate_graph_repairs",
         envir = asNamespace("faissR"), inherits = FALSE)
     if (!is.function(repair)) stop(
