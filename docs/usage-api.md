@@ -498,14 +498,11 @@ To reconstruct the original training rows, pass the complementary rows as
 `query_indices = fit$model$selection$query_indices`. With no indices, every
 supplied row is treated as a genuinely new observation.
 
-CPU projection uses exhaustive exact search below 5,000 reference rows and
-compiled faissR HNSW for larger searches across supported metrics. The HNSW
-route is calibrated for target recall 0.99 and reports that recall was not
-audited at runtime. Metal uses native exact search
-for small references and recall-tuned IVF-Flat for larger references, followed
-by native fixed-reference transform kernels. CUDA uses native exact search for
-smaller references and IVF-Flat for larger references; its KNN result remains
-device resident for the projection and refinement stages.
+faissR handles landmark projection search across the three backends. The
+selector accounts for reference and query shape, metric, and recall tier.
+Eligible choices include CPU Flat or HNSW and GPU Flat or IVF-Flat. CUDA Flat
+can return device buffers to the native projection and refinement stages.
+Measure the projection search recall separately from its target tier.
 
 ## File-Backed Workflows
 

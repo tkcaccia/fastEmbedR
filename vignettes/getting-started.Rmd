@@ -277,7 +277,7 @@ The two methods answer related but different questions.
 | Model | Weighted or binary KNN graph | Sparse affinities |
 | Main scale parameter | `n_neighbors` | `perplexity` |
 | Initialization | Graph-native initialization | Randomized PCA by default |
-| Repulsion | Sampled negative edges | Exact or FFT-grid negative gradient |
+| Repulsion | Sampled negative edges | FFT-interpolated negative gradient |
 | New data | Landmark projection | Fixed-reference transform |
 
 UMAP emphasizes local neighborhoods with some graph-level organization.
@@ -610,7 +610,7 @@ CPU transform as GPU work.
 Landmarking embeds a representative subset and places the remaining rows in
 that reference. It is never activated silently by `umap()` or `tsne()`.
 The final layout still has one row per input observation. Reference and
-projection searches use fastEmbedR's native KNN routes.
+projection searches use faissR.
 
 The one-call functions perform selection, reference fitting, query-to-reference
 neighbor search, projection, and optional fixed-reference refinement.
@@ -664,12 +664,9 @@ plot_embedding(fit_landmark_umap$layout, labels, "Landmark UMAP")
 par(old_par)
 ```
 
-CPU uses exhaustive exact query-to-reference search below 5,000 reference
-rows and compiled faissR HNSW for larger Euclidean searches. Other CPU
-metrics use native HNSW. On Metal and CUDA the native faissR selector uses the
-reference dimensions, query count, neighbor count, and recall tier to choose
-an available search method. Metal file-backed landmark projection uses Flat
-search. The result
+The faissR selector uses the reference shape, query count, neighbor count,
+metric, and recall tier to choose an eligible search method for each backend.
+Metal file-backed landmark projection uses Flat search. The result
 records landmark count, fraction, projection backend, and
 separate reference, query-KNN, and transform timings so a landmark
 approximation cannot be mistaken for a full embedding.
@@ -747,13 +744,12 @@ The backend argument has exactly three choices.
 
 | Backend | One-call KNN | Embedding implementation |
 | --- | --- | --- |
-| `"cpu"` | Exact below 5,000 rows; HNSW otherwise | Multithreaded C++ |
-| `"metal"` | Exact or IVF-Flat | Metal kernels |
-| `"cuda"` | Exact or IVF-Flat | CUDA kernels |
+| `"cpu"` | faissR Flat or HNSW | Multithreaded C++ |
+| `"metal"` | Eligible faissR Metal Flat, IVF-Flat, or CAGRA | Metal kernels |
+| `"cuda"` | Eligible faissR CUDA Flat, IVF-Flat, or CAGRA | CUDA kernels |
 
 CPU t-SNE uses a fast Fourier transform (FFT) grid. Metal uses native
-Objective-C++ kernels. CUDA uses RAPIDS cuVS search and keeps
-embedding buffers resident on the device.
+Objective-C++ kernels. Resident CUDA optimizers use device buffers.
 
 GPU use is explicit:
 
@@ -770,13 +766,12 @@ identity between devices or thread counts.
 
 ## Package boundary
 
-The package owns the matrix and KNN-input interfaces, native nearest-neighbor
-routes, PCA initialization, graph or affinity construction, low-dimensional
-optimization, landmark transformation, graph construction, community
+faissR owns native neighbor search. fastEmbedR owns the matrix and KNN-input
+interfaces, PCA initialization, graph or affinity construction,
+low-dimensional optimization, landmark transformation, community
 detection, quality metrics, and returned metadata. A plain host KNN object can
 be supplied as `indices` and `distances`, while a CUDA KNN result produced by
 `precompute_knn()` can remain device-resident through the CUDA embedding path.
-No external R nearest-neighbor package is called by the production workflow.
 
 ## UMAP implementation
 
