@@ -230,17 +230,17 @@ massive_umap_result <- function(plan, graph, init, built, saved,
         offset_dtype = graph$offset_dtype,
         row_id_dtype = graph$index_dtype,
         edge_positions = as.double(graph$n_edges))
-    result$optimizer <- if (plan$backend == "cpu" &&
-        plan$cpu_update == "synchronized")
+    result$optimizer <- if (plan$cpu_update == "synchronized")
         "synchronized_cpu_fixed_point" else if (plan$backend == "metal")
-        built$backend_used else if (
-            is.null(plan$devices))
+        built$backend_used else if (is.null(plan$devices))
         paste0("streamed_", plan$backend, "_sgd") else "synchronized_cuda_nccl"
     result$layout_storage <- if (plan$backend == "cuda" &&
         layout_storage == "memory") "device" else layout_storage
     result$parameters <- c(plan$parameters,
         list(checkpoint_every = saved$every, resumed_from_epoch = saved$epoch,
-            graph_mode = massive_umap_graph_mode(graph)))
+            graph_mode = massive_umap_graph_mode(graph)),
+        if (plan$cpu_update == "synchronized")
+            list(synchronized_clipping = built$synchronized_clipping))
     layout_ram <- massive_umap_layout_ram(plan, init, layout_storage)
     edge_bytes <- if (identical(graph$index_dtype, "uint64")) 12 else 8
     result$resources <- list(layout_ram_bytes = layout_ram,
@@ -257,8 +257,8 @@ massive_umap_result <- function(plan, graph, init, built, saved,
             (2 + (layout_storage == "mmap")) * checkpoint)
     if (plan$backend == "cuda") result <-
         massive_umap_cuda_result(result, plan, built, layout_storage)
-    if (plan$backend == "metal") result <-
-        massive_umap_metal_result(result, plan, built)
+    if (plan$backend == "metal")
+        result <- massive_umap_metal_result(result, plan, built)
     if (identical(plan$parameters$graph_storage, "resident_reciprocal"))
         result <- massive_umap_resident_result(result, built)
     result$updates <- built[c("positive_updates", "negative_updates")]

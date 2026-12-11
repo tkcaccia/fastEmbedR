@@ -6409,6 +6409,16 @@ void massive_umap_delta_add(std::atomic<std::int64_t>* delta,
                          std::memory_order_relaxed);
 }
 
+// Bound an interaction without changing its direction or its uncapped value.
+double massive_umap_l2_coefficient(double coefficient,
+    double squared_distance, double limit) {
+  if (std::isfinite(coefficient) &&
+      coefficient * coefficient * squared_distance > limit * limit) {
+    return std::copysign(limit / std::sqrt(squared_distance), coefficient);
+  }
+  return coefficient;
+}
+
 int massive_umap_synchronized_edge(const float* layout,
     std::atomic<std::int64_t>* delta, std::uint64_t head,
     std::uint64_t tail, int dimensions, double a, double b,
@@ -6424,11 +6434,11 @@ int massive_umap_synchronized_edge(const float* layout,
   }
   if (distance > 0.0) {
     const double power = fastembedr_umap_pow(distance, b);
-    const double coefficient = -2.0 * a * b * power /
-      (distance * (a * power + 1.0));
+    const double coefficient = massive_umap_l2_coefficient(
+      -2.0 * a * b * power / (distance * (a * power + 1.0)),
+      distance, 4.0);
     for (int axis = 0; axis < dimensions; ++axis) {
-      const auto gradient = alpha * massive_umap_clip(
-        coefficient * difference[axis]);
+      const auto gradient = alpha * (coefficient * difference[axis]);
       massive_umap_delta_add(delta, head * dimensions + axis,
                              gradient, scale);
       massive_umap_delta_add(delta, tail * dimensions + axis,
@@ -6448,12 +6458,13 @@ int massive_umap_synchronized_edge(const float* layout,
       negative_distance += difference[axis] * difference[axis];
     }
     if (negative_distance <= 0.0) continue;
-    const double coefficient = 2.0 * gamma * b /
-      ((0.001 + negative_distance) *
-       (a * fastembedr_umap_pow(negative_distance, b) + 1.0));
+    const double coefficient = massive_umap_l2_coefficient(
+      2.0 * gamma * b / ((0.001 + negative_distance) *
+        (a * fastembedr_umap_pow(negative_distance, b) + 1.0)),
+      negative_distance, 4.0);
     for (int axis = 0; axis < dimensions; ++axis) {
       massive_umap_delta_add(delta, head * dimensions + axis,
-        alpha * massive_umap_clip(coefficient * difference[axis]),
+        alpha * (coefficient * difference[axis]),
         scale);
     }
   }
@@ -6482,11 +6493,12 @@ int massive_umap_pair_negatives(const float* layout, std::uint64_t head,
       distance += difference[axis] * difference[axis];
     }
     if (distance <= 0.0) continue;
-    const double coefficient = 2.0 * gamma * b /
-      ((0.001 + distance) * (a * fastembedr_umap_pow(distance, b) + 1.0));
+    const double coefficient = massive_umap_l2_coefficient(
+      2.0 * gamma * b /
+        ((0.001 + distance) * (a * fastembedr_umap_pow(distance, b) + 1.0)),
+      distance, 4.0);
     for (int axis = 0; axis < dimensions; ++axis) {
-      const double gradient = alpha * massive_umap_clip(
-        coefficient * difference[axis]);
+      const double gradient = alpha * (coefficient * difference[axis]);
       channels[axis] += massive_umap_fixed_delta(gradient, scale);
     }
   }
@@ -6512,11 +6524,11 @@ int massive_umap_synchronized_pair(const float* layout,
   }
   if (distance > 0.0) {
     const double power = fastembedr_umap_pow(distance, b);
-    const double coefficient = -2.0 * a * b * power /
-      (distance * (a * power + 1.0));
+    const double coefficient = massive_umap_l2_coefficient(
+      -2.0 * a * b * power / (distance * (a * power + 1.0)),
+      distance, 4.0);
     for (int axis = 0; axis < dimensions; ++axis) {
-      const double gradient = alpha * massive_umap_clip(
-        coefficient * difference[axis]);
+      const double gradient = alpha * (coefficient * difference[axis]);
       const auto fixed = massive_umap_fixed_delta(gradient, scale);
       to_head[axis] = fixed * 2;
       to_tail[axis] = -to_head[axis];
@@ -6662,8 +6674,8 @@ massive_umap_synchronized_epoch(Graph& graph,
           counts[worker].second += sampled;
         };
         const auto due = [&](float weight) {
-          const double period = max_weight /
-            std::max(static_cast<double>(weight), 1e-6);
+          // Only positive, eligible weights reach this scheduler.
+          const double period = static_cast<double>(max_weight) / weight;
           return massive_umap_due(epoch, period) ?
             massive_umap_negative_count(epoch, period, negative_rate) : -1;
         };
@@ -6716,13 +6728,21 @@ massive_umap_synchronized_epoch(Graph& graph,
   for (const auto& error : errors) {
     if (error) std::rethrow_exception(error);
   }
-  parallel_rows(elements, workers,
+  parallel_rows(graph.vertices(), workers,
     [&](std::uint64_t begin, std::uint64_t end, int) {
-      for (auto i = begin; i < end; ++i) {
-        const double update = static_cast<double>(
-          delta[i].load(std::memory_order_relaxed)) / scale;
-        layout[i] += static_cast<float>(
-          std::max(-16.0, std::min(16.0, update)));
+      for (auto row = begin; row < end; ++row) {
+        const auto base = row * dimensions;
+        double update[3];
+        double squared_step = 0.0;
+        for (int axis = 0; axis < dimensions; ++axis) {
+          update[axis] = static_cast<double>(
+            delta[base + axis].load(std::memory_order_relaxed)) / scale;
+          squared_step += update[axis] * update[axis];
+        }
+        const double step = massive_umap_l2_coefficient(
+          1.0, squared_step, 16.0);
+        for (int axis = 0; axis < dimensions; ++axis)
+          layout[base + axis] += static_cast<float>(step * update[axis]);
       }
     });
   std::pair<std::uint64_t, std::uint64_t> total{};
@@ -6990,6 +7010,14 @@ List massive_umap_cpu_fit(Graph& graph, int row_bits,
     }
     delta_scale = std::exp2(std::floor(std::log2(
       std::min(limit, std::ldexp(1.0, 20)))));
+    // An edge contributes to two positive endpoints and can catch up
+    // at most two epochs' worth of negative sampling plus rounding.
+    const long double max_samples = negative_sample_rate == 0 ? 2.0L :
+      2.0L + 2.0L * negative_sample_rate + 2.0L;
+    const long double max_update = std::ceil(
+      static_cast<long double>(4.0 * learning_rate) * delta_scale + 0.5L);
+    if (graph.edges() * max_samples * max_update >= std::ldexp(1.0L, 63))
+      Rcpp::stop("Synchronized UMAP delta exceeds the fixed-point range.");
     delta.reset(new std::atomic<std::int64_t>[
       static_cast<std::size_t>(elements)]);
     if constexpr (!reciprocal) worker_offsets = massive_umap_worker_offsets(
@@ -7049,6 +7077,8 @@ List massive_umap_cpu_fit(Graph& graph, int row_bits,
     Rcpp::Named("n_vertices") = static_cast<double>(graph.vertices()),
     Rcpp::Named("n_edges") = static_cast<double>(graph.edges()),
     Rcpp::Named("optimizer_row_bits") = row_bits,
+    Rcpp::Named("synchronized_clipping") =
+      cpu_update == "synchronized" ? "l2_interaction_and_epoch" : "",
     Rcpp::Named("resident_update_strategy") =
       reciprocal && std::fegetround() == FE_TONEAREST ?
         "paired_prefetch_fixed_point" : "direct_fixed_point",

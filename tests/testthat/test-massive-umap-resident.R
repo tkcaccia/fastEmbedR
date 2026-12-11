@@ -347,3 +347,63 @@ test_that("native resident UMAP admits a wide CSR shape before RAM check", {
         resident_graph = TRUE), "Resident UMAP graph exceeds RAM budget")
     expect_false(file.exists(path))
 })
+
+test_that("synchronized UMAP limits vector steps in any orientation", {
+    root <- tempfile("resident-umap-vector-step-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    for (dims in 2:3) {
+        src <- resident_umap_fixture(file.path(root, dims), dims)
+        rotation <- diag(dims)
+        angle <- 0.340339204
+        rotation[1:2, 1:2] <- matrix(
+            c(cos(angle), sin(angle), -sin(angle), cos(angle)), 2L)
+        initial <- matrix(sin(seq_len(src$n * dims) * .241) / 100,
+            src$n, dims)
+        fit <- function(label, positions) {
+            path <- file.path(root, paste0(label, dims, ".f32"))
+            writeBin(as.vector(t(positions)), path, size = 4L,
+                endian = "little")
+            result <- massive_umap_optimize(src$graph,
+                init = massive_matrix(path, src$n, dims),
+                output = paste0(path, ".layout.f32"), backend = "cpu",
+                resident_graph = TRUE, cpu_update = "synchronized",
+                n_epochs = 2L, seed = 27L, n.cores = 2L,
+                memory_limit = "512MB")
+            expect_identical(result$parameters$synchronized_clipping,
+                "l2_interaction_and_epoch")
+            massive_read_rows(result, 1L, src$n)
+        }
+        matched <- fit("unrotated", initial)
+        rotated <- fit("rotated", initial %*% rotation)
+        expect_lt(max(abs(matched %*% rotation - rotated)), 2e-5)
+        moves <- sqrt(rowSums((matched - initial)^2))
+        expect_lte(max(moves), 16.00001)
+        expect_gt(max(moves), 15.99)
+    }
+})
+
+
+test_that("synchronized UMAP supports tiny positive graph weights", {
+    root <- tempfile("resident-umap-relative-weights-")
+    src <- resident_umap_fixture(root, 2L)
+    on.exit(unlink(root, recursive = TRUE))
+    fit <- function(graph, name, resident) massive_umap_optimize(graph,
+        src$initial, file.path(root, paste0(name, ".f32")),
+        n_epochs = 8L, memory_limit = "512MB", n.cores = 2L,
+        cpu_update = "synchronized", resident_graph = resident)
+    original <- fit(src$graph, "original", TRUE)
+    weights <- src$graph$weights_path
+    input <- readBin(weights, "double", n = src$graph$n_edges, size = 4L,
+        endian = "little")
+    writeBin(input / 2^24, weights, size = 4L, endian = "little")
+    tiny <- massive_csr_graph(src$prefix, src$n)
+    tiny$symmetrized <- TRUE
+    tiny$weight_method <- "umap_fuzzy_union"
+    resident <- fit(tiny, "resident", TRUE)
+    streamed <- fit(tiny, "streamed", FALSE)
+    expect_identical(resident$updates, original$updates)
+    expect_identical(streamed$updates, original$updates)
+    expect_length(unique(unname(tools::md5sum(
+        c(original$path, resident$path, streamed$path)))), 1L)
+})
