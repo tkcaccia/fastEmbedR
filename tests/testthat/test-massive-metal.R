@@ -335,7 +335,7 @@ test_that("full-graph Metal UMAP streams a prepared fuzzy graph", {
     expect_identical(fit$resources$effective_cpu_workers, 1L)
     expect_identical(fit$resources$metal_memory_model,
         "unified_shared")
-    expect_equal(fit$resources$edge_batch_capacity, 65536L)
+    expect_equal(fit$resources$edge_batch_capacity, graph$n_edges)
     expect_gt(fit$resources$observed_metal_owned_buffer_peak_bytes,
         2 * rows * 8L)
     expect_identical(fit$resources$metal_memory_measurement_scope,

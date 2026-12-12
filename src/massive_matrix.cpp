@@ -39,6 +39,7 @@
 #include "massive_umap_metal.h"
 #include "metal_umap_ordered_tail.h"
 #include "massive_umap_metal_index.h"
+#include "metal_umap_delta_slots.h"
 #include "massive_umap_sampling.h"
 #include "csr_edge_tiles.h"
 #include "massive_tsne_cuda.h"
@@ -6341,8 +6342,13 @@ List massive_read_contracted_cpp(std::string path,
 
 namespace {
 
-double massive_umap_clip(double value) {
-  return std::max(-4.0, std::min(4.0, value));
+double massive_umap_l2_coefficient(double coefficient,
+    double squared_distance, double limit) {
+  if (std::isfinite(coefficient) &&
+      coefficient * coefficient * squared_distance > limit * limit) {
+    return std::copysign(limit / std::sqrt(squared_distance), coefficient);
+  }
+  return coefficient;
 }
 
 void massive_umap_attract(float* layout,
@@ -6358,11 +6364,10 @@ void massive_umap_attract(float* layout,
   }
   if (distance <= 0.0) return;
   const double power = fastembedr_umap_pow(distance, b);
-  const double coefficient = -2.0 * a * b * power /
-    (distance * (a * power + 1.0));
+  const double coefficient = massive_umap_l2_coefficient(
+    -2.0 * a * b * power / (distance * (a * power + 1.0)), distance, 4.0);
   for (int axis = 0; axis < dimensions; ++axis) {
-    const auto gradient = alpha * massive_umap_clip(
-      coefficient * difference[axis]);
+    const auto gradient = alpha * (coefficient * difference[axis]);
     layout[head * dimensions + axis] += gradient;
     layout[tail * dimensions + axis] -= gradient;
   }
@@ -6380,12 +6385,12 @@ void massive_umap_repulse(float* layout,
     distance += difference[axis] * difference[axis];
   }
   if (distance <= 0.0) return;
-  const double coefficient = 2.0 * gamma * b /
-    ((0.001 + distance) *
-      (a * fastembedr_umap_pow(distance, b) + 1.0));
+  const double coefficient = massive_umap_l2_coefficient(
+    2.0 * gamma * b / ((0.001 + distance) *
+      (a * fastembedr_umap_pow(distance, b) + 1.0)), distance, 4.0);
   for (int axis = 0; axis < dimensions; ++axis) {
-    layout[head * dimensions + axis] += alpha * massive_umap_clip(
-      coefficient * difference[axis]);
+    layout[head * dimensions + axis] +=
+      alpha * (coefficient * difference[axis]);
   }
 }
 
@@ -6410,14 +6415,7 @@ void massive_umap_delta_add(std::atomic<std::int64_t>* delta,
 }
 
 // Bound an interaction without changing its direction or its uncapped value.
-double massive_umap_l2_coefficient(double coefficient,
-    double squared_distance, double limit) {
-  if (std::isfinite(coefficient) &&
-      coefficient * coefficient * squared_distance > limit * limit) {
-    return std::copysign(limit / std::sqrt(squared_distance), coefficient);
-  }
-  return coefficient;
-}
+
 
 int massive_umap_synchronized_edge(const float* layout,
     std::atomic<std::int64_t>* delta, std::uint64_t head,
@@ -6827,34 +6825,50 @@ void massive_umap_write_layout(const float* layout,
 
 class MappedUmapLayout {
  public:
-  MappedUmapLayout(const std::string& output, MatrixSource& init,
-                   std::uint64_t vertices, int dimensions,
-                   int chunk_rows, std::uint64_t bytes, bool resume)
+  MappedUmapLayout(const std::string& output, std::uint64_t bytes, bool resume)
       : partial_(output + ".part"), mapped_(nullptr), bytes_(bytes) {
 #if defined(__unix__) || defined(__APPLE__)
     if (bytes > std::numeric_limits<std::size_t>::max() ||
         bytes > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max())) {
       Rcpp::stop("UMAP layout exceeds the mmap address range.");
     }
-    const int flags = resume ? O_WRONLY | O_NOFOLLOW :
-      O_WRONLY | O_CREAT | O_EXCL;
-    const int output_fd = open(partial_.c_str(), flags, 0666);
-    if (output_fd < 0) {
-      Rcpp::stop("Cannot open UMAP mapped output .part file.");
+    const int flags = resume ? O_RDWR | O_NOFOLLOW :
+      O_RDWR | O_CREAT | O_EXCL;
+    fd_ = open(partial_.c_str(), flags, 0666);
+    if (fd_ < 0) Rcpp::stop("Cannot open UMAP mapped output .part file.");
+    struct stat info{};
+    if (fstat(fd_, &info) != 0 || !S_ISREG(info.st_mode) ||
+        (resume && (info.st_size < 0 ||
+         static_cast<std::uint64_t>(info.st_size) != bytes)) ||
+        (!resume && ftruncate(fd_, static_cast<off_t>(bytes)) != 0)) {
+      close(fd_);
+      fd_ = -1;
+      Rcpp::stop("UMAP mapped .part file does not match the output extent.");
     }
-    if (resume) {
-      struct stat info{};
-      if (fstat(output_fd, &info) != 0 || !S_ISREG(info.st_mode) ||
-          info.st_size < 0 ||
-          static_cast<std::uint64_t>(info.st_size) != bytes ||
-          ftruncate(output_fd, 0) != 0) {
-        close(output_fd);
-        Rcpp::stop("UMAP mapped .part file does not match checkpoint.");
-      }
-    }
-    std::FILE* raw_stream = fdopen(output_fd, "wb");
+#else
+    Rcpp::stop("Writable UMAP mmap is unavailable on this system.");
+#endif
+  }
+
+  MappedUmapLayout(const std::string& output, MatrixSource& init,
+                   std::uint64_t vertices, int dimensions,
+                   int chunk_rows, std::uint64_t bytes, bool resume)
+      : MappedUmapLayout(output, bytes, resume) {
+    fill(vertices, dimensions, chunk_rows,
+      [&](std::uint64_t row, std::uint64_t count, float* buffer) {
+        init.read_rows(row, count, buffer);
+      });
+  }
+
+  template<class ReadRows>
+  void fill(std::uint64_t vertices, int dimensions, int chunk_rows,
+            const ReadRows& read) {
+#if defined(__unix__) || defined(__APPLE__)
+    const int copy = dup(fd_);
+    if (copy < 0) Rcpp::stop("Cannot duplicate UMAP mapped output descriptor.");
+    std::FILE* raw_stream = fdopen(copy, "r+b");
     if (raw_stream == nullptr) {
-      close(output_fd);
+      close(copy);
       Rcpp::stop("Cannot open UMAP mapped output stream.");
     }
     const auto close_stream = [](std::FILE* handle) {
@@ -6868,7 +6882,7 @@ class MappedUmapLayout {
     for (std::uint64_t row = 0; row < vertices;) {
       const auto count = std::min<std::uint64_t>(block,
                                                 vertices - row);
-      init.read_rows(row, count, buffer.data());
+      read(row, count, buffer.data());
       const auto elements = static_cast<std::size_t>(count) * dimensions;
       if (std::fwrite(buffer.data(), sizeof(float), elements,
                       stream.get()) != elements) {
@@ -6880,11 +6894,8 @@ class MappedUmapLayout {
     if (std::fclose(stream.release()) != 0) {
       Rcpp::stop("UMAP mapped output close failed.");
     }
-    const int fd = open(partial_.c_str(), O_RDWR);
-    if (fd < 0) Rcpp::stop("Cannot open UMAP mapped output.");
-    void* address = mmap(nullptr, static_cast<std::size_t>(bytes),
-                         PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
+    void* address = mmap(nullptr, static_cast<std::size_t>(bytes_),
+                         PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
     if (address == MAP_FAILED) Rcpp::stop("Cannot mmap UMAP output.");
     mapped_ = static_cast<float*>(address);
 #else
@@ -6894,6 +6905,7 @@ class MappedUmapLayout {
 
   ~MappedUmapLayout() {
 #if defined(__unix__) || defined(__APPLE__)
+    if (fd_ >= 0) close(fd_);
     if (mapped_ != nullptr) munmap(mapped_,
                                   static_cast<std::size_t>(bytes_));
 #endif
@@ -6924,6 +6936,7 @@ class MappedUmapLayout {
   std::string partial_;
   float* mapped_;
   std::uint64_t bytes_;
+  int fd_ = -1;
 };
 
 template <typename Graph>
@@ -7314,6 +7327,8 @@ List massive_umap_metal_fit(Graph& graph, const std::string& init_path,
     std::uint64_t initial_positive, std::uint64_t initial_negative,
     int checkpoint_every, SEXP checkpoint_callback,
     const std::string& layout_storage, int cpu_workers) {
+  edge_capacity = static_cast<int>(std::min<std::uint64_t>(
+    edge_capacity, std::max<std::uint64_t>(graph.edges(), 1)));
   constexpr auto endpoint_width = Graph::index_size();
   using Endpoint = std::conditional_t<endpoint_width == 8,
                                       std::uint64_t, std::uint32_t>;
@@ -7323,13 +7338,19 @@ List massive_umap_metal_fit(Graph& graph, const std::string& init_path,
                         graph.vertices(), n_components);
   const auto elements = shape.elements;
   const auto bytes = shape.bytes;
-  const auto staging_bytes = layout_storage == "memory" ? bytes :
-    static_cast<std::uint64_t>(std::min(chunk_rows, 8192)) *
-      n_components * 4;
-  const double required = 128.0 * 1024 * 1024 +
-    bytes * 2.0 + staging_bytes +
-      edge_capacity * (endpoint_width == 8 ? 48.0 : 32.0);
-  if (!std::isfinite(memory_limit_bytes) ||
+  const auto staging_bytes = static_cast<std::uint64_t>(
+    std::min(chunk_rows, 8192)) * n_components * 4;
+  const auto delta = metal_umap_delta::delta_bytes(
+    graph.vertices(), edge_capacity, n_components);
+  const auto labels = metal_umap_delta::label_bytes(edge_capacity);
+  const auto host_bytes = bytes + static_cast<double>(
+    staging_bytes + metal_umap_delta::workspace_bytes(
+      edge_capacity, endpoint_width)) +
+    edge_capacity * (2.0 * endpoint_width + 12.0) + 128.0 * 1024 * 1024;
+  const auto device_bytes = bytes + static_cast<double>(delta + labels) +
+    edge_capacity * (2.0 * endpoint_width + 16.0) + 8.0 * 65536;
+  const double required = host_bytes + device_bytes;
+  if (!std::isfinite(memory_limit_bytes) || memory_limit_bytes > (1ULL << 53) ||
       required > memory_limit_bytes) {
     Rcpp::stop("Metal UMAP layout exceeds the shared-memory budget.");
   }
@@ -7447,28 +7468,26 @@ List massive_umap_metal_fit(Graph& graph, const std::string& init_path,
     }
   }
   std::unique_ptr<MappedUmapLayout> mapped;
-  std::vector<float> resident;
-  if (layout_storage == "mmap") {
-    mapped.reset(new MappedUmapLayout(output, init, graph.vertices(),
-                                     n_components, chunk_rows, bytes,
-                                     start_epoch > 0));
-  } else {
-    resident.resize(static_cast<std::size_t>(elements));
-    for (std::uint64_t row = 0; row < graph.vertices();) {
-      const auto count = std::min<std::uint64_t>(chunk_rows,
-        graph.vertices() - row);
-      init.read_rows(row, count, resident.data() + row * n_components);
-      row += count;
-    }
-  }
-  float* layout = mapped ? mapped->data() : resident.data();
+  if (layout_storage == "mmap")
+    mapped = std::make_unique<MappedUmapLayout>(output, bytes, start_epoch > 0);
+  const auto read_init = [&](std::uint64_t row, std::uint64_t count,
+                             float* values) {
+    init.read_rows(row, count, values);
+  };
   using MetalContext = std::unique_ptr<void, decltype(
     &fastembedr_massive_umap_metal_destroy)>;
-  MetalContext context(fastembedr_massive_umap_metal_create(
-    layout, graph.vertices(), n_components,
+  MetalContext context(fastembedr_massive_umap_metal_create_streamed(
+    read_init, graph.vertices(), n_components, std::min(chunk_rows, 8192),
     n_epochs, negative_sample_rate, learning_rate,
     curve.first, curve.second, repulsion_strength, seed, endpoint_width),
     fastembedr_massive_umap_metal_destroy);
+  const auto read_layout = [&](std::uint64_t row, std::uint64_t count,
+                               float* values) {
+    fastembedr_massive_umap_metal_download_rows(
+      context.get(), row, count, values);
+  };
+  fastembedr_massive_umap_metal_set_budget(context.get(),
+    static_cast<std::uint64_t>(memory_limit_bytes - host_bytes));
   std::vector<Endpoint> heads(edge_capacity), tails(edge_capacity);
   std::vector<int> negatives(edge_capacity);
   std::vector<std::uint64_t> edge_ordinals(edge_capacity);
@@ -7507,19 +7526,34 @@ List massive_umap_metal_fit(Graph& graph, const std::string& init_path,
     if (checkpoint_every > 0 &&
         ((epoch + 1) % checkpoint_every == 0 ||
           epoch + 1 == n_epochs)) {
-      fastembedr_massive_umap_metal_download(
-        context.get(), layout);
       const auto snapshot = output + ".epoch_" +
         std::to_string(epoch + 1) + ".f32";
-      massive_umap_write_layout(layout, snapshot,
-        graph.vertices(), n_components, chunk_rows, bytes);
+      Float32Sink sink(snapshot);
+      const auto block = std::min(chunk_rows, 8192);
+      std::vector<float> buffer(static_cast<std::size_t>(block) * n_components);
+      for (std::uint64_t row = 0; row < graph.vertices();) {
+        const auto count = std::min<std::uint64_t>(
+          block, graph.vertices() - row);
+        read_layout(row, count, buffer.data());
+        sink.append(buffer.data(), count * n_components);
+        row += count;
+        Rcpp::checkUserInterrupt();
+      }
+      sink.finish(bytes);
       Rcpp::Function callback(checkpoint_callback);
       callback(epoch + 1, snapshot,
         static_cast<double>(positive),
         static_cast<double>(negative));
     }
   }
-  fastembedr_massive_umap_metal_download(context.get(), layout);
+  std::vector<float> resident;
+  if (mapped) {
+    mapped->fill(graph.vertices(), n_components, chunk_rows, read_layout);
+  } else {
+    resident.resize(static_cast<std::size_t>(elements));
+    fastembedr_massive_umap_metal_download(context.get(), resident.data());
+  }
+  float* layout = mapped ? mapped->data() : resident.data();
   const auto peak_buffers =
     fastembedr_massive_umap_metal_peak_buffers(context.get());
   context.reset();
@@ -7591,6 +7625,12 @@ List massive_umap_metal_fit(Graph& graph, const std::string& init_path,
       grouped ? static_cast<double>(workspace) : 0.0,
     Rcpp::Named("metal_seconds") = metal_seconds,
     Rcpp::Named("snapshot_edge_reader") = "csr_scan",
+    Rcpp::Named("metal_epoch_host_layout_bytes") = 0.0,
+    Rcpp::Named("metal_device_buffer_bytes_bound") = device_bytes,
+    Rcpp::Named("metal_optimizer_workspace_bound") = required,
+    Rcpp::Named("metal_delta_storage") = "bounded_touched_vertex_slots",
+    Rcpp::Named("metal_coordinate_update_policy") = "euclidean_norm_limited",
+    Rcpp::Named("metal_fixed_point_policy") = "checked_q16_stop_before_output",
     Rcpp::Named("cache_budget_insufficient") = cached,
     Rcpp::Named("observed_metal_owned_buffer_peak_bytes") =
       static_cast<double>(peak_buffers),

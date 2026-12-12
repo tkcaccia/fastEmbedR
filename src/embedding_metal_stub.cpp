@@ -16,9 +16,25 @@ FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
   Rcpp::stop("Full-graph Metal UMAP requires macOS Metal.");
 }
 
+void* fastembedr_massive_umap_metal_create_streamed(
+    const MetalUmapLayoutReader&, std::uint64_t, int, int, int, int,
+    double, double, double, double, int, std::uint32_t) {
+  Rcpp::stop("Full-graph Metal UMAP requires macOS Metal.");
+}
+
+void fastembedr_massive_umap_metal_download_rows(
+    void*, std::uint64_t, std::uint64_t, float*) {
+  Rcpp::stop("Full-graph Metal UMAP requires macOS Metal.");
+}
+
 extern "C" void* fastembedr_massive_umap_metal_create(
     const float*, std::uint64_t, int, int, int, double, double, double,
     double, int, std::uint32_t) {
+  Rcpp::stop("Full-graph Metal UMAP requires macOS Metal.");
+}
+
+extern "C" void fastembedr_massive_umap_metal_set_budget(
+    void*, std::uint64_t) {
   Rcpp::stop("Full-graph Metal UMAP requires macOS Metal.");
 }
 

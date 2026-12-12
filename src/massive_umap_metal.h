@@ -45,11 +45,25 @@ FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
     const std::function<void(std::int32_t*)>& initialize,
     const std::function<std::uint64_t(const std::int32_t*)>& finish);
 
+using MetalUmapLayoutReader = std::function<void(
+  std::uint64_t, std::uint64_t, float*)>;
+
+void* fastembedr_massive_umap_metal_create_streamed(
+    const MetalUmapLayoutReader& read, std::uint64_t vertices,
+    int dimensions, int block_rows, int epochs, int negatives,
+    double learning_rate, double a, double b, double repulsion,
+    int seed, std::uint32_t endpoint_bytes);
+void fastembedr_massive_umap_metal_download_rows(void* context,
+    std::uint64_t start, std::uint64_t count, float* output);
+
 extern "C" {
 void* fastembedr_massive_umap_metal_create(const float* init,
     std::uint64_t vertices, int dimensions, int epochs, int negatives,
     double learning_rate, double a, double b, double repulsion,
     int seed, std::uint32_t endpoint_bytes = 0);
+// The budget covers the shared GPU layout and all edge-batch buffers.
+void fastembedr_massive_umap_metal_set_budget(void* context,
+                                             std::uint64_t bytes);
 std::uint64_t fastembedr_massive_umap_metal_step(void* context,
     const void* heads, const void* tails, const int* negative_counts,
     const std::uint64_t* edge_ordinals, int count, int epoch);

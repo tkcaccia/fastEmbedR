@@ -90,13 +90,47 @@ test_that("Metal t-SNE reports graph-only streaming scope", {
         resources$graph_upload_peak_bytes_estimate)
 })
 
-test_that("file-backed Metal UMAP retains its admission estimate", {
+test_that("file-backed Metal UMAP budgets its bounded optimizer buffers", {
+    testthat::local_mocked_bindings(
+        massive_available_ram_bytes = function() 32e9,
+        .package = "fastEmbedR")
     plan <- fastEmbedR:::massive_umap_plan_layout(
         list(n_vertices = 1000000, max_degree = 30L),
         list(ncol = 2L), list(chunk_rows = 8192L),
         "8GB", "metal", "memory", "sgd")
-    expected <- 128 * 1024^2 + 2 * 8000000 +
-        65536 * 36 + 8000000
-    expect_equal(plan$peak_ram_estimate, expected)
+    expect_equal(plan$peak_ram_estimate, 157361152)
+    expect_equal(plan$delta_bytes, 1048576)
     expect_lt(plan$peak_ram_estimate, plan$limit)
+
+    graph <- list(n_vertices = 1e9, max_degree = 1000000L,
+        indices_path = "graph.indices.u64")
+    plan <- fastEmbedR:::massive_umap_plan_layout(graph, list(ncol = 3L),
+        list(chunk_rows = 8192L), "25GB", "metal", "mmap", "sgd")
+    expect_equal(plan$peak_ram_estimate, 24277171968)
+    expect_equal(plan$delta_bytes, 24000000)
+    expect_error(fastEmbedR:::massive_umap_plan_layout(
+        graph, list(ncol = 3L), list(chunk_rows = 8192L),
+        "22GB", "metal", "mmap", "sgd"), "exceeds `memory_limit`")
+})
+
+test_that("Metal UMAP reports the native bounded memory fields", {
+    result <- list(resources = list(estimated_peak_ram_bytes = 400,
+        delta_ram_bytes = 16), parameters = list())
+    plan <- list(peak_ram_estimate = 400, layout_bytes = 150,
+        edge_capacity = 10L)
+    native <- list(backend_used = "metal_snapshot_cpu_ordered_tail",
+        cpu_tail_epochs = 25L, cpu_tail_workspace_estimate_bytes = 30,
+        metal_optimizer_workspace_bound = 400,
+        metal_device_buffer_bytes_bound = 170,
+        metal_epoch_host_layout_bytes = 0,
+        observed_metal_owned_buffer_peak_bytes = 154,
+        metal_seconds = 3, cpu_tail_seconds = 1,
+        metal_delta_storage = "bounded_touched_vertex_slots")
+    fit <- fastEmbedR:::massive_umap_metal_result(result, plan, native)
+    expect_equal(fit$resources$estimated_peak_ram_bytes, 430)
+    expect_equal(fit$resources$metal_buffer_bytes_estimate, 170)
+    expect_equal(fit$resources$metal_epoch_host_layout_bytes, 0)
+    expect_equal(fit$resources$delta_ram_bytes, 16)
+    expect_identical(fit$parameters$metal_delta_storage,
+        "bounded_touched_vertex_slots")
 })

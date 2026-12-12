@@ -211,9 +211,7 @@ massive_umap_layout_ram <- function(plan, init, layout_storage) {
         plan$edge_capacity * (if (length(plan$devices) > 1L)
             48 * length(plan$devices) else 16))
     if (plan$backend == "metal") return(
-        (if (layout_storage == "memory") 3 * plan$layout_bytes
-        else 2 * plan$layout_bytes + min(plan$chunk_rows, 8192L) *
-            init$ncol * 4) + plan$edge_capacity * 32)
+        plan$layout_bytes + min(plan$chunk_rows, 8192L) * init$ncol * 4)
     if (layout_storage == "memory") return(plan$layout_bytes)
     min(plan$chunk_rows, 8192L) * init$ncol * 4
 }
@@ -311,17 +309,22 @@ massive_umap_metal_result <- function(result, plan, built) {
     result$parameters$cpu_tail_execution <- built$cpu_tail_execution
     result$resources$cpu_tail_workspace_estimate_bytes <-
         built$cpu_tail_workspace_estimate_bytes
+    result$resources$metal_epoch_host_layout_bytes <-
+        built$metal_epoch_host_layout_bytes
     result$resources$estimated_peak_ram_bytes <- max(
-        result$resources$estimated_peak_ram_bytes, plan$peak_ram_estimate +
+        result$resources$estimated_peak_ram_bytes,
+        (built$metal_optimizer_workspace_bound %||% plan$peak_ram_estimate) +
             max(0, built$cpu_tail_workspace_estimate_bytes))
     result$parameters$coordinate_offset_bits <- built$coordinate_offset_bits
     result$parameters$endpoint_index_bits <- built$endpoint_index_bits
-    edge_bytes <- if (identical(built$endpoint_index_bits, 64L)) 32 else 24
+    result$parameters$metal_delta_storage <- built$metal_delta_storage
+    if (is.null(built$metal_delta_storage)) result$resources$delta_ram_bytes <-
+        NULL
     result$resources <- c(result$resources,
         list(metal_memory_model = "unified_shared",
-            metal_buffer_bytes_estimate = if (built$cpu_tail_epochs == 0)
-                built$observed_metal_owned_buffer_peak_bytes else
-                2 * plan$layout_bytes + edge_bytes * plan$edge_capacity,
+            metal_buffer_bytes_estimate =
+                built$metal_device_buffer_bytes_bound %||%
+                built$observed_metal_owned_buffer_peak_bytes,
             observed_metal_owned_buffer_peak_bytes =
                 built$observed_metal_owned_buffer_peak_bytes,
             metal_memory_measurement_scope = "peak_owned_optimizer_buffers",
@@ -541,25 +544,39 @@ massive_umap_checkpoint_commit <- function(plan, sidecar, signature,
     state$previous <- snapshot
 }
 
+massive_umap_metal_workspace <- function(graph, init, staged, capacity) {
+    width <- if (isTRUE(endsWith(as.character(graph$indices_path), ".u64")))
+        8 else 4
+    layout <- graph$n_vertices * init$ncol * 4
+    delta <- min(graph$n_vertices, 2 * capacity) * init$ncol * 4
+    labels <- 8 * capacity
+    slot_table <- 2^ceiling(log2(4 * capacity)) * (width + 4)
+    host <- layout + staged + slot_table +
+        capacity * (2 * width + 12) + 128 * 1024^2
+    device <- layout + delta + labels + capacity * (2 * width + 16) +
+        8 * 65536
+    list(total = host + device, delta = delta)
+}
+
 massive_umap_plan_layout <- function(graph, init, controls,
         memory_limit, backend, layout_storage, cpu_update) {
     bytes <- graph$n_vertices * init$ncol * 4
     limit <- massive_auto_memory_limit(memory_limit)
     capacity <- if (backend == "metal") as.integer(
-        min(1e6, max(65536, graph$max_degree))) else NULL
+        max(1, min(1e6, graph$n_edges,
+            max(65536, graph$max_degree)))) else NULL
     staged <- min(controls$chunk_rows, 8192L) * init$ncol * 4
-    resident <- if (backend == "metal") {
-        wide <- isTRUE(endsWith(as.character(graph$indices_path), ".u64"))
-        edge_bytes <- if (wide) 52 else 36
-        2 * bytes + capacity * edge_bytes +
-            if (layout_storage == "memory") bytes else staged
-    } else if (layout_storage == "managed" ||
+    resident <- if (layout_storage == "managed" ||
         (layout_storage == "memory" && backend == "cpu"))
         bytes else staged
     delta <- if (backend == "cpu" && cpu_update == "synchronized")
         bytes * 2 else 0
-    required <- 128 * 1024^2 + delta +
-        if (backend == "metal") resident else resident * 1.25
+    required <- 128 * 1024^2 + delta + resident * 1.25
+    if (backend == "metal") {
+        workspace <- massive_umap_metal_workspace(graph, init, staged, capacity)
+        required <- workspace$total
+        delta <- workspace$delta
+    }
     if (!is.finite(bytes) || required > limit) stop(
         "UMAP layout exceeds `memory_limit`.", call. = FALSE)
     list(bytes = bytes, limit = limit, metal_capacity = capacity,
