@@ -61,7 +61,6 @@
 #include "umap_optimizer_common.h"
 #include "umap_csr_cache.h"
 #include "resident_umap_tiles.h"
-#include "resident_umap_framed.h"
 #ifdef FASTEMBEDR_HAS_CUDA
 #include "graph_clustering_cuda_api.h"
 #endif
@@ -7198,9 +7197,8 @@ List massive_umap_optimize_cpp(std::string offsets_path,
       init_path == output + ".part") {
     Rcpp::stop("UMAP mapped input cannot be its output .part file.");
   }
-  const bool framed_input = offsets_path.empty() && weights_path.empty();
-  if (framed_input && !resident_graph)
-    Rcpp::stop("A framed UMAP graph requires resident CPU optimization.");
+  if (offsets_path.empty() || indices_path.empty() || weights_path.empty())
+    Rcpp::stop("UMAP requires raw CSR offsets, indices, and weights.");
   if (resident_graph) {
     const auto rows = whole_number(n_vertices, "n_vertices");
     if (!std::isfinite(memory_limit_bytes))
@@ -7217,36 +7215,12 @@ List massive_umap_optimize_cpp(std::string offsets_path,
     const auto elapsed_since = [](Clock::time_point start) {
       return std::chrono::duration<double>(Clock::now() - start).count();
     };
-    std::ifstream framed_file;
-    std::unique_ptr<resident_umap::framed::Reader> framed;
-    std::uint64_t frame_workspace = 0;
-    if (framed_input) {
-      framed_file.open(indices_path, std::ios::binary);
-      if (!framed_file) Rcpp::stop("Cannot open the framed UMAP graph.");
-      framed = std::make_unique<resident_umap::framed::Reader>(framed_file);
-      if (framed->rows() != rows)
-        Rcpp::stop("Framed UMAP graph row count differs from n_vertices.");
-      frame_workspace = framed->workspace_bytes();
-    }
     auto fit = [&](auto id, auto wide) {
       const auto started = Clock::now();
       using Vertex = decltype(id);
-      auto graph = [&] {
-        if (!framed) return massive_umap_preload_resident<Vertex,
-          decltype(wide)::value>(offsets_path, indices_path, weights_path,
-          n_vertices, chunk_rows, workspace, spectral_workspace,
-          memory_limit_bytes);
-        return resident_umap::ResidentPairsT<Vertex>(
-          rows, framed->edges(), frame_workspace + kResidentUmapReserve,
-          workspace, spectral_workspace, memory_limit_bytes,
-          [&](auto consume) {
-            framed->visit(consume, [] { Rcpp::checkUserInterrupt(); });
-          });
-      }();
-      if (framed) {
-        framed.reset();
-        framed_file.close();
-      }
+      auto graph = massive_umap_preload_resident<Vertex, decltype(wide)::value>(
+        offsets_path, indices_path, weights_path, n_vertices, chunk_rows,
+        workspace, spectral_workspace, memory_limit_bytes);
       const auto spectral_started = Clock::now();
       auto initial = spectral ? massive_umap_resident_spectral(
         graph, dimensions, block, seed, chunk_rows, n_threads,
@@ -7277,10 +7251,7 @@ List massive_umap_optimize_cpp(std::string offsets_path,
       built["resident_packing_peak_bytes"] = static_cast<double>(
         graph.pack_bytes());
       built["directed_csr_retained_bytes"] = 0.0;
-      built["resident_input_encoding"] = framed_input ?
-        "lossless_directed_frames_v3" : "raw_directed_csr";
-      if (framed_input) built["resident_frame_workspace_bytes"] =
-        static_cast<double>(frame_workspace);
+      built["resident_input_encoding"] = "raw_directed_csr";
       built["resident_preparation_seconds"] = elapsed;
       built["resident_spectral_seconds"] = spectral_seconds;
       built["resident_spectral_peak_bytes"] =
@@ -7297,13 +7268,6 @@ List massive_umap_optimize_cpp(std::string offsets_path,
       }));
       return built;
     };
-    if (framed) {
-      if (framed->endpoint_bytes() == 8)
-        return fit(std::uint64_t{}, std::true_type{});
-      if (rows > std::numeric_limits<std::int32_t>::max())
-        return fit(std::uint32_t{}, std::true_type{});
-      return fit(std::uint32_t{}, std::false_type{});
-    }
     return with_graph_encoding(indices_path, n_vertices, fit);
   }
   return with_csr_source(offsets_path, indices_path, weights_path,

@@ -132,6 +132,17 @@ test_that("resident UMAP checks the cap, controls and reciprocal identity", {
     expect_false(file.exists(out))
 })
 
+test_that("native UMAP requires all three raw CSR files", {
+    out <- tempfile(fileext = ".f32")
+    for (resident in c(FALSE, TRUE)) {
+        expect_error(massive_umap_optimize_cpp("", "graph.bin", "", 509,
+            "init.f32", "f32", 2L, out, 8L, 5L, 1, .1, 1, 1L, 8192L,
+            512 * 1024^2, cpu_update = "synchronized",
+            resident_graph = resident), "requires raw CSR")
+        expect_false(file.exists(out))
+    }
+})
+
 test_that("resident UMAP checkpoints bind the graph, route and controls", {
     root <- tempfile("resident-umap-recovery-")
     src <- resident_umap_fixture(root, 2L)
