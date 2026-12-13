@@ -510,9 +510,8 @@ massive_umap_checkpoint_load <- function(plan, sidecar, signature) {
         stop("UMAP checkpoint does not match inputs or controls.",
             call. = FALSE)
     }
-    snapshots <- normalizePath(Sys.glob(paste0(
-        plan$output, ".epoch_*.f32*")), winslash = "/", mustWork = TRUE)
-    if (length(setdiff(snapshots, saved$snapshot))) stop(
+    snapshots <- basename(Sys.glob(paste0(plan$output, ".epoch_*.f32*")))
+    if (length(setdiff(snapshots, basename(expected)))) stop(
         "Uncommitted UMAP snapshot exists; inspect it before ",
         "resuming.", call. = FALSE)
     saved

@@ -78,3 +78,40 @@ test_that("t-SNE resumes through a symlinked output root", {
     expect_error(massive_tsne_checkpoint_load(plan, checkpoint, "controls"),
         "t-SNE checkpoint does not match", fixed = TRUE)
 })
+
+test_that("UMAP resumes through a symlinked output root", {
+    root <- tempfile("umap-checkpoint-path-alias-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    real <- file.path(root, "real")
+    alias <- file.path(root, "alias")
+    dir.create(real)
+    skip_if_not(isTRUE(file.symlink(real, alias)), "No directory symlinks")
+    output <- file.path(alias, "layout.f32")
+    snapshot <- paste0(output, ".epoch_1.f32")
+    checkpoint <- paste0(output, ".checkpoint.rds")
+    writeBin(as.raw(1:8), snapshot)
+    expect_false(identical(snapshot, normalizePath(snapshot, winslash = "/")))
+    saved <- list(signature = "controls", epoch = 1L, snapshot = snapshot,
+        snapshot_identity = massive_checkpoint_file_identity(snapshot),
+        snapshot_md5 = unname(tools::md5sum(snapshot)),
+        positive = 7, negative = 11, edge_visits = 19)
+    saveRDS(saved, checkpoint)
+    plan <- list(output = output, n_epochs = 2L, layout_bytes = 8)
+    expect_identical(massive_umap_checkpoint_load(plan, checkpoint, "controls"),
+        saved)
+
+    orphan <- paste0(output, ".epoch_2.f32")
+    writeBin(as.raw(0), orphan)
+    expect_error(massive_umap_checkpoint_load(plan, checkpoint, "controls"),
+        "Uncommitted UMAP snapshot exists", fixed = TRUE)
+    unlink(orphan)
+    orphan <- paste0(snapshot, ".part")
+    expect_true(file.symlink(snapshot, orphan))
+    expect_error(massive_umap_checkpoint_load(plan, checkpoint, "controls"),
+        "Uncommitted UMAP snapshot exists", fixed = TRUE)
+    unlink(orphan)
+    writeBin(as.raw(1:7), snapshot)
+    expect_error(massive_umap_checkpoint_load(plan, checkpoint, "controls"),
+        "UMAP checkpoint does not match", fixed = TRUE)
+})
