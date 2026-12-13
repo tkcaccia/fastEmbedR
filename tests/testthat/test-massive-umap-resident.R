@@ -50,6 +50,11 @@ test_that("resident UMAP exactly reuses the synchronized CPU optimizer", {
         expect_identical(resident$backend, "cpu")
         expect_identical(resident$native_backend_used,
             "native_cpu_umap_resident_reciprocal")
+        resources <- resident$resources
+        expect_true(resources$synchronized_negative_force %in%
+            c("scalar", "avx2"))
+        expect_identical(resources$synchronized_avx2_negative_batches > 0,
+            resources$synchronized_negative_force == "avx2")
         expect_identical(resident$graph_index, streamed$graph_index)
         expect_identical(resident$source_identity, streamed$source_identity)
         expect_equal(resident$resources$effective_cpu_workers, 2L)

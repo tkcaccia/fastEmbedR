@@ -282,7 +282,8 @@ massive_umap_resident_result <- function(result, built) {
         "resident_spectral_seconds", "resident_spectral_peak_bytes",
         "resident_spectral_basis_columns", "resident_spectral_iterations",
         "resident_spectral_product_columns", "resident_spectral_workers",
-        "resident_spectral_reformat_seconds")
+        "resident_spectral_reformat_seconds", "synchronized_negative_force",
+        "synchronized_avx2_negative_batches")
     result$resources <- c(result$resources, built[fields])
     result
 }

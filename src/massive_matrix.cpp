@@ -32,6 +32,12 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+// Keep the vector and scalar force paths on the same FP contraction policy.
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(__FMA__) && !defined(__FAST_MATH__)
+#define FASTEMBEDR_UMAP_SYNC_AVX2_HOST
+#include <immintrin.h>
+#endif
 
 #include "massive_pca_cuda.h"
 #include "massive_graph_attraction.h"
@@ -6502,6 +6508,10 @@ int massive_umap_pair_negatives(const float* layout, std::uint64_t head,
   return sampled;
 }
 
+#ifdef FASTEMBEDR_UMAP_SYNC_AVX2_HOST
+#include "umap_sync_avx2.h"
+#endif
+
 int massive_umap_synchronized_pair(const float* layout,
     std::atomic<std::int64_t>* delta, std::uint64_t head,
     std::uint64_t tail, int dimensions, double a, double b,
@@ -6509,7 +6519,11 @@ int massive_umap_synchronized_pair(const float* layout,
     int negatives, std::uint64_t vertices, int seed, int epoch,
     std::uint64_t forward, std::uint64_t reverse,
     std::int64_t (&head_delta)[3], const std::uint64_t* front,
-    const std::uint64_t* back) {
+    const std::uint64_t* back
+#ifdef FASTEMBEDR_UMAP_SYNC_AVX2_HOST
+    , sync_avx2::Kernel kernel, std::uint64_t& avx_batches
+#endif
+    ) {
   std::int64_t to_head[3]{};
   std::int64_t to_tail[3]{};
   double difference[3]{};
@@ -6531,12 +6545,25 @@ int massive_umap_synchronized_pair(const float* layout,
       to_tail[axis] = -to_head[axis];
     }
   }
+#ifdef FASTEMBEDR_UMAP_SYNC_AVX2_HOST
+  const int first = kernel ? kernel(layout, head, dimensions,
+    a, b, gamma, alpha, scale, negatives, vertices, seed, epoch,
+    forward, to_head, front, avx_batches) :
+    massive_umap_pair_negatives(layout, head, dimensions, a, b, gamma,
+      alpha, scale, negatives, vertices, seed, epoch, forward, to_head, front);
+  const int second = kernel ? kernel(layout, tail, dimensions,
+    a, b, gamma, alpha, scale, negatives, vertices, seed, epoch,
+    reverse, to_tail, back, avx_batches) :
+    massive_umap_pair_negatives(layout, tail, dimensions, a, b, gamma,
+      alpha, scale, negatives, vertices, seed, epoch, reverse, to_tail, back);
+#else
   const int first = massive_umap_pair_negatives(layout, head, dimensions,
     a, b, gamma, alpha, scale, negatives, vertices, seed, epoch,
     forward, to_head, front);
   const int second = massive_umap_pair_negatives(layout, tail, dimensions,
     a, b, gamma, alpha, scale, negatives, vertices, seed, epoch,
     reverse, to_tail, back);
+#endif
   for (int axis = 0; axis < dimensions; ++axis) {
     head_delta[axis] += to_head[axis];
     if (to_tail[axis] != 0) {
@@ -6597,7 +6624,11 @@ struct MassiveUmapPairBatch {
 
   std::uint64_t flush(const float* layout, std::atomic<std::int64_t>* delta,
       int dimensions, double a, double b, double gamma, double alpha,
-      double scale, std::uint64_t vertices, int seed, int epoch) {
+      double scale, std::uint64_t vertices, int seed, int epoch
+#ifdef FASTEMBEDR_UMAP_SYNC_AVX2_HOST
+    , sync_avx2::Kernel kernel, std::uint64_t& avx_batches
+#endif
+      ) {
     std::uint64_t negatives = 0;
     for (std::size_t i = 0; i < count; ++i) {
       const Entry& edge = slots[i];
@@ -6609,7 +6640,11 @@ struct MassiveUmapPairBatch {
         edge.tail, dimensions, a, b, gamma, alpha, scale, edge.negatives,
         vertices, seed, epoch, edge.forward, edge.reverse, head_delta,
         edge.negatives <= 12 ? edge.front : nullptr,
-        edge.negatives <= 12 ? edge.back : nullptr);
+        edge.negatives <= 12 ? edge.back : nullptr
+#ifdef FASTEMBEDR_UMAP_SYNC_AVX2_HOST
+        , kernel, avx_batches
+#endif
+        );
     }
     count = 0;
     return negatives;
@@ -6645,7 +6680,11 @@ massive_umap_synchronized_epoch(Graph& graph,
     int workers, int epoch, int n_epochs, int negative_rate,
     double learning_rate, double a, double b, double gamma,
     int seed, float max_weight, double scale,
-    const std::vector<std::uint64_t>& worker_offsets) {
+    const std::vector<std::uint64_t>& worker_offsets
+#ifdef FASTEMBEDR_UMAP_SYNC_AVX2_HOST
+    , sync_avx2::Kernel kernel, std::uint64_t& avx_batches
+#endif
+    ) {
   parallel_rows(elements, workers,
     [&](std::uint64_t begin, std::uint64_t end, int) {
       for (auto i = begin; i < end; ++i) {
@@ -6658,6 +6697,9 @@ massive_umap_synchronized_epoch(Graph& graph,
   const bool round_to_nearest = std::fegetround() == FE_TONEAREST;
   std::vector<std::pair<std::uint64_t, std::uint64_t>> counts(workers);
   std::vector<std::exception_ptr> errors(workers);
+#ifdef FASTEMBEDR_UMAP_SYNC_AVX2_HOST
+  std::vector<std::uint64_t> worker_batches(workers, 0);
+#endif
   parallel_rows(graph.vertices(), workers,
     [&](std::uint64_t begin, std::uint64_t end, int worker) {
       try {
@@ -6678,9 +6720,16 @@ massive_umap_synchronized_epoch(Graph& graph,
         };
         if constexpr (resident_umap::is_resident<Graph>::value) {
           MassiveUmapPairBatch batch;
+#ifdef FASTEMBEDR_UMAP_SYNC_AVX2_HOST
+          std::uint64_t local_avx_batches = 0;
+#endif
           const auto apply_batch = [&] {
             counts[worker].second += batch.flush(layout, delta, dimensions,
-              a, b, gamma, alpha, scale, graph.vertices(), seed, epoch);
+              a, b, gamma, alpha, scale, graph.vertices(), seed, epoch
+#ifdef FASTEMBEDR_UMAP_SYNC_AVX2_HOST
+              , kernel, local_avx_batches
+#endif
+              );
           };
           graph.visit_active(begin, end,
             [&](std::uint64_t head, std::uint64_t tail, float weight,
@@ -6699,6 +6748,9 @@ massive_umap_synchronized_epoch(Graph& graph,
             });
           apply_batch();
           batch.publish(delta, dimensions);
+#ifdef FASTEMBEDR_UMAP_SYNC_AVX2_HOST
+          worker_batches[worker] = local_avx_batches;
+#endif
         } else {
           Graph source(offsets_path, indices_path, weights_path,
                        graph.vertices(), "stream");
@@ -6747,6 +6799,14 @@ massive_umap_synchronized_epoch(Graph& graph,
     total.first += count.first;
     total.second += count.second;
   }
+#ifdef FASTEMBEDR_UMAP_SYNC_AVX2_HOST
+  constexpr std::uint64_t exact = UINT64_C(9007199254740991);
+  for (const auto count : worker_batches) {
+    if (count > exact - avx_batches)
+      Rcpp::stop("Synchronized UMAP vector batch count exceeds exact range.");
+    avx_batches += count;
+  }
+#endif
   return total;
 }
 
@@ -7037,6 +7097,12 @@ List massive_umap_cpu_fit(Graph& graph, int row_bits,
   }
   std::uint64_t positive_updates = initial_positive;
   std::uint64_t negative_updates = initial_negative;
+  std::uint64_t avx_batches = 0;
+#ifdef FASTEMBEDR_UMAP_SYNC_AVX2_HOST
+  const auto vector_kernel = reciprocal && cpu_update == "synchronized" ?
+    sync_avx2::select(curve.first, curve.second, dimensions,
+                      graph.vertices()) : nullptr;
+#endif
   int next_percent = (static_cast<std::int64_t>(start_epoch) * 10 / n_epochs +
     1) * 10;
   for (int epoch = start_epoch; epoch < n_epochs; ++epoch) {
@@ -7048,7 +7114,11 @@ List massive_umap_cpu_fit(Graph& graph, int row_bits,
         max_edges, n_threads, epoch, n_epochs,
         negative_sample_rate, learning_rate, curve.first,
         curve.second, repulsion_strength, seed, max_weight,
-        delta_scale, worker_offsets);
+        delta_scale, worker_offsets
+#ifdef FASTEMBEDR_UMAP_SYNC_AVX2_HOST
+        , vector_kernel, avx_batches
+#endif
+        );
     } else if constexpr (!reciprocal) {
       counts = massive_umap_ordered_tail(graph, layout,
         dimensions, chunk_rows, max_edges, epoch, epoch + 1,
@@ -7085,7 +7155,7 @@ List massive_umap_cpu_fit(Graph& graph, int row_bits,
   if (mapped) mapped->finish(output);
   else massive_umap_write_layout(layout, output, graph.vertices(),
                                  dimensions, chunk_rows, bytes);
-  return List::create(
+  auto built = List::create(
     Rcpp::Named("n_vertices") = static_cast<double>(graph.vertices()),
     Rcpp::Named("n_edges") = static_cast<double>(graph.edges()),
     Rcpp::Named("optimizer_row_bits") = row_bits,
@@ -7098,6 +7168,12 @@ List massive_umap_cpu_fit(Graph& graph, int row_bits,
       static_cast<double>(positive_updates),
     Rcpp::Named("negative_updates") =
        static_cast<double>(negative_updates));
+  if constexpr (reciprocal) {
+    built["synchronized_negative_force"] = avx_batches > 0 ? "avx2" : "scalar";
+    built["synchronized_avx2_negative_batches"] =
+      static_cast<double>(avx_batches);
+  }
+  return built;
 }
 
 constexpr std::uint64_t kResidentUmapReserve = 128ULL * 1024 * 1024;

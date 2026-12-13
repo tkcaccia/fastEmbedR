@@ -1,5 +1,9 @@
 # fastEmbedR 0.1
 
+* Vectorize negative forces in synchronized resident CPU UMAP on eligible
+  x86-64 builds with AVX2. The graph, update order, and fixed-point
+  accumulation are unchanged. Fit resources identify the kernel used.
+
 * Add an opt-in Linux CUDA build for file-backed 2D t-SNE with an audited,
   losslessly packed rank-30 graph. The optimizer keeps the FP32 layout on
   the GPU and groups gradient tiles within the RAM and VRAM limits.
