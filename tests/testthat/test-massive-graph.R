@@ -3041,12 +3041,18 @@ test_that("streamed UMAP optimizer matches resident CSR on a small graph", {
         "must be 'memory', 'mmap', or 'managed'")
     expect_error(massive_umap_optimize(graph, init, tempfile(
         fileext = ".f32"), n_epochs = 1L), "optimizer controls")
+    # The two paths clip large forces differently. Compare their ordered
+    # trajectories with repulsion small enough to stay below both bounds.
+    repulsion <- 0.01
     short <- massive_umap_optimize(graph, init, output_short,
         n_epochs = 2L, negative_sample_rate = 2L,
+        repulsion_strength = repulsion,
         memory_limit = "256MB", chunk_rows = 4L)
     reference_short <- fastEmbedR:::fast_knn_umap_csr_init_cpp(
-        native$offsets, native$neighbors, native$weights,
-        start, 2L, 0.1, 2L, 1, 1, 1L, 1L, FALSE)
+        native$offsets, native$neighbors, full_edges$weight,
+        massive_read_rows(init, 1L, 12L),
+        2L, 0.1, 2L, 1, repulsion, 1L, 1L, FALSE)
+    expect_gt(short$updates$negative_updates, 0)
     expect_equal(massive_read_rows(short, 1L, 12L),
         reference_short, tolerance = 0.001)
     start_3d <- cbind(start, seq_len(12L) / 30)
@@ -3055,10 +3061,13 @@ test_that("streamed UMAP optimizer matches resident CSR on a small graph", {
     init_3d <- massive_matrix(init_3d_path, 12L, 3L)
     short_3d <- massive_umap_optimize(graph, init_3d, output_3d,
         n_epochs = 2L, negative_sample_rate = 2L,
+        repulsion_strength = repulsion,
         memory_limit = "256MB", chunk_rows = 4L)
     reference_3d <- fastEmbedR:::fast_knn_umap_csr_init_cpp(
-        native$offsets, native$neighbors, native$weights,
-        start_3d, 2L, 0.1, 2L, 1, 1, 1L, 1L, FALSE)
+        native$offsets, native$neighbors, full_edges$weight,
+        massive_read_rows(init_3d, 1L, 12L),
+        2L, 0.1, 2L, 1, repulsion, 1L, 1L, FALSE)
+    expect_gt(short_3d$updates$negative_updates, 0)
     expect_equal(massive_read_rows(short_3d, 1L, 12L),
         reference_3d, tolerance = 0.001)
     with_negatives <- massive_umap_optimize(graph, init, output_neg,
@@ -3951,6 +3960,7 @@ test_that("coordinated UMAP budgets padded device layouts", {
     plan$output <- output
     plan$devices <- 0:1
     plan$backend <- "cuda"
+    plan$cpu_update <- "sgd"
     plan$chunk_rows <- 3L
     plan$parameters <- list()
     plan$source_identity <- list()

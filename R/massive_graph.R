@@ -669,7 +669,7 @@ massive_umap_fuzzy_preflight <- function(x, output, memory_limit,
         "Graph sorting needs at least 64 MB RAM budget.",
         call. = FALSE)
     prefix <- file.path(normalizePath(dirname(output),
-        mustWork = TRUE), basename(output))
+        winslash = "/", mustWork = TRUE), basename(output))
     outputs <- paste0(prefix, c(".offsets.u64", ".indices.u32",
         ".indices.u64", ".weights.f32", manifest_suffix))
     publication <- massive_graph_publication_plan(prefix, x, manifest_suffix)

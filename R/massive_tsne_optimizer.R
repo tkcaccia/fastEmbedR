@@ -379,9 +379,8 @@ massive_tsne_checkpoint_load <- function(plan, sidecar,
             saved$state_identity, plan$state_bytes, saved$state_md5)) stop(
         "t-SNE checkpoint does not match inputs or controls.",
         call. = FALSE)
-    snapshots <- normalizePath(Sys.glob(paste0(plan$output,
-        ".iter_*.state.f32*")), winslash = "/", mustWork = TRUE)
-    if (length(setdiff(snapshots, saved$state_path))) stop(
+    snapshots <- basename(Sys.glob(paste0(plan$output, ".iter_*.state.f32*")))
+    if (length(setdiff(snapshots, basename(expected)))) stop(
         "Uncommitted t-SNE snapshot exists; inspect it before ",
         "resuming.", call. = FALSE)
     saved

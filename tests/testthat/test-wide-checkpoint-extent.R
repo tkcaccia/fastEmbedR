@@ -42,3 +42,39 @@ test_that("t-SNE and UMAP check snapshot extent before hashing", {
         "controls")$epoch, 1L)
     expect_identical(calls, 2L)
 })
+
+test_that("t-SNE resumes through a symlinked output root", {
+    root <- tempfile("checkpoint-path-alias-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    real <- file.path(root, "real")
+    alias <- file.path(root, "alias")
+    dir.create(real)
+    skip_if_not(isTRUE(file.symlink(real, alias)), "No directory symlinks")
+    output <- file.path(alias, "layout.f32")
+    state <- paste0(output, ".iter_1.state.f32")
+    checkpoint <- paste0(output, ".checkpoint.rds")
+    writeBin(as.raw(1:24), state)
+    expect_false(identical(state, normalizePath(state, winslash = "/")))
+    saveRDS(list(signature = "controls", iteration = 1L, state_path = state,
+        state_identity = massive_checkpoint_file_identity(state),
+        state_md5 = unname(tools::md5sum(state)), elapsed_seconds = 0),
+        checkpoint)
+    plan <- list(output = output, early_iter = 2L, normal_iter = 1L,
+        state_bytes = 24)
+    expect_identical(massive_tsne_checkpoint_load(plan, checkpoint,
+        "controls")$iteration, 1L)
+
+    orphan <- paste0(state, ".part")
+    writeBin(as.raw(0), orphan)
+    expect_error(massive_tsne_checkpoint_load(plan, checkpoint, "controls"),
+        "Uncommitted t-SNE snapshot exists", fixed = TRUE)
+    unlink(orphan)
+    expect_true(file.symlink(state, orphan))
+    expect_error(massive_tsne_checkpoint_load(plan, checkpoint, "controls"),
+        "Uncommitted t-SNE snapshot exists", fixed = TRUE)
+    unlink(orphan)
+    writeBin(as.raw(1:23), state)
+    expect_error(massive_tsne_checkpoint_load(plan, checkpoint, "controls"),
+        "t-SNE checkpoint does not match", fixed = TRUE)
+})
