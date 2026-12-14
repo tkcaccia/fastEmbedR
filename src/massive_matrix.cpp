@@ -67,8 +67,13 @@
 #include "umap_optimizer_common.h"
 #include "umap_csr_cache.h"
 #include "resident_umap_tiles.h"
+#include "ordered_provider/stream_timing.h"
 #ifdef FASTEMBEDR_HAS_CUDA
+#include "spectral_ordered_upload.h"
 #include "graph_clustering_cuda_api.h"
+#endif
+#if defined(FASTEMBEDR_HAS_ORDERED_SPECTRAL) && defined(FASTEMBEDR_HAS_CUDA)
+#include "spectral_cuda_packed_feed.h"
 #endif
 #ifdef HAVE_METAL
 #include "graph_clustering_metal_api.h"
@@ -9577,7 +9582,8 @@ double spectral_cuda_fixed(std::uint64_t n, int block) {
   return (8.0 * block + 16.0) * n + kSpectralBlasWorkspace + 4096;
 }
 
-SpectralCudaCache spectral_cuda_cache(CsrGraphSource& graph, int block,
+template <typename Graph>
+SpectralCudaCache spectral_cuda_cache(Graph& graph, int block,
     std::uint64_t max_degree, double available, double host, bool stream) {
   const auto n = graph.vertices();
   const auto edges = graph.edges();
@@ -9601,6 +9607,8 @@ SpectralCudaCache spectral_cuda_cache(CsrGraphSource& graph, int block,
   }
   return {lo, graph.offset(lo), tile};
 }
+constexpr double spectral_packed_host_bytes = 96.0 * 1024 * 1024;
+constexpr double spectral_packed_device_bytes = 24.0 * 1024 * 1024;
 #endif
 
 template <bool ColumnMajor>
@@ -10015,7 +10023,7 @@ void spectral_basis_save(const std::string& path, const std::string& signature,
 }
 #endif
 
-template <typename Graph, bool Wide>
+template <typename Graph, bool Wide, bool Ordered = false>
 List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
     const std::string& offsets_path, const std::string& indices_path,
     const std::string& weights_path, double n_vertices,
@@ -10024,6 +10032,22 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
     bool use_cuda, double device_memory_limit, int cpu_workers,
     bool stream_cuda, const std::string& checkpoint_signature) {
   constexpr std::size_t upload_tile = 4 * 1024 * 1024;
+  namespace timing = ordered_stream_timing;
+  timing::Ledger* ledger = nullptr;
+  double source_bytes = 0.0;
+  if constexpr (Ordered) {
+    static_assert(!Wide && Graph::index_size() == 4,
+      "Ordered spectral initialization requires uint32 target IDs.");
+    if (use_metal || cpu_workers != 1 || !offsets_path.empty() ||
+        !indices_path.empty() || !weights_path.empty() ||
+        (!use_cuda && (stream_cuda || !checkpoint_signature.empty())))
+      Rcpp::stop("Invalid ordered spectral source, reader, or accelerator.");
+#ifndef FASTEMBEDR_HAS_CUDA
+    if (use_cuda) Rcpp::stop("Ordered spectral requires a CUDA build.");
+#endif
+    source_bytes = static_cast<double>(graph.workspace_bytes());
+    ledger = graph.timing();
+  }
   const auto n = graph.vertices();
   const int block = spectral_basis_columns(n, n_components);
   if ((n_components != 2 && n_components != 3) ||
@@ -10042,9 +10066,10 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
     8.0 * (n + 1) + 4.0 * n + 8.0 * values + 6.0 * 65536 : 0.0;
   const double transfer_bytes =
     4.0 * std::min<std::uint64_t>(values, kSpectralTransferValues);
-  const double cuda_host_bytes = use_cuda ? transfer_bytes + upload_tile : 0.0;
+  const double cuda_host_bytes = use_cuda ?
+    transfer_bytes + (Ordered ? 2 * upload_tile : upload_tile) : 0.0;
   double cuda_device_bytes = 0.0;
-  double estimated = cpu_bytes + metal_bytes + cuda_host_bytes;
+  double estimated = cpu_bytes + metal_bytes + cuda_host_bytes + source_bytes;
   const double device_limit = device_memory_limit == 0 ?
     memory_limit : device_memory_limit;
   // An automatic CUDA limit is bounded by live free device memory below.
@@ -10075,10 +10100,12 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
       1 + std::floor((memory_limit - estimated) / reader_bytes)}));
   std::vector<std::unique_ptr<Graph>> additional;
   std::vector<Graph*> readers{&graph};
-  for (int rank = 1; rank < workers; ++rank) {
-    additional.push_back(std::make_unique<Graph>(offsets_path,
-      indices_path, weights_path, n_vertices, "stream"));
-    readers.push_back(additional.back().get());
+  if constexpr (!Ordered) {
+    for (int rank = 1; rank < workers; ++rank) {
+      additional.push_back(std::make_unique<Graph>(offsets_path,
+        indices_path, weights_path, n_vertices, "stream"));
+      readers.push_back(additional.back().get());
+    }
   }
   std::vector<double> inv_degree(n, 0.0);
   const auto max_degree = spectral_scan_rows(readers, chunk_rows,
@@ -10130,6 +10157,9 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
   std::uint64_t cached_edges = 0, streamed_edges = 0;
 #ifdef FASTEMBEDR_HAS_CUDA
   SpectralCudaCache cache{n, graph.edges(), 0};
+#ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
+  fer_a2_cuda::FeedTiming packed_stats;
+#endif
   std::unique_ptr<GraphFile> tail_ids, tail_weights;
   const int tile_rows = std::max(chunk_rows, 65536);
   std::unique_ptr<void, decltype(&fastembedr_massive_spectral_cuda_destroy)>
@@ -10149,37 +10179,70 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
       cache = spectral_cuda_cache(graph, block, max_degree,
         available, host, stream_cuda);
     }
+    if constexpr (Ordered) {
+      if (cache.tile) {
+        cache = spectral_cuda_cache(graph, block, max_degree,
+          available - spectral_packed_device_bytes,
+          host - spectral_packed_host_bytes, stream_cuda);
+        estimated += spectral_packed_host_bytes;
+      } else if (graph.prefetch_enabled() || graph.tail_ceiling()) {
+        Rcpp::stop("Ordered tail cache and prefetch need a streamed tail.");
+      }
+    }
     estimated += 16.0 * cache.tile +
       (cache.tile ? 8.0 * (tile_rows + 1.0) : 0.0);
     cached_edges = cache.edges;
     streamed_edges = graph.edges() - cache.edges;
     cuda_device_bytes = spectral_cuda_fixed(n, block) +
+      (Ordered && cache.tile ? spectral_packed_device_bytes : 0.0) +
       8.0 * (cache.edges + 2 * cache.tile);
     cuda.reset(fastembedr_massive_spectral_cuda_create(
       static_cast<int>(n), block, static_cast<int>(cache.rows),
       cache.edges, cache.tile, inv_degree.data(), inv_sqrt_volume,
       static_cast<unsigned int>(seed)));
     massive_umap_cuda_check(cuda ? 0 : 1);
-    const std::array<std::string, 3> paths{
-      offsets_path, indices_path, weights_path};
-    const std::array<std::uint64_t, 3> sizes{
-      checked_product(n + 1, 8), checked_product(graph.edges(), 4),
-      checked_product(graph.edges(), 4)};
-    for (int field = 0; field < 3; ++field) {
-      GraphFile payload(paths[field], sizes[field], "stream");
-      const auto upload_bytes = field == 0 ? sizes[field] : 4 * cache.edges;
-      for (std::uint64_t offset = 0; offset < upload_bytes;) {
-        const auto bytes = std::min<std::uint64_t>(
-          upload_tile, upload_bytes - offset);
-        massive_umap_cuda_check(fastembedr_massive_spectral_cuda_upload(
-          cuda.get(), field, offset, bytes, payload.read(offset, bytes)));
-        offset += bytes;
-        Rcpp::checkUserInterrupt();
+    if constexpr (Ordered) {
+#ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
+      if (cache.tile)
+        massive_umap_cuda_check(
+          fastembedr_massive_spectral_cuda_packed_enable(cuda.get()));
+#endif
+      spectral_ordered::upload_prefix(graph, cache.edges,
+        [&](int field, std::uint64_t offset, std::uint64_t bytes,
+            const void* payload) {
+          massive_umap_cuda_check(fastembedr_massive_spectral_cuda_upload(
+            cuda.get(), field, offset, bytes, payload));
+        }, [] { Rcpp::checkUserInterrupt(); });
+      if (graph.tail_ceiling() && streamed_edges) {
+        const auto reserve = std::max(256.0 * 1024 * 1024, memory_limit / 20);
+        const auto room = std::max(0.0, memory_limit - estimated - reserve);
+        const auto cache_budget = static_cast<std::uint64_t>(
+          std::min<double>(room, graph.tail_ceiling()));
+        estimated += graph.retain_tail(cached_edges, cache_budget);
       }
-    }
-    if (streamed_edges) {
-      tail_ids = std::make_unique<GraphFile>(paths[1], sizes[1], "stream");
-      tail_weights = std::make_unique<GraphFile>(paths[2], sizes[2], "stream");
+    } else {
+      const std::array<std::string, 3> paths{
+        offsets_path, indices_path, weights_path};
+      const std::array<std::uint64_t, 3> sizes{
+        checked_product(n + 1, 8), checked_product(graph.edges(), 4),
+        checked_product(graph.edges(), 4)};
+      for (int field = 0; field < 3; ++field) {
+        GraphFile payload(paths[field], sizes[field], "stream");
+        const auto upload_bytes = field == 0 ? sizes[field] : 4 * cache.edges;
+        for (std::uint64_t offset = 0; offset < upload_bytes;) {
+          const auto bytes = std::min<std::uint64_t>(
+            upload_tile, upload_bytes - offset);
+          massive_umap_cuda_check(fastembedr_massive_spectral_cuda_upload(
+            cuda.get(), field, offset, bytes, payload.read(offset, bytes)));
+          offset += bytes;
+          Rcpp::checkUserInterrupt();
+        }
+      }
+      if (streamed_edges) {
+        tail_ids = std::make_unique<GraphFile>(paths[1], sizes[1], "stream");
+        tail_weights = std::make_unique<GraphFile>(
+          paths[2], sizes[2], "stream");
+      }
     }
     if (has_checkpoint) {
       resumed = spectral_basis_load(checkpoint_path, checkpoint_signature,
@@ -10224,27 +10287,50 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
 #endif
 #ifdef FASTEMBEDR_HAS_CUDA
     if (cuda) {
-      massive_umap_cuda_check(fastembedr_massive_spectral_cuda_begin(
-        cuda.get()));
-      auto origin = cache.edges;
-      for (auto first = cache.rows; first < n;) {
-        const auto rows = graph.bounded_rows(first + 1, tile_rows, cache.tile);
-        const auto end = graph.offset(first + rows);
-        const auto bytes = checked_product(end - origin, 4);
-        void* ids = nullptr;
-        void* weights = nullptr;
-        massive_umap_cuda_check(fastembedr_massive_spectral_cuda_tile_buffers(
-          cuda.get(), &ids, &weights));
-        tail_ids->read_into(4 * origin, bytes, ids);
-        tail_weights->read_into(4 * origin, bytes, weights);
-        massive_umap_cuda_check(fastembedr_massive_spectral_cuda_tile(
-          cuda.get(), static_cast<int>(first), static_cast<int>(rows),
-          origin, end - origin));
-        first += rows;
-        origin = end;
-        Rcpp::checkUserInterrupt();
+#ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
+      if constexpr (Ordered) {
+        if (cache.tile) {
+          ++packed_stats.products;
+          fer_a2_cuda::feed_product(graph, cuda.get(), cache.rows, cache.edges,
+            cache.tile, tile_rows, packed_stats);
+          multiply_seconds += seconds_since(started);
+          Rcpp::checkUserInterrupt();
+          return;
+        }
       }
-      massive_umap_cuda_check(fastembedr_massive_spectral_cuda_end(cuda.get()));
+#endif
+      massive_umap_cuda_check(timing::measure(ledger, timing::Step::begin,
+        [&] { return fastembedr_massive_spectral_cuda_begin(cuda.get()); }));
+      if constexpr (!Ordered) {
+        auto origin = cache.edges;
+        for (auto first = cache.rows; first < n;) {
+          const auto [rows, end] = timing::measure(ledger,
+            timing::Step::row_plan, [&] {
+              const auto count = graph.bounded_rows(first + 1, tile_rows,
+                                                    cache.tile);
+              return std::make_pair(count, graph.offset(first + count));
+            });
+          const auto bytes = checked_product(end - origin, 4);
+          void* ids = nullptr;
+          void* weights = nullptr;
+          massive_umap_cuda_check(timing::measure(ledger,
+            timing::Step::slot_wait, [&] {
+              return fastembedr_massive_spectral_cuda_tile_buffers(
+                cuda.get(), &ids, &weights);
+            }));
+          tail_ids->read_into(4 * origin, bytes, ids);
+          tail_weights->read_into(4 * origin, bytes, weights);
+          massive_umap_cuda_check(timing::measure(ledger, timing::Step::enqueue,
+            [&] { return fastembedr_massive_spectral_cuda_tile(cuda.get(),
+              static_cast<int>(first), static_cast<int>(rows),
+              origin, end - origin); }));
+          first += rows;
+          origin = end;
+          Rcpp::checkUserInterrupt();
+        }
+      }
+      massive_umap_cuda_check(timing::measure(ledger, timing::Step::drain,
+        [&] { return fastembedr_massive_spectral_cuda_end(cuda.get()); }));
       multiply_seconds += seconds_since(started);
       Rcpp::checkUserInterrupt();
       return;
@@ -10265,6 +10351,7 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
       });
     multiply_seconds += seconds_since(started);
   };
+  const auto profile_before = ledger ? ledger->snapshot() : timing::Snapshot{};
   for (int iter = resumed; iter < spectral_n_iter; ++iter) {
     multiply(q, z);
 #ifdef FASTEMBEDR_HAS_CUDA
@@ -10288,6 +10375,7 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
     q.swap(z);
   }
   multiply(q, z);
+  const auto profile_after = ledger ? ledger->snapshot() : timing::Snapshot{};
   const auto ritz_started = Clock::now();
   std::vector<double> projected(block * block, 0.0);
 #ifdef FASTEMBEDR_HAS_CUDA
@@ -10349,7 +10437,7 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
   if (!checkpoint_signature.empty())
     stage_seconds.push_back(checkpoint_seconds, "checkpoint_write");
   const auto graph_passes = spectral_n_iter - resumed + 2;
-  return List::create(
+  auto result = List::create(
     Rcpp::Named("backend_used") = (use_metal ? "native_metal_mapped_spectral" :
       streamed_edges ? "native_cuda_partially_cached_spectral" :
       use_cuda ? "native_cuda_cached_spectral" : "native_cpu_streamed_spectral"),
@@ -10379,9 +10467,65 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
       estimated + (workers - 1) * reader_bytes,
     Rcpp::Named("stage_seconds") = stage_seconds,
     Rcpp::Named("output") = output);
+  if constexpr (Ordered) {
+    result["backend_used"] = use_cuda ? "native_cuda_ordered_spectral" :
+      "native_cpu_ordered_spectral";
+    result["ordered_graph_source"] = true;
+    result["ordered_graph_workspace_bytes"] = source_bytes;
+    result["ordered_spectral_decoder"] = streamed_edges ?
+      "gpu_packed_tail" : "cached_csr";
+#if defined(FASTEMBEDR_HAS_ORDERED_SPECTRAL) && defined(FASTEMBEDR_HAS_CUDA)
+    if (cache.tile) {
+      result["ordered_stream_packed_cuda"] = packed_stats.to_list(
+        cache.rows, cache.tile, streamed_edges, graph.prefetch_enabled(),
+        spectral_packed_host_bytes, spectral_packed_device_bytes);
+    }
+#endif
+    if (ledger) {
+      constexpr auto steps = static_cast<std::size_t>(timing::Step::count);
+      static constexpr std::array<const char*, steps> names{{
+        "pread_thread", "decode_thread", "decode_wave_wall",
+        "row_prefix_wall", "row_plan_wall", "cuda_slot_wait_wall",
+        "tile_feed_wall", "cuda_enqueue_wall", "cuda_begin_wall",
+        "cuda_drain_wall"
+      }};
+      Rcpp::List profile;
+      for (std::size_t i = 0; i < names.size(); ++i) {
+        const auto a = profile_before[i];
+        const auto b = profile_after[i];
+        profile.push_back(List::create(
+          Rcpp::Named("pre_multiply_calls") = static_cast<double>(a.calls),
+          Rcpp::Named("pre_multiply_s") = a.nanoseconds * 1e-9,
+          Rcpp::Named("multiply_calls") = static_cast<double>(b.calls - a.calls),
+          Rcpp::Named("multiply_s") = (b.nanoseconds - a.nanoseconds) * 1e-9),
+          names[i]);
+      }
+      result["ordered_stream_profile"] = profile;
+    }
+  }
+  return result;
 }
 
 }  // namespace
+
+#if defined(FASTEMBEDR_HAS_ORDERED_SPECTRAL) && defined(FASTEMBEDR_HAS_CUDA)
+#include "ordered_spectral_entry.inc"
+#endif
+
+// [[Rcpp::export]]
+List massive_spectral_init_ordered_cpp(std::string path, SEXP descriptor,
+    std::string output, SEXP n_components, SEXP spectral_n_iter, SEXP seed,
+    SEXP chunk_rows, SEXP memory_limit, SEXP device_memory_limit,
+    SEXP decode_workers, SEXP tail_cache_bytes, SEXP direct_io, SEXP prefetch) {
+#if defined(FASTEMBEDR_HAS_ORDERED_SPECTRAL) && defined(FASTEMBEDR_HAS_CUDA)
+  return run_ordered_spectral(path, descriptor, output, n_components,
+    spectral_n_iter, seed, chunk_rows, memory_limit, device_memory_limit,
+    decode_workers, tail_cache_bytes, direct_io, prefetch);
+#else
+  Rcpp::stop(
+    "Compressed UMAP spectral initialization needs ordered Linux CUDA.");
+#endif
+}
 
 // [[Rcpp::export]]
 List massive_spectral_init_stream_cpp(std::string offsets_path,

@@ -13,7 +13,9 @@ umap_knn(
   backend = NULL,
   n.cores = NULL,
   graph_mode = c("fuzzy", "binary"),
-  devices = NULL
+  devices = NULL,
+  ...,
+  spectral_compression = FALSE
 )
 }
 \arguments{
@@ -42,6 +44,14 @@ default from one to four workers. Native GPU backends ignore this argument.}
 \item{graph_mode}{Graph weighting mode. \code{"fuzzy"} (the default) uses
 standard UMAP fuzzy graph weights. \code{"binary"} uses a symmetric
 unit-weight sensitivity graph.}
+
+\item{...}{Unused. Supply \code{spectral_compression} by its full name.}
+
+\item{spectral_compression}{Logical scalar. Defaults to \code{FALSE}.
+\code{TRUE} is unavailable for the resident KNN initializer. Use
+\code{\link[=umap_init]{umap_init()}} with an
+\code{\link{open_umap_spectral_archive}} descriptor for
+compressed file-backed initialization.}
 }
 \value{
 An embedding matrix with \code{nrow(indices)} rows and \code{n_components}

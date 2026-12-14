@@ -173,6 +173,11 @@ use_nccl=$(normalize_switch "${FASTEMBEDR_USE_NCCL:-auto}" \
 require_cuda=${FASTEMBEDR_REQUIRE_CUDA:-${PACKAGE_REQUIRE_CUDA:-0}}
 use_packed_tsne=$(normalize_switch "${FASTEMBEDR_USE_PACKED_TSNE:-0}" \
   FASTEMBEDR_USE_PACKED_TSNE)
+use_ordered_spectral=$(normalize_switch "${FASTEMBEDR_USE_ORDERED_SPECTRAL:-0}" \
+  FASTEMBEDR_USE_ORDERED_SPECTRAL)
+if [ "$use_ordered_spectral" = "auto" ]; then
+  fatal "FASTEMBEDR_USE_ORDERED_SPECTRAL must explicitly select 0 or 1."
+fi
 packed_tsne_rule=""
 diagnostic_only=${FASTEMBEDR_DIAGNOSTIC_ONLY:-0}
 
@@ -615,7 +620,8 @@ all: \$(SHLIB)
 CUDA_NVCCFLAGS = -std=c++17 -x cu --extended-lambda --expt-relaxed-constexpr -DNDEBUG -Xcompiler -fPIC $cuda_host_flags $cuda_cpp_flags $cuda_include_flags$cuda_arch_flags $cuda_extra_flags
 
 embedding_cuda_kernels.o: embedding_cuda_kernels.cpp massive_umap_cuda.h \
-  wide-csr-cuda-build.cuh wide-csr-cuda-diffusion.cuh wide-csr-cuda-tiled.cuh
+  wide-csr-cuda-build.cuh wide-csr-cuda-diffusion.cuh wide-csr-cuda-tiled.cuh \
+  \$(wildcard ordered_provider/spectral_packed_cuda*.h)
 	\$(NVCC) \$(CUDA_NVCCFLAGS) -c \$< -o \$@
 
 graph_clustering_cuda_kernels.o: graph_clustering_cuda_kernels.cu
@@ -634,6 +640,14 @@ if [ "$os_name" != "Darwin" ]; then
   libs="$libs \$(LAPACK_LIBS) \$(BLAS_LIBS) \$(FLIBS)"
 fi
 
+if [ "$use_ordered_spectral" = "1" ]; then
+  if [ "$os_name" != "Linux" ] || [ "$cuda_enabled" != "1" ]; then
+    fatal "FASTEMBEDR_USE_ORDERED_SPECTRAL=1 requires Linux with CUDA."
+  fi
+  cppflags="$cppflags -DFASTEMBEDR_HAS_ORDERED_SPECTRAL"
+  libs="$libs -llz4 -lcrypto -lz"
+fi
+
 {
   echo "CXX_STD = CXX17"
   echo "PKG_CXXFLAGS = -pthread"
@@ -648,6 +662,9 @@ fi
     echo "NVCC = $nvcc"
     printf "%s" "$cuda_rule"
     printf "%s" "$packed_tsne_rule"
+    if [ "$use_ordered_spectral" = "1" ]; then
+      echo 'CUDA_NVCCFLAGS += -DFASTEMBEDR_HAS_ORDERED_SPECTRAL'
+    fi
   fi
   echo "OBJECTS = RcppExports.o tsne_neighbors.o embedding_utils.o massive_matrix.o fast_knn_umap.o graph_clustering.o graph_clustering_cuda_bridge.o graph_clustering_metal_bridge.o faissr_hnsw_bridge.o $graph_cuda_object $metal_objects embedding_cuda_bridge.o $cuda_objects"
 } > src/Makevars

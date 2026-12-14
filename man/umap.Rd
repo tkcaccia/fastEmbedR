@@ -37,13 +37,17 @@ umap(
   cpu_update = "sgd",
   ef_search = 0L,
   storage = NULL,
-  target_recall = NULL
+  target_recall = NULL,
+  ...,
+  spectral_compression = FALSE
 )
 }
 \arguments{
 \item{data}{Numeric matrix/data frame, \code{float::float32} matrix,
 \code{\link[=massive_matrix]{massive_matrix()}} descriptor, prepared file-backed fuzzy or binary graph,
-or a list containing KNN \code{indices} and \code{distances}.}
+a list containing KNN \code{indices} and \code{distances}, or a descriptor from
+
+\code{\link{open_umap_spectral_archive}} with a matching raw fuzzy CSR.}
 
 \item{n_neighbors}{Number of non-self neighbors. \code{NULL} chooses the package
 default for the data size.}
@@ -223,6 +227,19 @@ to a file. This route accepts exact row counts through \code{2^32 - 1}.}
 \code{NULL} uses \code{options(fastEmbedR.target_recall = ...)}, then \code{0.99}.
 Non-default tiers require resident or full file-backed input without
 landmarks or supplied KNN. An exact KNN route remains exact.}
+
+\item{...}{Unused. Supply \code{spectral_compression} by its full name.}
+
+\item{spectral_compression}{Logical scalar. Defaults to \code{FALSE}.
+\code{TRUE} uses an authenticated A2 archive for CUDA fuzzy spectral
+initialization and then the matching verified raw CSR for optimization.
+This route requires an ordered Linux CUDA build, explicit
+\code{backend = "cuda"}, two or three components, and a new output.
+It rejects checkpointing, supplied initialization and landmarks.
+Both graph formats, the spectral start and the final output must
+fit on disk. The call creates no archive and retains the input
+graphs. Use \code{\link[=umap_init]{umap_init()}} followed by ordinary file-backed
+\code{\link[=umap]{umap()}} on the matching raw graph when disk cannot hold both.}
 }
 \value{
 Resident matrix fits return a \code{fastEmbedR_embedding}; landmark fits

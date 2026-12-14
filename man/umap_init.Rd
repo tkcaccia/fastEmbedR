@@ -13,12 +13,18 @@ umap_init(
   backend = NULL,
   seed = 4L,
   n.cores = NULL,
-  graph_mode = c("fuzzy", "binary")
+  graph_mode = c("fuzzy", "binary"),
+  ...,
+  output = NULL,
+  memory_limit = "available",
+  spectral_compression = FALSE
 )
 }
 \arguments{
-\item{x}{Numeric data, a KNN object, or an object returned by
-\code{\link[=prepare_umap_knn]{prepare_umap_knn()}}.}
+\item{x}{Numeric data, a KNN object, an object returned by
+\code{\link[=prepare_umap_knn]{prepare_umap_knn()}}, or an
+\code{\link{open_umap_spectral_archive}} descriptor
+when \code{spectral_compression = TRUE}.}
 
 \item{distances}{Optional KNN distance matrix when \code{x} is an index matrix.}
 
@@ -33,19 +39,37 @@ uses the package's size-aware default.}
 
 \item{seed}{Random seed.}
 
-\item{n.cores}{Number of CPU cores.}
+\item{n.cores}{Number of CPU cores. Compressed spectral initialization
+uses one to sixteen decoder workers and defaults to one.}
 
 \item{graph_mode}{UMAP graph weighting. \code{"fuzzy"} is the standard default;
 \code{"binary"} requests the adjacency-only sensitivity graph.}
+
+\item{...}{Unused. New file-backed controls require their full names.}
+
+\item{output}{Fresh .f32 path for compressed file-backed initialization.
+Leave \code{NULL} for resident initialization.}
+
+\item{memory_limit}{RAM and optional VRAM budget for compressed spectral
+initialization. Leave at its default for resident initialization.}
+
+\item{spectral_compression}{Logical scalar. Defaults to \code{FALSE}.
+\code{TRUE} uses an authenticated A2 archive for CUDA fuzzy spectral
+initialization in two or three dimensions. Use \code{backend = "cuda"} and
+supply a new \code{output} path. This route reads only the archive. Supply
+no KNN or metric controls.}
 }
 \value{
-A \code{fastEmbedR_umap_initialization} object with \code{layout}, \code{prepared},
-resolved \code{parameters}, and component timings. Pass the complete object to
-\code{\link[=umap_knn]{umap_knn()}} or use its \code{layout} component directly for diagnostics.
+For a resident fit, a \code{fastEmbedR_umap_initialization} with
+\code{layout}, \code{prepared}, resolved \code{parameters}, and timings. Pass that
+object to \code{\link[=umap_knn]{umap_knn()}}. A compressed fit returns a list with the
+file-backed \code{layout}, backend, graph and layout digests, native work
+in \code{resources}, and timings. Reuse its layout with a file-backed
+\code{\link[=umap]{umap()}} fit.
 }
 \description{
 \code{umap_init()} separates UMAP neighbor search, graph construction, and
-initialization from stochastic optimization. The returned object can be
+initialization from stochastic optimization. A resident result can be
 passed directly to \code{\link[=umap_knn]{umap_knn()}} so repeated or cross-backend runs reuse the
 same KNN graph and initial coordinates.
 }
@@ -66,6 +90,13 @@ capacity from the fixed KNN input, sorts its device graph rows, and errors
 if any row requires more than 256 neighbors. Repeated fixed KNN input
 produces the same initialization; approximate KNN computed afresh may
 differ. The ordinary one-call CUDA UMAP path remains device resident.
+
+For a file-backed fit on a separate worker, verify and transfer the
+start using its \code{layout_sha256}. Stage the exact raw fuzzy CSR whose
+digests are reported in \code{resources$ordered_graph_csr_sha256}. Pass the
+CSR descriptor as \code{data} and the start's \code{layout} as \code{init} to \code{\link[=umap]{umap()}}
+with \code{storage = "file_backed"}. After transfer, reopen the verified FP32
+start using \code{\link[=massive_matrix]{massive_matrix()}}.
 }
 \examples{
 x <- scale(as.matrix(iris[, 1:4]))

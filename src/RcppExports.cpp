@@ -2898,6 +2898,29 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// massive_spectral_init_ordered_cpp
+List massive_spectral_init_ordered_cpp(std::string path, SEXP descriptor, std::string output, SEXP n_components, SEXP spectral_n_iter, SEXP seed, SEXP chunk_rows, SEXP memory_limit, SEXP device_memory_limit, SEXP decode_workers, SEXP tail_cache_bytes, SEXP direct_io, SEXP prefetch);
+RcppExport SEXP _fastEmbedR_massive_spectral_init_ordered_cpp(SEXP pathSEXP, SEXP descriptorSEXP, SEXP outputSEXP, SEXP n_componentsSEXP, SEXP spectral_n_iterSEXP, SEXP seedSEXP, SEXP chunk_rowsSEXP, SEXP memory_limitSEXP, SEXP device_memory_limitSEXP, SEXP decode_workersSEXP, SEXP tail_cache_bytesSEXP, SEXP direct_ioSEXP, SEXP prefetchSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< std::string >::type path(pathSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type descriptor(descriptorSEXP);
+    Rcpp::traits::input_parameter< std::string >::type output(outputSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type n_components(n_componentsSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type spectral_n_iter(spectral_n_iterSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type seed(seedSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type chunk_rows(chunk_rowsSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type memory_limit(memory_limitSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type device_memory_limit(device_memory_limitSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type decode_workers(decode_workersSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type tail_cache_bytes(tail_cache_bytesSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type direct_io(direct_ioSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type prefetch(prefetchSEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_spectral_init_ordered_cpp(path, descriptor, output, n_components, spectral_n_iter, seed, chunk_rows, memory_limit, device_memory_limit, decode_workers, tail_cache_bytes, direct_io, prefetch));
+    return rcpp_result_gen;
+END_RCPP
+}
 // massive_spectral_init_stream_cpp
 List massive_spectral_init_stream_cpp(std::string offsets_path, std::string indices_path, std::string weights_path, double n_vertices, std::string output, int n_components, int spectral_n_iter, int seed, int chunk_rows, double memory_limit, bool use_metal, bool use_cuda, double device_memory_limit, int cpu_workers, bool stream_cuda, std::string checkpoint_signature);
 RcppExport SEXP _fastEmbedR_massive_spectral_init_stream_cpp(SEXP offsets_pathSEXP, SEXP indices_pathSEXP, SEXP weights_pathSEXP, SEXP n_verticesSEXP, SEXP outputSEXP, SEXP n_componentsSEXP, SEXP spectral_n_iterSEXP, SEXP seedSEXP, SEXP chunk_rowsSEXP, SEXP memory_limitSEXP, SEXP use_metalSEXP, SEXP use_cudaSEXP, SEXP device_memory_limitSEXP, SEXP cpu_workersSEXP, SEXP stream_cudaSEXP, SEXP checkpoint_signatureSEXP) {
@@ -3555,6 +3578,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_massive_tsne_optimize_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_optimize_cuda_cpp, 28},
     {"_fastEmbedR_massive_read_compact_tsne_edges_cpp", (DL_FUNC) &_fastEmbedR_massive_read_compact_tsne_edges_cpp, 6},
     {"_fastEmbedR_massive_read_graph_edges_cpp", (DL_FUNC) &_fastEmbedR_massive_read_graph_edges_cpp, 10},
+    {"_fastEmbedR_massive_spectral_init_ordered_cpp", (DL_FUNC) &_fastEmbedR_massive_spectral_init_ordered_cpp, 13},
     {"_fastEmbedR_massive_spectral_init_stream_cpp", (DL_FUNC) &_fastEmbedR_massive_spectral_init_stream_cpp, 16},
     {"_fastEmbedR_massive_validate_csr_graph_cpp", (DL_FUNC) &_fastEmbedR_massive_validate_csr_graph_cpp, 4},
     {"_fastEmbedR_massive_read_csr_graph_edges_cpp", (DL_FUNC) &_fastEmbedR_massive_read_csr_graph_edges_cpp, 8},

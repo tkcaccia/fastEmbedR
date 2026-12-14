@@ -7,7 +7,9 @@
 #'
 #' @param data Numeric matrix/data frame, `float::float32` matrix,
 #'   [massive_matrix()] descriptor, prepared file-backed fuzzy or binary graph,
-#'   or a list containing KNN `indices` and `distances`.
+#'   a list containing KNN `indices` and `distances`, or a descriptor from
+#'
+#'   \code{\link{open_umap_spectral_archive}} with a matching raw fuzzy CSR.
 #' @param n_neighbors Number of non-self neighbors. `NULL` chooses the package
 #'   default for the data size.
 #' @param n_components Output dimensionality. The CPU backend supports positive
@@ -454,6 +456,17 @@ umap_input_storage <- function(data, landmarks, massive, automatic,
 #' @param ef_search CPU HNSW search effort for experimental massive landmark
 #'   UMAP. Zero uses the faissR preset. A positive value requires CPU HNSW
 #'   and does not guarantee recall; audit the resulting graph separately.
+#' @param ... Unused. Supply `spectral_compression` by its full name.
+#' @param spectral_compression Logical scalar. Defaults to `FALSE`.
+#'   `TRUE` uses an authenticated A2 archive for CUDA fuzzy spectral
+#'   initialization and then the matching verified raw CSR for optimization.
+#'   This route requires an ordered Linux CUDA build, explicit
+#'   `backend = "cuda"`, two or three components, and a new output.
+#'   It rejects checkpointing, supplied initialization and landmarks.
+#'   Both graph formats, the spectral start and the final output must
+#'   fit on disk. The call creates no archive and retains the input
+#'   graphs. Use [umap_init()] followed by ordinary file-backed
+#'   [umap()] on the matching raw graph when disk cannot hold both.
 #' @details Landmark mode fits the requested fuzzy or binary UMAP graph on the
 #' landmark rows, projects the remaining rows with query-to-reference KNN, and
 #' optionally refines only projected rows while landmark coordinates remain
@@ -474,7 +487,12 @@ umap <- function(data, n_neighbors = NULL, n_components = 2L,
     local_neighbors = 15L, overlap_rows = 500L, devices = NULL,
     landmark_method = "reservoir", init = NULL, layout_storage = "memory",
     checkpoint = FALSE, resume = FALSE, cpu_update = "sgd", ef_search = 0L,
-    storage = NULL, target_recall = NULL) {
+    storage = NULL, target_recall = NULL, ..., spectral_compression = FALSE) {
+    if (validate_umap_spectral_compression(spectral_compression, ...length()))
+        return(ordered_spectral_public_fit(data, output, ordered_spectral_plan(
+            n_components, backend, seed, n.cores, graph_mode, memory_limit,
+            chunk_rows %||% 8192L), match.call(), init, checkpoint, resume,
+            landmarks, storage, massive))
     fit_epochs <- if (missing(refinement_epochs)) NULL else refinement_epochs
     storage <- umap_input_storage(data, landmarks, massive, missing(massive),
         memory_limit, missing(memory_limit), storage,
@@ -488,28 +506,24 @@ umap <- function(data, n_neighbors = NULL, n_components = 2L,
         landmarks, n_neighbors, n_components, standardize, pca_dims, metric, nn,
         seed, backend, n.cores, keep_knn, graph_mode, verbose, transform_k,
         massive, output, chunk_rows, storage$memory_limit, refinement_epochs,
-        local_refine, local_neighbors, overlap_rows, devices,
-        landmark_method, init, layout_storage, checkpoint,
-        resume, cpu_update, ef_search, target_recall,
-        resident_graph = isTRUE(storage$resident_graph)))
-    validate_resident_umap_output_controls(devices, backend,
-        landmarks, output, chunk_rows, storage$control_memory_limit,
-        fit_epochs, local_refine, local_neighbors,
-        overlap_rows, landmark_method, init, layout_storage,
+        local_refine, local_neighbors, overlap_rows, devices, landmark_method,
+        init, layout_storage, checkpoint, resume, cpu_update, ef_search,
+        target_recall, resident_graph = isTRUE(storage$resident_graph)))
+    validate_resident_umap_output_controls(devices, backend, landmarks, output,
+        chunk_rows, storage$control_memory_limit, fit_epochs, local_refine,
+        local_neighbors, overlap_rows, landmark_method, init, layout_storage,
         checkpoint, resume)
     if (landmark_embedding_requested(landmarks))
-        return(run_landmark_umap(
-            data, landmarks, n_neighbors, n_components, standardize,
-            pca_dims, metric, seed, backend, transform_k, n.cores,
-            keep_knn, graph_mode, verbose, nn, fit_epochs,
-            devices, target_recall))
+        return(run_landmark_umap(data, landmarks, n_neighbors, n_components,
+            standardize, pca_dims, metric, seed, backend, transform_k, n.cores,
+            keep_knn, graph_mode, verbose, nn, fit_epochs, devices,
+            target_recall))
     if (!identical(ef_search, 0L)) stop(
         "`ef_search` requires massive landmark UMAP.", call. = FALSE)
     state <- validate_umap_request(backend, graph_mode,
         n_components, n.cores, keep_knn, target_recall)
-    if (is_knn_input(data))
-        return(umap_knn_input_fit(data, nn, state, seed, verbose,
-            devices))
+    if (is_knn_input(data)) return(
+        umap_knn_input_fit(data, nn, state, seed, verbose, devices))
     run_umap_matrix_request(data, n_neighbors, standardize,
         pca_dims, metric, nn, seed, verbose, state, devices)
 }

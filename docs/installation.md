@@ -104,7 +104,49 @@ route uses one CUDA device, a verified packed rank-30 graph, a file-backed
 The benchmark recipe and graph preparation tools are in the
 [fastEmbedR companion repository](https://github.com/tkcaccia/fastEmbedR-extra).
 
-To enable the optional RAFT TSVD branch of CUDA PCA, also set:
+### Compressed UMAP spectral initialization
+
+Add `FASTEMBEDR_USE_ORDERED_SPECTRAL=1` to the strict CUDA installation
+above on Linux. Install the development libraries for LZ4, libcrypto
+and zlib. This build option is off by default. The R argument
+`spectral_compression` also defaults to `FALSE`.
+
+A verified graph producer supplies a local ordered A2 fuzzy graph, its
+RDS manifest and the trusted SHA-256 of that manifest. The R call opens
+the existing archive and verifies the full compressed content and the
+decoded CSR digests before initializing a layout on one CUDA device.
+
+```r
+archive <- fastEmbedR::open_umap_spectral_archive(
+    archive_path, manifest_path, expected_manifest_sha256
+)
+start <- fastEmbedR::umap_init(
+    archive, backend = "cuda", spectral_compression = TRUE,
+    output = start_path, memory_limit = limits
+)
+```
+
+The compact-only initializer requires the A2 archive and a new FP32 output
+path. For a split workflow, save the start and its verification receipt.
+On the optimizer worker, check the start SHA-256, reopen it with
+`massive_matrix()` if its path changed, and stage the exact raw fuzzy CSR.
+Verify its offsets, IDs and weights against
+`start$resources$ordered_graph_csr_sha256`. Then use
+`umap(raw_graph, init = start$layout, backend = "cuda",
+storage = "file_backed", output = final_path)` with the intended seed,
+dimensions and memory limits.
+
+When both input formats, the start and the final output fit on disk, open
+the archive with `raw_graph = raw_graph` and call
+`umap(archive, backend = "cuda", spectral_compression = TRUE,
+output = final_path)`. This call verifies the raw graph, initializes from
+A2, and optimizes against raw CSR. It keeps both inputs and the start.
+One-call checkpointing is unavailable. Compressed spectral initialization
+supports 2D and 3D fuzzy graphs.
+
+### Optional RAFT TSVD for CUDA PCA
+
+To enable this branch of CUDA PCA, also set:
 
 ```sh
 export RAFT_HOME=/opt/rapids

@@ -3,6 +3,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
+#include <vector>
+#endif
 
 constexpr std::size_t kSpectralTransferValues = 1024 * 1024;
 constexpr std::size_t kSpectralBlasWorkspace = 4 * 1024 * 1024;
@@ -26,6 +29,25 @@ extern "C" int fastembedr_massive_spectral_cuda_tile_buffers(
 extern "C" int fastembedr_massive_spectral_cuda_tile(
     void* context, int first, int rows, std::uint64_t edge_origin,
     std::uint64_t edges);
+#ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
+namespace fer_a2_cuda {
+struct Plan;
+using Bytes = std::vector<std::uint8_t>;
+}
+extern "C" int fastembedr_massive_spectral_cuda_packed_enable(void* context);
+extern "C" int fastembedr_massive_spectral_cuda_packed_upload(
+    void* context, const fer_a2_cuda::Plan& plan,
+    const fer_a2_cuda::Bytes& payload);
+extern "C" int fastembedr_massive_spectral_cuda_packed_tile_begin(
+    void* context);
+extern "C" int fastembedr_massive_spectral_cuda_packed_slice(
+    void* context, std::uint32_t first_local_row, std::uint32_t row_count,
+    std::uint32_t first_local_edge, std::uint32_t edge_count,
+    std::uint32_t tile_destination);
+extern "C" int fastembedr_massive_spectral_cuda_packed_tile_end(
+    void* context, int first, int rows, std::uint64_t origin,
+    std::uint64_t edges);
+#endif
 extern "C" int fastembedr_massive_spectral_cuda_end(void* context);
 extern "C" int fastembedr_massive_spectral_cuda_orthogonalize(
     void* context, bool advance);

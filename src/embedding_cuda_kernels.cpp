@@ -46,6 +46,9 @@
 
 #include "pca_cuda_rsvd.cuh"
 #include "massive_umap_cuda.h"
+#ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
+#include "ordered_provider/spectral_packed_cuda_wire.h"
+#endif
 #include "tsne_compact_ids.h"
 #include "umap_csr_cache.h"
 
@@ -6022,6 +6025,39 @@ extern "C" int fastembedr_cuda_umap_optimize_coo(const int* heads,
   return 0;
 }
 
+#ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
+struct SpectralPackedCudaSlot {
+  unsigned char* host = nullptr;
+  unsigned char* device = nullptr;
+  cudaEvent_t consumed = nullptr;
+  const unsigned char* rows = nullptr;
+  fer_a2_cuda::Shape shape{};
+  fer_a2_cuda::View view{};
+  unsigned rows_in_tile = 0;
+  std::uint64_t edges_in_tile = 0;
+  bool host_pending = false, frame_valid = false;
+  bool product_open = false, tile_open = false;
+
+  int* host_error() {
+    return reinterpret_cast<int*>(host + fer_a2_cuda::kPackedFrameBytes);
+  }
+  int* device_error() {
+    return reinterpret_cast<int*>(device + fer_a2_cuda::kPackedFrameBytes);
+  }
+
+  ~SpectralPackedCudaSlot() {
+    if (consumed) cudaEventDestroy(consumed);
+    if (host) cudaFreeHost(host);
+    if (device) cudaFree(device);
+  }
+};
+#endif
+
+static int spectral_cuda_failure(const char* message) {
+  set_embedding_error(message);
+  return 1;
+}
+
 // Keep the basis on the device and double-buffer complete streamed CSR rows.
 struct MassiveSpectralCudaContext {
   CudaWorkspace workspace{false};
@@ -6047,6 +6083,9 @@ struct MassiveSpectralCudaContext {
   Tile tiles[2];
   int slot = 0;
   std::vector<float> staging;
+#ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
+  std::unique_ptr<SpectralPackedCudaSlot> packed;
+#endif
 
   ~MassiveSpectralCudaContext() {
     if (transfer) cudaStreamSynchronize(transfer);
@@ -6272,6 +6311,10 @@ extern "C" int fastembedr_massive_spectral_cuda_basis(
     void* raw, std::size_t first, std::size_t count, double* values,
     bool upload) {
   auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+#ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
+  if (ctx.packed && ctx.packed->product_open)
+    return spectral_cuda_failure("CUDA packed product was not verified");
+#endif
   const auto size = static_cast<std::size_t>(ctx.vertices) * ctx.block;
   if (first > size || count > size - first || !values) {
     set_embedding_error("CUDA spectral basis block exceeds its extent");
@@ -6305,41 +6348,42 @@ static int spectral_cuda_rows(const MassiveSpectralCudaContext& ctx,
 
 extern "C" int fastembedr_massive_spectral_cuda_begin(void* raw) {
   auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+#ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
+  if (ctx.packed) {
+    auto& packed = *ctx.packed;
+    if (packed.product_open || packed.tile_open)
+      return spectral_cuda_failure("previous CUDA packed product not drained");
+    if (check_cuda(cudaMemsetAsync(packed.device_error(), 0, sizeof(int),
+          ctx.transfer), "CUDA packed product error reset"))
+      return 1;
+    packed.frame_valid = false;
+    packed.product_open = true;
+  }
+#endif
   ctx.next_row = ctx.cached_rows;
   ctx.next_edge = ctx.cached_edges;
   return ctx.cached_rows ? spectral_cuda_rows(ctx, 0, ctx.cached_rows,
     0, ctx.cached_edges, 0) : 0;
 }
 
-extern "C" int fastembedr_massive_spectral_cuda_tile_buffers(
-    void* raw, void** neighbors, void** weights) {
-  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
-  auto& tile = ctx.tiles[ctx.slot];
-  if (tile.used && check_cuda(cudaEventSynchronize(tile.done),
-        "CUDA spectral tile reuse")) return 1;
-  *neighbors = tile.neighbors;
-  *weights = tile.weights;
-  return 0;
+static int spectral_cuda_wait_tile(const MassiveSpectralCudaContext& ctx) {
+  const auto& tile = ctx.tiles[ctx.slot];
+  return tile.used && check_cuda(cudaEventSynchronize(tile.done),
+    "CUDA spectral tile reuse");
 }
 
-extern "C" int fastembedr_massive_spectral_cuda_tile(
-    void* raw, int first, int rows, std::uint64_t origin,
-    std::uint64_t edges) {
-  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+static bool spectral_cuda_tile_shape(const MassiveSpectralCudaContext& ctx,
+    int first, int rows, std::uint64_t origin, std::uint64_t edges) {
+  return first == ctx.next_row && rows > 0 && first <= ctx.vertices - rows &&
+    edges <= ctx.tile_edges && origin == ctx.next_edge &&
+    edges <= UINT64_MAX - origin;
+}
+
+static int spectral_cuda_tile_finish(MassiveSpectralCudaContext& ctx,
+    int first, int rows, std::uint64_t origin, std::uint64_t edges) {
   auto& tile = ctx.tiles[ctx.slot];
-  if (first != ctx.next_row || rows < 1 || first > ctx.vertices - rows ||
-      edges > ctx.tile_edges || origin != ctx.next_edge || !tile.neighbors) {
-    set_embedding_error("invalid CUDA spectral tile");
-    return 1;
-  }
   const auto start = ctx.cached_edges + ctx.slot * ctx.tile_edges;
-  if (check_cuda(cudaMemcpyAsync(ctx.neighbors + start, tile.neighbors,
-        edges * sizeof(std::uint32_t), cudaMemcpyHostToDevice, ctx.transfer),
-      "CUDA spectral tile neighbors") ||
-      check_cuda(cudaMemcpyAsync(ctx.weights + start, tile.weights,
-        edges * sizeof(float), cudaMemcpyHostToDevice, ctx.transfer),
-      "CUDA spectral tile weights") ||
-      check_cuda(cudaEventRecord(tile.copied, ctx.transfer),
+  if (check_cuda(cudaEventRecord(tile.copied, ctx.transfer),
         "CUDA spectral tile copy event") ||
       check_cuda(cudaStreamWaitEvent(ctx.compute, tile.copied, 0),
         "CUDA spectral wait for tile copy") ||
@@ -6353,12 +6397,249 @@ extern "C" int fastembedr_massive_spectral_cuda_tile(
   return 0;
 }
 
+extern "C" int fastembedr_massive_spectral_cuda_tile_buffers(
+    void* raw, void** neighbors, void** weights) {
+  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+#ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
+  if (ctx.packed)
+    return spectral_cuda_failure("Packed CUDA rejects raw tile buffers");
+#endif
+  if (spectral_cuda_wait_tile(ctx)) return 1;
+  auto& tile = ctx.tiles[ctx.slot];
+  *neighbors = tile.neighbors;
+  *weights = tile.weights;
+  return 0;
+}
+
+extern "C" int fastembedr_massive_spectral_cuda_tile(
+    void* raw, int first, int rows, std::uint64_t origin,
+    std::uint64_t edges) {
+  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+  auto& tile = ctx.tiles[ctx.slot];
+#ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
+  if (ctx.packed)
+    return spectral_cuda_failure("CUDA packed context rejects a raw tile");
+#endif
+  if (!spectral_cuda_tile_shape(ctx, first, rows, origin, edges) ||
+      !tile.neighbors)
+    return spectral_cuda_failure("invalid CUDA spectral tile");
+  const auto start = ctx.cached_edges + ctx.slot * ctx.tile_edges;
+  if (check_cuda(cudaMemcpyAsync(ctx.neighbors + start, tile.neighbors,
+        edges * sizeof(std::uint32_t), cudaMemcpyHostToDevice, ctx.transfer),
+      "CUDA spectral tile neighbors") ||
+      check_cuda(cudaMemcpyAsync(ctx.weights + start, tile.weights,
+        edges * sizeof(float), cudaMemcpyHostToDevice, ctx.transfer),
+      "CUDA spectral tile weights")) return 1;
+  return spectral_cuda_tile_finish(ctx, first, rows, origin, edges);
+}
+
+#ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
+extern "C" int fastembedr_massive_spectral_cuda_packed_enable(void* raw) {
+  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+  if (ctx.packed || !ctx.transfer || ctx.tile_edges > UINT32_MAX ||
+      ctx.next_row != 0 || ctx.next_edge != 0)
+    return spectral_cuda_failure("invalid CUDA packed frame context");
+  using namespace fer_a2_cuda;
+  auto packed = std::make_unique<SpectralPackedCudaSlot>();
+  if (check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&packed->host),
+        kPinnedExtraBytes, cudaHostAllocDefault), "CUDA packed host slab") ||
+      check_cuda(cudaMalloc(&packed->device, kDeviceExtraBytes),
+        "CUDA packed device slab") ||
+      check_cuda(cudaEventCreateWithFlags(&packed->consumed,
+        cudaEventDisableTiming), "CUDA packed host consumption"))
+    return 1;
+  ctx.packed = std::move(packed);
+  return 0;
+}
+
+extern "C" int fastembedr_massive_spectral_cuda_packed_upload(
+    void* raw, const fer_a2_cuda::Plan& plan,
+    const fer_a2_cuda::Bytes& payload) {
+  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+  using namespace fer_a2_cuda;
+  const auto& shape = plan.shape;
+  if (!ctx.packed || !ctx.packed->tile_open || !plan.binds(payload) ||
+      payload.size() < 9 || payload.size() > max_payload || !shape.rows ||
+      shape.rows > max_rows || shape.edges > max_edges ||
+      plan.rows.size() != shape.rows ||
+      plan.anchors.size() > max_rows / group_words ||
+      plan.gaps.size() > max_edges / group_words ||
+      plan.weights.size() > max_edges / group_words ||
+      plan.literal_prefix.size() > max_edges / 32 ||
+      plan.upload_bytes(payload) > kPackedFrameBytes ||
+      shape.first_row > static_cast<std::uint64_t>(ctx.vertices) ||
+      shape.rows > static_cast<std::uint64_t>(ctx.vertices) - shape.first_row ||
+      shape.first_edge > UINT64_MAX - shape.edges)
+    return spectral_cuda_failure("invalid CUDA packed frame admission");
+  auto& packed = *ctx.packed;
+  if (packed.frame_valid && shape.first_row <= packed.shape.first_row)
+    return spectral_cuda_failure("CUDA packed frame order regressed");
+  packed.frame_valid = false;
+  if (shape.edges) {
+    if (packed.host_pending && check_cuda(cudaEventSynchronize(packed.consumed),
+          "CUDA packed host slab reuse"))
+      return 1;
+    const auto aligned = (payload.size() + 3) & ~std::size_t{3};
+    std::memcpy(packed.host, payload.data(), payload.size());
+    std::memset(packed.host + payload.size(), 0, aligned - payload.size());
+    auto pos = aligned;
+    const auto put = [&](const auto& entries) {
+      using Value = typename std::decay_t<decltype(entries)>::value_type;
+      if (entries.empty()) return static_cast<const Value*>(nullptr);
+      const auto size = entries.size() * sizeof(Value);
+      std::memcpy(packed.host + pos, entries.data(), size);
+      const auto dest = reinterpret_cast<const Value*>(packed.device + pos);
+      pos += size;
+      return dest;
+    };
+    packed.rows = packed.host + aligned;
+    packed.view = {packed.device, put(plan.rows), put(plan.anchors),
+        put(plan.gaps), put(plan.weights), put(plan.literal_prefix),
+        shape.edges, shape.rows, plan.ones_offset, plan.bases_offset,
+        plan.ids_offset, plan.weights_offset, plan.raw};
+    if (pos != plan.upload_bytes(payload))
+      return spectral_cuda_failure("CUDA packed upload accounting differs");
+    if (check_cuda(cudaMemcpyAsync(packed.device, packed.host, pos,
+          cudaMemcpyHostToDevice, ctx.transfer), "CUDA packed frame upload") ||
+        check_cuda(cudaEventRecord(packed.consumed, ctx.transfer),
+          "CUDA packed frame copy completion"))
+      return 1;
+    packed.host_pending = true;
+  }
+  packed.shape = shape;
+  packed.frame_valid = true;
+  return 0;
+}
+
+extern "C" int fastembedr_massive_spectral_cuda_packed_tile_begin(void* raw) {
+  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+  if (!ctx.packed || !ctx.packed->product_open || ctx.packed->tile_open ||
+      ctx.next_row >= ctx.vertices)
+    return spectral_cuda_failure("invalid CUDA packed tile boundary");
+  if (spectral_cuda_wait_tile(ctx)) return 1;
+  auto& packed = *ctx.packed;
+  packed.rows_in_tile = 0;
+  packed.edges_in_tile = 0;
+  packed.tile_open = true;
+  return 0;
+}
+
+__global__ void spectral_packed_slice_ids(
+    fer_a2_cuda::View view, unsigned first_row, unsigned row_count,
+    unsigned first_edge, std::uint32_t* destination, int* error) {
+  const auto local = blockIdx.x * blockDim.x + threadIdx.x;
+  if (local >= row_count) return;
+  const auto row = first_row + local;
+  if (!fer_a2_cuda::decode_row(view, row, destination, first_edge)) {
+    atomicOr(error, 1);
+    const auto span = view.rows[row];
+    for (auto edge = span.first; edge < span.end; ++edge)
+      destination[edge - first_edge] = 0;
+  }
+}
+
+__global__ void spectral_packed_slice_weights(
+    fer_a2_cuda::View view, unsigned first_edge, unsigned edge_count,
+    float* destination, int* error) {
+  const auto local = blockIdx.x * blockDim.x + threadIdx.x;
+  if (local >= edge_count) return;
+  std::uint32_t word = 0;
+  if (!fer_a2_cuda::decode_weight(view, first_edge + local, word))
+    atomicOr(error, 2);
+  destination[local] = __uint_as_float(word);
+}
+
+extern "C" int fastembedr_massive_spectral_cuda_packed_slice(
+    void* raw, std::uint32_t first_local_row, std::uint32_t row_count,
+    std::uint32_t first_local_edge, std::uint32_t edge_count,
+    std::uint32_t tile_destination) {
+  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+  if (!ctx.packed || !ctx.packed->tile_open || !ctx.packed->frame_valid)
+    return spectral_cuda_failure("CUDA packed slice has no admitted frame");
+  auto& packed = *ctx.packed;
+  const auto& shape = packed.shape;
+  if (!row_count || first_local_row >= shape.rows ||
+      row_count > shape.rows - first_local_row ||
+      first_local_edge > shape.edges ||
+      edge_count > shape.edges - first_local_edge ||
+      tile_destination != packed.edges_in_tile ||
+      edge_count > ctx.tile_edges - packed.edges_in_tile ||
+      shape.first_row + first_local_row !=
+        static_cast<std::uint64_t>(ctx.next_row) + packed.rows_in_tile ||
+      packed.edges_in_tile > UINT64_MAX - ctx.next_edge ||
+      shape.first_edge + first_local_edge !=
+        ctx.next_edge + packed.edges_in_tile)
+    return spectral_cuda_failure("CUDA packed slice is outside the stock tile");
+  if (shape.edges) {
+    fer_a2_cuda::Row first{}, last{};
+    std::memcpy(&first, packed.rows + first_local_row * sizeof(first),
+                sizeof(first));
+    std::memcpy(&last, packed.rows +
+      (first_local_row + row_count - 1) * sizeof(last), sizeof(last));
+    if (first.first != first_local_edge ||
+        last.end != first_local_edge + edge_count)
+      return spectral_cuda_failure("CUDA packed slice row boundaries differ");
+  }
+  if (edge_count) {
+    const auto start = ctx.cached_edges + ctx.slot * ctx.tile_edges +
+      tile_destination;
+    constexpr unsigned threads = 128;
+    spectral_packed_slice_ids<<<(row_count - 1) / threads + 1, threads,
+      0, ctx.transfer>>>(packed.view, first_local_row, row_count,
+      first_local_edge, ctx.neighbors + start, packed.device_error());
+    if (check_cuda(cudaGetLastError(), "CUDA packed ID slice")) return 1;
+    spectral_packed_slice_weights<<<(edge_count - 1) / threads + 1, threads,
+      0, ctx.transfer>>>(packed.view, first_local_edge, edge_count,
+      ctx.weights + start, packed.device_error());
+    if (check_cuda(cudaGetLastError(), "CUDA packed weight slice")) return 1;
+  }
+  packed.rows_in_tile += row_count;
+  packed.edges_in_tile += edge_count;
+  return 0;
+}
+
+extern "C" int fastembedr_massive_spectral_cuda_packed_tile_end(
+    void* raw, int first, int rows, std::uint64_t origin, std::uint64_t edges) {
+  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+  if (!ctx.packed || !ctx.packed->tile_open ||
+      !spectral_cuda_tile_shape(ctx, first, rows, origin, edges) ||
+      ctx.packed->rows_in_tile != static_cast<unsigned>(rows) ||
+      ctx.packed->edges_in_tile != edges)
+    return spectral_cuda_failure("CUDA packed slices do not cover stock tile");
+  if (spectral_cuda_tile_finish(ctx, first, rows, origin, edges)) return 1;
+  ctx.packed->tile_open = false;
+  return 0;
+}
+#endif
+
 extern "C" int fastembedr_massive_spectral_cuda_end(void* raw) {
   auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
-  if (ctx.next_row != ctx.vertices) {
-    set_embedding_error("CUDA spectral multiply did not cover every row");
-    return 1;
+  if (ctx.next_row != ctx.vertices)
+    return spectral_cuda_failure(
+      "CUDA spectral multiply did not cover every row");
+#ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
+  if (ctx.packed) {
+    auto& packed = *ctx.packed;
+    if (!packed.product_open || packed.tile_open)
+      return spectral_cuda_failure("CUDA packed product has an open tile");
+    if (check_cuda(cudaMemcpyAsync(packed.host_error(), packed.device_error(),
+          sizeof(int), cudaMemcpyDeviceToHost, ctx.transfer),
+          "CUDA packed product error copy") ||
+        check_cuda(cudaStreamSynchronize(ctx.compute),
+          "CUDA spectral multiply completion") ||
+        check_cuda(cudaStreamSynchronize(ctx.transfer),
+          "CUDA packed product error completion"))
+      return 1;
+    int error = 0;
+    std::memcpy(&error, packed.host_error(), sizeof(error));
+    if (error)
+      return spectral_cuda_failure("CUDA packed ID or weight overflow");
+    packed.product_open = false;
+    packed.frame_valid = false;
+    packed.host_pending = false;
+    return 0;
   }
+#endif
   return check_cuda(cudaStreamSynchronize(ctx.compute),
     "CUDA spectral multiply completion");
 }
@@ -6410,6 +6691,10 @@ static int spectral_cholesky(const float* gram, int block, float* inverse) {
 extern "C" int fastembedr_massive_spectral_cuda_orthogonalize(
     void* raw, bool advance) {
   auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+#ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
+  if (ctx.packed && ctx.packed->product_open)
+    return spectral_cuda_failure("CUDA packed product was not verified");
+#endif
   auto* basis = advance ? ctx.output : ctx.input;
   const auto rows = ctx.vertices, block = ctx.block;
   const auto blocks = (rows - 1) / 256 + 1;
@@ -6449,6 +6734,10 @@ extern "C" int fastembedr_massive_spectral_cuda_orthogonalize(
 
 extern "C" int fastembedr_massive_spectral_cuda_ritz(void* raw, float* matrix) {
   auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+#ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
+  if (ctx.packed && ctx.packed->product_open)
+    return spectral_cuda_failure("CUDA packed product was not verified");
+#endif
   return spectral_cuda_gram(ctx, ctx.input, ctx.output, matrix);
 }
 
