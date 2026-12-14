@@ -53,7 +53,7 @@ graph_layout_pair_scores <- function(graph, membership, layout) {
     grouped <- split(distance[!within], key)
     ids <- strsplit(names(grouped), ":", fixed = TRUE)
     pairs <- matrix(as.integer(unlist(ids)), ncol = 2L, byrow = TRUE)
-    degree <- tabulate(c(left, right), nbins = max(membership))
+    degree <- as.double(tabulate(c(left, right), nbins = max(membership)))
     counts <- lengths(grouped)
     expected <- degree[pairs[, 1L]] * degree[pairs[, 2L]] /
         (2 * length(from))

@@ -761,7 +761,8 @@ Rcpp::List fastembedr_graph_from_knn_cpp(Rcpp::IntegerMatrix indices,
       std::vector<int>& row = neighbors[static_cast<std::size_t>(u)];
       row.reserve(static_cast<std::size_t>(k));
       for (int column = 0; column < k; ++column) {
-        const int raw = index_data[u + n * column];
+        const auto offset = static_cast<R_xlen_t>(n) * column + u;
+        const int raw = index_data[offset];
         if (raw == NA_INTEGER) continue;
         const int v = raw - (one_based ? 1 : 0);
         if (v >= 0 && v < n && v != u) row.push_back(v);
@@ -785,7 +786,8 @@ Rcpp::List fastembedr_graph_from_knn_cpp(Rcpp::IntegerMatrix indices,
     out.reserve(static_cast<std::size_t>(end - begin) * static_cast<std::size_t>(k));
     for (int u = begin; u < end; ++u) {
       for (int column = 0; column < k; ++column) {
-        const int raw = index_data[u + n * column];
+        const auto offset = static_cast<R_xlen_t>(n) * column + u;
+        const int raw = index_data[offset];
         if (raw == NA_INTEGER) continue;
         const int v = raw - (one_based ? 1 : 0);
         if (v < 0 || v >= n || v == u) continue;
@@ -796,7 +798,7 @@ Rcpp::List fastembedr_graph_from_knn_cpp(Rcpp::IntegerMatrix indices,
         }
         double edge_weight = 1.0;
         if (weight_type == "distance") {
-          const double distance = distance_data[u + n * column];
+          const double distance = distance_data[offset];
           if (!std::isfinite(distance) || distance < 0.0) continue;
           edge_weight = 1.0 / (1.0 + distance);
         } else if (weight_type == "snn") {

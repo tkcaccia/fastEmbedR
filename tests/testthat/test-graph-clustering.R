@@ -338,3 +338,14 @@ test_that("removed clustering method is rejected", {
         matrix(seq_len(80), ncol = 4L), method = "walktrap"),
         "should be one of")
 })
+test_that("layout merge connectivity supports large community degrees", {
+    n <- 50000L
+    from <- seq_len(n - 1L)
+    graph <- list(from = from, to = from + 1L, weight = rep(1, length(from)))
+    groups <- rep(1:2, each = n %/% 2L)
+    layout <- cbind(seq_len(n), 0)
+
+    scores <- graph_layout_pair_scores(graph, groups, layout)
+    expect_equal(scores$cross_edges, 1L)
+    expect_equal(scores$connectivity, 2 / (n - 1))
+})
