@@ -38,6 +38,7 @@ reference:
       - knn_graph
       - precompute_knn
       - repair_embedding_neighbors
+      - open_umap_spectral_archive
       - select_landmarks
       - project_landmark_model
       - transform_tsne
