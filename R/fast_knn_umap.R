@@ -900,6 +900,7 @@ finalize_prepared_umap <- function(layout, graph, init, cfg,
         return_float32 = is_float32_matrix(graph$weights)) {
     cfg$initialization_reuse_hit <- init$reused
     cfg$init_backend <- init$backend
+    cfg$native_optimizer_workers <- attr(layout, "native_optimizer_workers")
     if (!is.null(init$resources)) cfg$init_resources <- init$resources
     wide <- identical(graph$offset_dtype, "uint64")
     tiled <- identical(attr(layout, "metal_optimizer_pipeline"),
@@ -1704,6 +1705,7 @@ materialize_spectral_knn <- function(input) {
 }
 
 spectral_umap_threads <- function(n_threads) {
+    limit <- if (is.null(n_threads)) 32L else 40L
     if (is.null(n_threads)) {
         n_threads <- parallel::detectCores(logical = FALSE)
     }
@@ -1714,7 +1716,7 @@ spectral_umap_threads <- function(n_threads) {
         n_threads < 1L) {
         n_threads <- 1L
     }
-    max(1L, min(32L, n_threads))
+    max(1L, min(limit, n_threads))
 }
 
 run_spectral_knn_gpu <- function(input, n_components, n_iter,
@@ -1822,7 +1824,7 @@ spectral_knn_init <- function(
 #' @param seed Integer random seed.
 #' @param verbose Print native optimizer progress.
 #' @param backend Execution backend: `"cpu"`, `"cuda"`, or `"metal"`.
-#' @param n.cores Requested CPU core count. CPU UMAP accepts up to 32 workers
+#' @param n.cores Requested CPU core count. CPU UMAP accepts up to 40 workers
 #'   and records requested and configured counts. Individual stages may use
 #'   fewer workers when their inputs are small. `NULL` selects a size-aware
 #'   default from one to four workers. Native GPU backends ignore this argument.
@@ -1834,7 +1836,8 @@ spectral_knn_init <- function(
 #' policy as [umap()]. It reuses the supplied neighbors but still selects
 #' epochs, minimum distance, spread, learning rate, repulsion strength,
 #' negative-sample rate, spectral iterations, and backend update mode
-#' internally. The resolved configuration is attached as
+#' internally. The resolved configuration, including `native_optimizer_workers`
+#' for CPU fits, is attached as
 #' `attr(layout, "fastEmbedR_config")`. Pass an object from [umap_init()] to
 #' reuse both the prepared graph and package-native initialization. Prepared
 #' CUDA graph reuse currently supports two dimensions; ordinary KNN CUDA fits

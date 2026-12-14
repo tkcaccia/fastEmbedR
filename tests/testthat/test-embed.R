@@ -943,7 +943,7 @@ test_that("CPU UMAP and t-SNE return genuine three-dimensional layouts", {
     expect_true(all(is.finite(tsne_fit$layout)))
 })
 
-test_that("UMAP reports requested and validated effective CPU workers", {
+test_that("UMAP records the CPU request and the native optimizer team", {
     set.seed(911)
     x <- matrix(rnorm(240 * 5), nrow = 240)
     d <- as.matrix(stats::dist(x))
@@ -956,10 +956,15 @@ test_that("UMAP reports requested and validated effective CPU workers", {
     )
     prepared <- prepare_umap_knn(
         indices, distances,
-        backend = "cpu", n.cores = 8,
+        backend = "cpu", n.cores = 40,
         graph_mode = "fuzzy"
     )
-    expect_identical(prepared$config$n.cores_requested, 8L)
-    expect_identical(prepared$config$n.cores_effective, 8L)
-    expect_identical(prepared$config$n_threads, 8L)
+    expect_identical(prepared$config$n.cores_requested, 40L)
+    expect_identical(prepared$config$n.cores_effective, 40L)
+    expect_identical(prepared$config$n_threads, 40L)
+
+    layout <- umap_knn(prepared, backend = "cpu", n.cores = 2L, seed = 911L)
+    cfg <- attr(layout, "fastEmbedR_config")
+    expect_identical(cfg$n.cores_requested, 2L)
+    expect_identical(cfg$native_optimizer_workers, 2L)
 })

@@ -92,9 +92,8 @@ class ReusableBarrier {
 
 int effective_cpu_threads(const int n_threads, const int n_items) {
   if (n_items <= 1) return 1;
-  // Keep small stages cheap while allowing larger graphs to use the CPU
-  // allocation requested by the caller.  The cap grows only when there is
-  // enough work to give each worker at least 2048 items.
+  if (n_items > 50000) return std::max(1, std::min(n_threads, 40));
+  // Keep the existing granularity for smaller workloads and worker teams.
   const int work_cap = n_items < 256 ? 1 :
     n_items < 2048 ? 2 :
     std::min(32, std::max(4, n_items / 2048));
@@ -3532,6 +3531,7 @@ NumericMatrix optimize_layout_csr(const int n,
       }
     }
 
+    embedding.attr("native_optimizer_workers") = threads;
     return embedding;
   }
 
@@ -3637,6 +3637,7 @@ NumericMatrix optimize_layout_csr(const int n,
     run_worker(0);
     for (auto& worker : workers) worker.join();
 
+    embedding.attr("native_optimizer_workers") = threads;
     return embedding;
   }
 
@@ -3739,6 +3740,7 @@ NumericMatrix optimize_layout_csr(const int n,
     }
   }
 
+  embedding.attr("native_optimizer_workers") = 1;
   return embedding;
 }
 
@@ -4655,8 +4657,10 @@ NumericMatrix fast_knn_umap_csr_clean_atomic_cpp(IntegerVector offsets,
       store(layout[base + 1u], static_cast<float>(init_embedding(row, 1)));
     }
     auto run_worker = [&](const int thread_id) {
-      const int begin_row = n * thread_id / threads;
-      const int end_row = n * (thread_id + 1) / threads;
+      const auto begin_row = static_cast<int>(
+        static_cast<std::int64_t>(n) * thread_id / threads);
+      const auto end_row = static_cast<int>(
+        static_cast<std::int64_t>(n) * (thread_id + 1) / threads);
 
       for (int epoch = start_epoch; epoch < start_epoch + n_epochs; ++epoch) {
         const float progress = static_cast<float>(epoch) /
@@ -5389,6 +5393,7 @@ SEXP fast_knn_umap_csr_wide_init_cpp(
     output.slot("Data") = payload;
     output.attr("csr_offset_dtype") = "uint64";
     output.attr("optimizer_schedule") = "stateless_edge_tiles";
+    output.attr("native_optimizer_workers") = threads;
     return output;
   }
   NumericMatrix output(n, components);
@@ -5401,6 +5406,7 @@ SEXP fast_knn_umap_csr_wide_init_cpp(
   }
   output.attr("csr_offset_dtype") = "uint64";
   output.attr("optimizer_schedule") = "stateless_edge_tiles";
+  output.attr("native_optimizer_workers") = threads;
   return output;
 }
 

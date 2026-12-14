@@ -36,7 +36,7 @@ dimensions. Metal and CUDA support two- and three-dimensional embeddings.}
 
 \item{backend}{Execution backend: \code{"cpu"}, \code{"cuda"}, or \code{"metal"}.}
 
-\item{n.cores}{Requested CPU core count. CPU UMAP accepts up to 32 workers
+\item{n.cores}{Requested CPU core count. CPU UMAP accepts up to 40 workers
 and records requested and configured counts. Individual stages may use
 fewer workers when their inputs are small. \code{NULL} selects a size-aware
 default from one to four workers. Native GPU backends ignore this argument.}
@@ -68,7 +68,8 @@ This KNN-input function exposes the same deliberately constrained optimizer
 policy as \code{\link[=umap]{umap()}}. It reuses the supplied neighbors but still selects
 epochs, minimum distance, spread, learning rate, repulsion strength,
 negative-sample rate, spectral iterations, and backend update mode
-internally. The resolved configuration is attached as
+internally. The resolved configuration, including \code{native_optimizer_workers}
+for CPU fits, is attached as
 \code{attr(layout, "fastEmbedR_config")}. Pass an object from \code{\link[=umap_init]{umap_init()}} to
 reuse both the prepared graph and package-native initialization. Prepared
 CUDA graph reuse currently supports two dimensions; ordinary KNN CUDA fits

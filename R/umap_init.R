@@ -220,27 +220,11 @@ prepare_umap_init_graph <- function(x, distances, n_neighbors, metric,
     )
 }
 
-configure_umap_init_threads <- function(cfg, n.cores) {
-    if (is.null(n.cores)) {
-        cfg$n.cores_requested <- cfg$n_threads
-        cfg$n.cores_effective <- cfg$n_threads
-        return(cfg)
-    }
-    requested <- integer_scalar(n.cores)
-    if (length(requested) != 1L || is.na(requested) || requested < 1L) {
-        stop("`n.cores` must be NULL or a positive integer.", call. = FALSE)
-    }
-    cfg$n.cores_requested <- as.integer(requested)
-    cfg$n_threads <- max(1L, min(32L, requested))
-    cfg$n.cores_effective <- cfg$n_threads
-    cfg
-}
-
 configure_umap_init <- function(cfg, request, n.cores) {
     cfg$backend <- request$backend
     cfg$graph_mode <- request$graph_mode
     cfg$initialization_n_components <- request$n_components
-    configure_umap_init_threads(cfg, n.cores)
+    apply_umap_thread_override(cfg, n.cores %||% cfg$n_threads)
 }
 
 native_umap_initialization <- function(prepared, cfg, seed, n_components) {

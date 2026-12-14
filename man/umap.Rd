@@ -98,9 +98,10 @@ native Metal search. \code{fit$pipeline$stage_backend} and \code{knn_method}
 record the KNN and optimizer stages separately.}
 
 \item{n.cores}{Requested CPU core count. For matrix input, the value is
-passed to CPU PCA preprocessing, KNN, and UMAP. UMAP accepts up to 32
-workers and records both requested and configured values; individual
-stages may use fewer workers when their inputs are small. With \code{NULL},
+passed to CPU PCA preprocessing, KNN, and UMAP. Resident CPU UMAP accepts
+up to 40 workers and records the native optimizer team as
+\code{native_optimizer_workers}. Individual stages may use fewer workers
+when their inputs are small. With \code{NULL},
 PCA uses \code{options(n.cores)} (one by default); KNN and UMAP use their
 stage defaults. The ordered CPU warm-up, when used by a 2D Metal
 fit, uses one thread. Native GPU stages ignore this argument.}

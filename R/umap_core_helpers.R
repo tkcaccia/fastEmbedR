@@ -69,7 +69,8 @@ apply_umap_thread_override <- function(cfg, n_threads) {
     }
     n_threads <- resolve_n_cores(n_threads)
     cfg$n.cores_requested <- as.integer(n_threads)
-    cfg$n_threads <- as.integer(max(1L, min(32L, n_threads)))
+    limit <- if (identical(cfg$backend, "cpu")) 40L else 32L
+    cfg$n_threads <- min(limit, n_threads)
     cfg$n.cores_effective <- cfg$n_threads
     cfg
 }
@@ -509,6 +510,7 @@ run_umap_cpu_generic <- function(indices, distances, knn, cfg,
         as.integer(cfg$spectral_n_iter), as.integer(cfg$n_threads),
         cfg$init_scale, as.integer(seed), isTRUE(verbose)
     )
+    cfg$native_optimizer_workers <- attr(layout, "native_optimizer_workers")
     layout <- finalize_embedding_layout(
         layout, "UMAP",
         return_float32 = is_float32_matrix(distances)
@@ -572,6 +574,7 @@ run_umap_cpu_2d <- function(state, seed, verbose) {
         as.integer(seed))
     if (!wide) args <- c(args, list(isTRUE(verbose)))
     layout <- do.call(optimizer, args)
+    cfg$native_optimizer_workers <- attr(layout, "native_optimizer_workers")
     layout <- finalize_embedding_layout(
         layout,
         "UMAP",
