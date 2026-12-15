@@ -1,6 +1,7 @@
 #ifndef FASTEMBEDR_MASSIVE_UMAP_METAL_INDEX_H
 #define FASTEMBEDR_MASSIVE_UMAP_METAL_INDEX_H
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -11,6 +12,21 @@ struct FastembedrMetalUmapShape {
   std::uint32_t endpoint_bytes;
   bool wide_coordinates;
 };
+
+inline constexpr std::uint64_t fastembedr_metal_umap_extra_csr_offset_bytes(
+    std::uint64_t rows, std::uint32_t chunk_rows) {
+  constexpr std::uint64_t reserved_rows = 8192;
+  const auto offset_rows = std::min(rows, std::uint64_t{chunk_rows});
+  return offset_rows > reserved_rows ?
+    (offset_rows - reserved_rows) * sizeof(std::uint64_t) : 0;
+}
+
+inline constexpr bool fastembedr_metal_umap_device_layout_fits(
+    std::uint64_t bytes, std::uint64_t max_buffer,
+    std::uint64_t recommended_working_set) {
+  return bytes <= max_buffer && (recommended_working_set == 0 ||
+    bytes <= 0.3 * recommended_working_set);
+}
 
 inline FastembedrMetalUmapShape fastembedr_metal_umap_shape(
     std::uint64_t rows, std::uint32_t dimensions,

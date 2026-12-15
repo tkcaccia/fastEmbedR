@@ -76,6 +76,12 @@ also inherit from \code{fastEmbedR_gpu_knn}. Resident
 results record \code{knn_provider = "faissR"} and the selected engine.
 Both storage modes return \code{knn_selection} with the method, selection
 reason, shape group, and requested recall tier reported by faissR.
+For row counts above the signed 32-bit limit, automatic file-backed
+self KNN on one CUDA device selects sharded CAGRA NN-descent with
+bounded reference and query batches. Output IDs use uint32 through
+2^32 - 1 rows and uint64 above that; the wider input needs a raw float32
+file. A positive \code{audit_rows} requests an exact CPU search over the
+entire reference for the sampled rows before the graph is published.
 }
 \description{
 \code{precompute_knn()} exposes the same nearest-neighbor search

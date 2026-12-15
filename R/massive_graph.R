@@ -309,7 +309,8 @@ massive_weighted_graph <- function(prefix, n_vertices, k,
 #' mode, KNN distances are converted to memberships in parallel. The bucketed
 #' path merges outgoing and incoming neighbors in bounded row blocks and
 #' uses temporary files. Only the global sort supports checkpoints.
-#' Both sorts are CPU-only and preserve the stored endpoint width.
+#' Both sorts are CPU-only. New graphs use 32-bit endpoint IDs through
+#' `2^32 - 1` rows and 64-bit endpoint IDs above that limit.
 #' Use [massive_fuzzy_graph()] after a restart.
 #'
 #' @param x A KNN distance graph from [massive_knn_graph()] for either sort
@@ -318,7 +319,8 @@ massive_weighted_graph <- function(prefix, n_vertices, k,
 #' @param graph_mode `"fuzzy"` (default) to use membership weights or
 #'   `"binary"` for the unweighted neighbor union.
 #' @param output New prefix for `.offsets.u64`, `.indices.u32` (or
-#'   `.indices.u64` for uint64 input), and `.weights.f32` output files.
+#'   `.indices.u64` above the unsigned 32-bit row limit), and
+#'   `.weights.f32` output files.
 #' @param memory_limit RAM budget for external sorting, at least 64 MB. When
 #'   omitted, uses `options(memory_limit = ...)`, or detected available RAM.
 #' @param backend Only `"cpu"` is currently supported.
@@ -554,7 +556,8 @@ massive_fuzzy_graph <- function(prefix, n_vertices,
 #' complete graph is never materialized in memory. A content-hashed manifest
 #' permits [massive_affinity_graph()] to reload the result. The saved graph
 #' can feed the experimental CPU [massive_tsne_optimize()] route.
-#' Wide graphs require the global sort, which preserves endpoint width.
+#' Wide inputs require the global sort. New graphs use 32-bit endpoint IDs
+#' through `2^32 - 1` rows and 64-bit endpoint IDs above that limit.
 #'
 #' @param x A distance-valued [massive_knn_graph()] descriptor.
 #' @param perplexity Positive perplexity no larger than the KNN width.

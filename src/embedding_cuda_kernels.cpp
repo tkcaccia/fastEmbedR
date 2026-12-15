@@ -7001,8 +7001,9 @@ extern "C" int fastembedr_massive_umap_cuda_step(
   return 0;
 }
 
-__global__ void massive_umap_expand_csr_heads(int* heads,
-    const int* ends, int first, int rows) {
+template <typename Index, typename Row>
+__global__ void massive_umap_expand_csr_heads(Index* heads,
+    const int* ends, Row first, int rows) {
   constexpr int lanes = 32;
   const int lane = threadIdx.x % lanes;
   const auto row = blockIdx.x * (blockDim.x / lanes) + threadIdx.x / lanes;
@@ -7010,7 +7011,7 @@ __global__ void massive_umap_expand_csr_heads(int* heads,
   const auto begin = static_cast<std::size_t>(row == 0 ? 0 : ends[row - 1]);
   const auto end = static_cast<std::size_t>(ends[row]);
   for (auto edge = begin + lane; edge < end; edge += lanes)
-    heads[edge] = first + row;
+    heads[edge] = static_cast<Index>(first + row);
 }
 
 extern "C" int fastembedr_massive_umap_cuda_step_csr(
@@ -7096,6 +7097,314 @@ extern "C" int fastembedr_massive_umap_cuda_download(
     static_cast<std::size_t>(first) * ctx->dimensions,
     static_cast<std::size_t>(rows) * ctx->dimensions * sizeof(float),
     cudaMemcpyDeviceToHost), "cudaMemcpy(massive UMAP download)");
+}
+
+namespace {
+
+struct MassiveUmapWideCudaContext {
+  ~MassiveUmapWideCudaContext() {
+    if (layout) cudaFree(layout);
+    if (heads) cudaFree(heads);
+    if (tails) cudaFree(tails);
+    if (weights) cudaFree(weights);
+    if (row_ends) cudaFree(row_ends);
+  }
+
+  std::uint64_t vertices = 0;
+  std::uint64_t rejection_threshold = 0;
+  int dimensions = 0;
+  int capacity = 0;
+  std::uint32_t index_bytes = 0;
+  EmbedParams params{};
+  float* layout = nullptr;
+  void* heads = nullptr;
+  void* tails = nullptr;
+  float* weights = nullptr;
+  int* row_ends = nullptr;
+};
+
+__device__ __forceinline__ std::uint64_t mix_wide_umap(std::uint64_t value) {
+  value = (value ^ (value >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+  value = (value ^ (value >> 27)) * UINT64_C(0x94d049bb133111eb);
+  return value ^ (value >> 31);
+}
+
+__device__ __forceinline__ std::uint64_t wide_umap_negative(
+    std::uint64_t vertices, std::uint64_t rejection_threshold,
+    unsigned int seed, unsigned int epoch, std::uint64_t head,
+    std::uint64_t tail, unsigned int sample) {
+  if (vertices <= UINT32_MAX)
+    return deterministic_vertex(static_cast<unsigned int>(vertices), seed,
+      epoch, static_cast<unsigned int>(head), static_cast<unsigned int>(tail),
+      sample);
+
+  constexpr std::uint64_t stride = UINT64_C(0x9e3779b97f4a7c15);
+  const auto run = (static_cast<std::uint64_t>(seed) << 32) | epoch;
+  auto counter = mix_wide_umap(head + stride) ^
+    mix_wide_umap(tail + UINT64_C(0xd1b54a32d192ed03)) ^ mix_wide_umap(run);
+  counter += (static_cast<std::uint64_t>(sample) + 1) * stride;
+  // Multiply-high with rejection covers the full range without modulo bias.
+  auto value = mix_wide_umap(counter);
+  while (value * vertices < rejection_threshold) {
+    counter += stride;
+    value = mix_wide_umap(counter);
+  }
+  return __umul64hi(value, vertices);
+}
+
+template <int Dimensions, bool Repulsion>
+__device__ __forceinline__ void wide_umap_edge_force(float* layout,
+    std::uint64_t head, std::uint64_t tail, float weight, float alpha,
+    const EmbedParams& p) {
+  const auto head_base = head * Dimensions;
+  const auto tail_base = tail * Dimensions;
+  float difference[Dimensions];
+  float distance = 0.0f;
+  for (int axis = 0; axis < Dimensions; ++axis) {
+    difference[axis] = layout[head_base + axis] - layout[tail_base + axis];
+    if constexpr (Dimensions == 3)
+      distance += difference[axis] * difference[axis];
+  }
+  if constexpr (Dimensions == 2)
+    distance = difference[0] * difference[0] + difference[1] * difference[1];
+  constexpr float eps = 1.1920928955078125e-7f;
+  const float d2 = fmaxf(eps, distance);
+  const float coeff = Repulsion ? repulsive_coeff(d2, p) :
+    attractive_coeff(d2, weight, p);
+  for (int axis = 0; axis < Dimensions; ++axis) {
+    const float adjustment = clip4(coeff * difference[axis]) * alpha;
+    atomicAdd(layout + head_base + axis, adjustment);
+    if constexpr (!Repulsion) {
+      // The existing 2D COO kernel applies both head axes first.
+      if constexpr (Dimensions == 3)
+        atomicAdd(layout + tail_base + axis, -adjustment);
+      else difference[axis] = adjustment;
+    }
+  }
+  if constexpr (!Repulsion && Dimensions == 2) {
+    atomicAdd(layout + tail_base, -difference[0]);
+    atomicAdd(layout + tail_base + 1, -difference[1]);
+  }
+}
+
+template <typename Index, int Dimensions>
+__global__ void wide_umap_step_kernel(float* layout, const Index* heads,
+    const Index* tails, const float* weights, std::uint64_t vertices,
+    std::uint64_t rejection_threshold, EmbedParams p, unsigned int epoch,
+    int edges, float min_weight) {
+  const auto i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= static_cast<unsigned int>(edges)) return;
+  const std::uint64_t head = heads[i];
+  const std::uint64_t one_based_tail = tails[i];
+  if (head >= vertices || one_based_tail == 0 ||
+      one_based_tail > vertices || head == one_based_tail - 1) return;
+  const auto tail = one_based_tail - 1;
+  const float weight = weights[i];
+  if (!(weight > 0.0f) || weight < min_weight || weight > p.max_weight)
+    return;
+  const float period = __fdiv_rn(p.max_weight, fmaxf(weight, 1.0e-6f));
+  const int positives =
+    positive_samples_this_epoch_umap_schedule(period, epoch);
+  if (positives <= 0) return;
+  const float alpha = p.learning_rate * (1.0f -
+    static_cast<float>(epoch) / fmaxf(1.0f, static_cast<float>(p.n_epochs)));
+  for (int sample = 0; sample < positives; ++sample)
+    wide_umap_edge_force<Dimensions, false>(layout, head, tail, weight,
+      alpha, p);
+
+  const int negatives =
+    negative_samples_this_epoch_umap_schedule(period, p, epoch);
+  for (int sample = 0; sample < negatives; ++sample) {
+    const auto negative = wide_umap_negative(vertices, rejection_threshold,
+      p.seed, epoch, head, tail, static_cast<unsigned int>(sample));
+    if (negative != head && negative != tail)
+      wide_umap_edge_force<Dimensions, true>(layout, head, negative,
+        weight, alpha, p);
+  }
+}
+
+template <int Dimensions>
+__global__ void wide_umap_sanitize(float* layout, std::uint64_t vertices) {
+  const auto stride = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
+  for (auto row = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x +
+      threadIdx.x; row < vertices; row += stride) {
+    const auto base = row * Dimensions;
+    for (int axis = 0; axis < Dimensions; ++axis) {
+      float value = layout[base + axis];
+      if constexpr (Dimensions == 2) {
+        if (!isfinite(value)) value = 0.0f;
+      }
+      if (isfinite(value)) layout[base + axis] = fminf(16.0f,
+        fmaxf(-16.0f, value));
+    }
+  }
+}
+
+template <typename Index>
+int launch_wide_umap_step(MassiveUmapWideCudaContext& ctx,
+    std::uint64_t first, int rows, int edges, unsigned int epoch,
+    float min_weight) {
+  constexpr int threads = 256;
+  constexpr int rows_per_block = threads / 32;
+  auto* heads = static_cast<Index*>(ctx.heads);
+  const auto* tails = static_cast<const Index*>(ctx.tails);
+  massive_umap_expand_csr_heads<<<(rows - 1) / rows_per_block + 1, threads>>>(
+    heads, ctx.row_ends, first, rows);
+  if (check_cuda(cudaGetLastError(), "wide CUDA UMAP CSR head expansion"))
+    return 1;
+  const int blocks = (edges - 1) / threads + 1;
+  if (ctx.dimensions == 2)
+    wide_umap_step_kernel<Index, 2><<<blocks, threads>>>(ctx.layout, heads,
+      tails, ctx.weights, ctx.vertices, ctx.rejection_threshold,
+      ctx.params, epoch, edges, min_weight);
+  else
+    wide_umap_step_kernel<Index, 3><<<blocks, threads>>>(ctx.layout, heads,
+      tails, ctx.weights, ctx.vertices, ctx.rejection_threshold,
+      ctx.params, epoch, edges, min_weight);
+  return check_cuda(cudaGetLastError(), "wide CUDA UMAP edge kernel") ||
+    check_cuda(cudaDeviceSynchronize(), "wide CUDA UMAP edge synchronization");
+}
+
+bool valid_wide_umap_rows(const MassiveUmapWideCudaContext* ctx,
+    std::uint64_t first, int rows) {
+  return ctx && rows > 0 && first < ctx->vertices &&
+    static_cast<std::uint64_t>(rows) <= ctx->vertices - first;
+}
+
+}  // namespace
+
+extern "C" void* fastembedr_massive_umap_cuda_wide_create(
+    std::uint64_t vertices, int dimensions, int edge_capacity,
+    int epochs, int negatives, float learning_rate, float a, float b,
+    float repulsion, float max_weight, unsigned int seed,
+    std::uint32_t index_bytes) {
+  embedding_last_error.clear();
+  constexpr std::uint64_t max_rows = (UINT64_C(1) << 53) - 1;
+  // Existing sampling helpers store cumulative positive/negative counts in int.
+  constexpr std::int64_t max_schedule = INT64_C(1) << 30;
+  if (vertices < 2 || vertices > max_rows ||
+      (dimensions != 2 && dimensions != 3) || edge_capacity < 1 ||
+      (index_bytes != 4 && index_bytes != 8) ||
+      (index_bytes == 4 && vertices > UINT32_MAX) ||
+      epochs < 2 || negatives < 0 || negatives > 1000 ||
+      static_cast<std::int64_t>(epochs) * std::max(1, negatives) >
+        max_schedule ||
+      !std::isfinite(learning_rate) || learning_rate <= 0 ||
+      !std::isfinite(a) || !std::isfinite(b) ||
+      !std::isfinite(repulsion) || repulsion <= 0 ||
+      !std::isfinite(max_weight) || max_weight <= 0) {
+    set_embedding_error("invalid wide CUDA UMAP settings");
+    return nullptr;
+  }
+  const auto layout_width = dimensions * sizeof(float);
+  const auto edge_width = 2 * index_bytes + sizeof(float) + sizeof(int);
+  if (vertices > SIZE_MAX / layout_width ||
+      static_cast<std::uint64_t>(edge_capacity) >
+        (SIZE_MAX - vertices * layout_width) / edge_width) {
+    set_embedding_error("wide CUDA UMAP allocation exceeds size_t");
+    return nullptr;
+  }
+  const std::size_t layout_bytes = vertices * layout_width;
+  const auto capacity = static_cast<std::size_t>(edge_capacity);
+  const auto required = layout_bytes + capacity * edge_width;
+  constexpr std::size_t reserve = 64u * 1024u * 1024u;
+  if (check_embedding_memory_available(required, "wide CUDA UMAP", reserve))
+    return nullptr;
+
+  auto ctx = std::make_unique<MassiveUmapWideCudaContext>();
+  ctx->vertices = vertices;
+  ctx->rejection_threshold = (std::uint64_t{0} - vertices) % vertices;
+  ctx->dimensions = dimensions;
+  ctx->capacity = edge_capacity;
+  ctx->index_bytes = index_bytes;
+  ctx->params = {0, 0, epochs, negatives, 0, seed, learning_rate,
+    a, b, max_weight, repulsion};
+  if (check_cuda(cudaMalloc(&ctx->layout, layout_bytes),
+        "cudaMalloc(wide UMAP layout)") ||
+      check_cuda(cudaMalloc(&ctx->heads, capacity * index_bytes),
+        "cudaMalloc(wide UMAP heads)") ||
+      check_cuda(cudaMalloc(&ctx->tails, capacity * index_bytes),
+        "cudaMalloc(wide UMAP tails)") ||
+      check_cuda(cudaMalloc(&ctx->weights, capacity * sizeof(float)),
+        "cudaMalloc(wide UMAP weights)") ||
+      check_cuda(cudaMalloc(&ctx->row_ends, capacity * sizeof(int)),
+        "cudaMalloc(wide UMAP row offsets)")) return nullptr;
+  return ctx.release();
+}
+
+extern "C" int fastembedr_massive_umap_cuda_wide_upload(
+    void* raw, std::uint64_t first, int rows, const float* layout) {
+  const auto* ctx = static_cast<MassiveUmapWideCudaContext*>(raw);
+  if (!valid_wide_umap_rows(ctx, first, rows) || !layout) {
+    set_embedding_error("invalid wide CUDA UMAP upload range");
+    return 1;
+  }
+  return check_cuda(cudaMemcpy(ctx->layout + first * ctx->dimensions,
+    layout, static_cast<std::size_t>(rows) * ctx->dimensions * sizeof(float),
+    cudaMemcpyHostToDevice), "cudaMemcpy(wide UMAP upload)");
+}
+
+extern "C" int fastembedr_massive_umap_cuda_wide_step(
+    void* raw, std::uint64_t first, int rows, const int* row_ends,
+    const void* tails, const float* weights, int edges, int epoch,
+    float min_weight) {
+  auto* ctx = static_cast<MassiveUmapWideCudaContext*>(raw);
+  if (!valid_wide_umap_rows(ctx, first, rows) || rows > ctx->capacity ||
+      !row_ends || !tails || !weights || edges < 1 || edges > ctx->capacity ||
+      row_ends[0] < 0 || row_ends[rows - 1] != edges ||
+      !std::is_sorted(row_ends, row_ends + rows) ||
+      epoch < 0 || epoch >= ctx->params.n_epochs ||
+      !std::isfinite(min_weight) || min_weight < 0) {
+    set_embedding_error("invalid wide CUDA UMAP CSR batch");
+    return 1;
+  }
+  if (check_cuda(cudaMemcpy(ctx->row_ends, row_ends,
+        static_cast<std::size_t>(rows) * sizeof(int), cudaMemcpyHostToDevice),
+        "cudaMemcpy(wide UMAP row offsets)") ||
+      check_cuda(cudaMemcpy(ctx->tails, tails,
+        static_cast<std::size_t>(edges) * ctx->index_bytes,
+        cudaMemcpyHostToDevice), "cudaMemcpy(wide UMAP tails)") ||
+      check_cuda(cudaMemcpy(ctx->weights, weights,
+        static_cast<std::size_t>(edges) * sizeof(float),
+        cudaMemcpyHostToDevice), "cudaMemcpy(wide UMAP weights)")) return 1;
+  return ctx->index_bytes == 4 ?
+    launch_wide_umap_step<std::uint32_t>(*ctx, first, rows, edges, epoch,
+      min_weight) :
+    launch_wide_umap_step<std::uint64_t>(*ctx, first, rows, edges, epoch,
+      min_weight);
+}
+
+extern "C" int fastembedr_massive_umap_cuda_wide_finish_epoch(void* raw) {
+  auto* ctx = static_cast<MassiveUmapWideCudaContext*>(raw);
+  if (!ctx) {
+    set_embedding_error("invalid wide CUDA UMAP context");
+    return 1;
+  }
+  constexpr int threads = 256;
+  const auto blocks = static_cast<int>(std::min<std::uint64_t>(65535,
+    (ctx->vertices - 1) / threads + 1));
+  if (ctx->dimensions == 2)
+    wide_umap_sanitize<2><<<blocks, threads>>>(ctx->layout, ctx->vertices);
+  else
+    wide_umap_sanitize<3><<<blocks, threads>>>(ctx->layout, ctx->vertices);
+  return check_cuda(cudaGetLastError(), "wide CUDA UMAP sanitize kernel") ||
+    check_cuda(cudaDeviceSynchronize(), "wide CUDA UMAP epoch synchronization");
+}
+
+extern "C" int fastembedr_massive_umap_cuda_wide_download(
+    void* raw, std::uint64_t first, int rows, float* layout) {
+  const auto* ctx = static_cast<MassiveUmapWideCudaContext*>(raw);
+  if (!valid_wide_umap_rows(ctx, first, rows) || !layout) {
+    set_embedding_error("invalid wide CUDA UMAP download range");
+    return 1;
+  }
+  return check_cuda(cudaMemcpy(layout, ctx->layout + first * ctx->dimensions,
+    static_cast<std::size_t>(rows) * ctx->dimensions * sizeof(float),
+    cudaMemcpyDeviceToHost), "cudaMemcpy(wide UMAP download)");
+}
+
+extern "C" void fastembedr_massive_umap_cuda_wide_destroy(void* raw) {
+  delete static_cast<MassiveUmapWideCudaContext*>(raw);
 }
 
 #ifdef FASTEMBEDR_HAS_NCCL

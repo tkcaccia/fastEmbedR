@@ -188,7 +188,6 @@ test_that("optimizer checkpoints bind physical CUDA device identity", {
                 fastEmbedR:::massive_checkpoint_signature(
                     plans[[2L]]$parameters)))
         }
-        signatures <- character()
         with_mocked_bindings({
             umap_signatures <- c(
                 fastEmbedR:::massive_umap_checkpoint_prepare(
@@ -197,30 +196,25 @@ test_that("optimizer checkpoints bind physical CUDA device identity", {
                     second_umap, TRUE, FALSE, 1L))
             expect_false(identical(umap_signatures[[1L]],
                 umap_signatures[[2L]]))
-            fastEmbedR:::massive_tsne_checkpoint_prepare(
+            checkpoint <- fastEmbedR:::massive_tsne_checkpoint_prepare(
+                first_tsne, TRUE, FALSE, 1L)
+            snapshot <- paste0(first_tsne$output, ".iter_1.state.f32")
+            writeBin(raw(first_tsne$state_bytes), snapshot)
+            checkpoint$progress(1L, snapshot, 0)
+            resumed <- fastEmbedR:::massive_tsne_checkpoint_prepare(
                 first_tsne, TRUE, TRUE, 1L)
-            fastEmbedR:::massive_tsne_checkpoint_prepare(
-                second_tsne, TRUE, TRUE, 1L)
-            expect_false(identical(signatures[[1L]],
-                signatures[[2L]]))
+            expect_identical(resumed$iteration, 1L)
+            expect_error(fastEmbedR:::massive_tsne_checkpoint_prepare(
+                second_tsne, TRUE, TRUE, 1L), "does not match")
         },
         massive_checkpoint_implementation_identity = function() "fixed",
         massive_disk_available_cpp = function(...) 1e9,
         massive_umap_checkpoint_state = function(plan, sidecar,
-                signature, ...) signature,
-        massive_tsne_checkpoint_load = function(plan, sidecar,
-                signature) {
-            signatures <<- c(signatures, signature)
-            list(iteration = 0L, state_path = "", elapsed_seconds = 0)
-        }, .package = "fastEmbedR")
+                signature, ...) signature, .package = "fastEmbedR")
         sidecar <- file.path(directory, "remapped.checkpoint.rds")
         saveRDS(list(signature = umap_signatures[[1L]]), sidecar)
         expect_error(fastEmbedR:::massive_umap_checkpoint_load(
             second_umap, sidecar, umap_signatures[[2L]]),
-            "does not match")
-        saveRDS(list(signature = signatures[[1L]]), sidecar)
-        expect_error(fastEmbedR:::massive_tsne_checkpoint_load(
-            second_tsne, sidecar, signatures[[2L]]),
             "does not match")
         requested <- 0L
         selected <- "GPU-A"

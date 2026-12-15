@@ -1,15 +1,24 @@
 massive_tsne_pack_corrected <- function(graph, output, tile_rows,
         memory_limit, disk_limit = "available") {
+    if (is.null(graph$neighbor_corrections)) stop(
+        "There are no t-SNE neighbor corrections to pack.", call. = FALSE)
+    massive_tsne_pack_ids(graph, output, tile_rows, memory_limit, disk_limit)
+}
+
+massive_tsne_pack_ids <- function(graph, output, tile_rows,
+        memory_limit, disk_limit = "available") {
     if (!isTRUE(massive_tsne_packed_cuda_available_cpp()))
         stop("Packed t-SNE requires a Linux CUDA build with libcrypto.",
             call. = FALSE)
-    if (!massive_tsne_is_direct(graph) || !isTRUE(graph$k == 30L) ||
-        !identical(graph$index_dtype, "uint32")) stop(
-        "Packing corrections requires a compact rank-30 uint32 graph.",
-        call. = FALSE)
+    if (!massive_tsne_is_direct(graph) || !isTRUE(graph$k == 30L)) stop(
+        "Packing requires a compact rank-30 graph.", call. = FALSE)
     corrections <- embedding_graph_corrections(graph)
-    if (is.null(corrections) || !length(corrections$rows)) stop(
-        "There are no t-SNE neighbor corrections to pack.", call. = FALSE)
+    corrected <- !is.null(corrections)
+    if (corrected && (!length(corrections$rows) ||
+        !identical(graph$index_dtype, "uint32") ||
+        graph$n_vertices > .Machine$integer.max)) stop(
+        "Packing corrections requires signed 32-bit rows and uint32 IDs.",
+        call. = FALSE)
     if (!is.character(output) || length(output) != 1L || is.na(output) ||
         !nzchar(output) || file.exists(output)) stop(
         "Specify a new packed t-SNE graph path.", call. = FALSE)
@@ -17,14 +26,16 @@ massive_tsne_pack_corrected <- function(graph, output, tile_rows,
         basename(output))
     massive_tsne_validate_direct_identity(graph)
     ram <- floor(massive_auto_memory_limit(memory_limit))
-    correction_bytes <- as.double(utils::object.size(corrections))
+    correction_bytes <- if (corrected)
+        as.double(utils::object.size(corrections)) else 0
     builder_ram <- ram - correction_bytes
     if (builder_ram < 1) stop(
         "Packed t-SNE corrections exceed the RAM budget.", call. = FALSE)
     free <- floor(0.8 * massive_disk_available_cpp(output))
     disk <- if (identical(disk_limit, "available")) free else
         min(free, floor(massive_memory_bytes(disk_limit)))
-    correction_identity <- massive_checkpoint_signature(corrections)
+    correction_identity <- if (corrected)
+        massive_checkpoint_signature(corrections) else NULL
     packed <- massive_tsne_pack_corrected_cpp(graph$indices_path,
         output, graph$n_vertices, tile_rows, builder_ram, disk, corrections)
     committed <- FALSE
@@ -41,6 +52,115 @@ massive_tsne_pack_corrected <- function(graph, output, tile_rows,
     massive_tsne_packed_receipt(graph)
     committed <- TRUE
     graph
+}
+
+massive_tsne_prepare_wide_pack <- function(graph, init, output, memory_limit,
+        workers, devices, checkpoint, resume = FALSE, directory = NULL) {
+    output <- massive_tsne_output_path(output)
+    massive_tsne_checkpoint_path(output, checkpoint, resume)
+    if (!isTRUE(init$ncol == 2L) || !identical(init$format, "f32") ||
+        !isTRUE(init$nrow == graph$n_vertices) ||
+        length(devices) > 1L || workers < 3L) stop(
+        "Wide CUDA t-SNE needs a matching 2D float32 layout, one GPU and ",
+        "at least three CPU workers.", call. = FALSE)
+    layout_bytes <- 8 * graph$n_vertices
+    vram <- massive_tsne_wide_pack_vram(graph$n_vertices, memory_limit,
+        devices)
+    directory <- directory %||% paste0(output, ".packed-knn")
+    path <- file.path(directory, "graph.pairs")
+    manifest <- file.path(directory, "receipt.rds")
+    if (dir.exists(directory)) {
+        if (!identical(normalizePath(directory), directory)) stop(
+            "Packed t-SNE directory must be a real output directory.",
+            call. = FALSE)
+        graph$packed_graph <- readRDS(manifest)
+        if (!identical(massive_tsne_packed_receipt(graph)$path, path)) stop(
+            "Packed t-SNE output path does not match its receipt.",
+            call. = FALSE)
+        return(graph)
+    }
+    if (resume) stop("The packed CUDA t-SNE graph needed to resume is missing.",
+        call. = FALSE)
+    free <- floor(0.8 * massive_disk_available_cpp(output))
+    disk <- free - layout_bytes * if (checkpoint) 7 else 1
+    if (disk <= 0) stop(
+        "Insufficient disk space for the packed t-SNE graph and layout.",
+        call. = FALSE)
+    tile <- massive_tsne_wide_pack_tile(graph, disk,
+        massive_auto_memory_limit(memory_limit), vram)
+    massive_tsne_publish_wide_pack(graph, directory, memory_limit, disk, tile)
+}
+
+massive_tsne_wide_pack_vram <- function(rows, memory_limit, devices) {
+    if (!isTRUE(massive_tsne_packed_cuda_available_cpp())) stop(
+        "Wide CUDA t-SNE needs the Linux packed CUDA build.", call. = FALSE)
+    if (!is.list(memory_limit)) stop(
+        "Supply RAM and VRAM budgets for wide CUDA t-SNE.", call. = FALSE)
+    cap <- fastembedr_device_memory_limit(memory_limit)
+    available <- massive_auto_cuda_free(devices, rows)
+    vram <- min(cap, 0.95 * available)
+    if (!is.finite(cap) || 8 * rows >= vram) stop(
+        "Wide CUDA t-SNE needs a finite VRAM budget that fits its layout.",
+        call. = FALSE)
+    vram
+}
+
+massive_tsne_wide_pack_state_budget <- function(rows, ram, vram) {
+    # Device coordinates, host attraction and two movable moment buffers.
+    if (ram < 8 * rows || ram + vram < 32 * rows) stop(
+        "Packed CUDA t-SNE optimizer state exceeds the memory budgets.",
+        call. = FALSE)
+}
+
+massive_tsne_wide_pack_tile <- function(graph, disk, ram, vram) {
+    rows <- graph$n_vertices
+    massive_tsne_wide_pack_state_budget(rows, ram, vram)
+    width <- if (identical(graph$index_dtype, "uint64")) 8 else 4
+    powers <- 18:25
+    candidates <- 2^powers
+    tiles <- ceiling(rows / candidates)
+    cells <- tiles^2
+    edges <- rows * graph$k
+    # Match the bounds in pairtiles::Geometry for power-of-two tile widths.
+    builder <- candidates * (graph$k * (width + 4) + tiles + 1) +
+        64 * cells + 16 * tiles + ceiling(candidates / 8)
+    degrees <- pmin(rows * tiles, ceiling((rows * tiles + edges) / 8) + cells)
+    archive <- ceiling(edges * powers / 8) + degrees + 65 * cells + 128
+    # Count the FFT grid, workspace forecast and the bounded device staging.
+    grid <- massive_tsne_fft_grid(graph, "cuda", 2L)
+    chunks <- 262144
+    reduction <- 16 * ceiling(rows / 256)
+    stage <- 2 * chunks * (30 * 4 + 5) + 32
+    reserve <- 4 * grid^2 * 9 * 8 + 512 * 1024^2
+    device <- 8 * rows + reserve + reduction + stage + 16 * candidates
+    feasible <- which(builder <= ram & archive <= disk & device <= vram)
+    if (!length(feasible)) stop(
+        "No packed CUDA t-SNE tile fits the RAM, VRAM and disk budgets.",
+        call. = FALSE)
+    candidates[feasible[which.min(archive[feasible])]]
+}
+
+massive_tsne_publish_wide_pack <- function(graph, directory, memory_limit,
+        disk, tile) {
+    staging <- tempfile(paste0(basename(directory), ".part-"),
+        tmpdir = dirname(directory))
+    if (!dir.create(staging, mode = "0700")) stop(
+        "Cannot reserve a staging directory for packed CUDA t-SNE.",
+        call. = FALSE)
+    on.exit(unlink(staging, recursive = TRUE, expand = FALSE), add = TRUE)
+    result <- massive_tsne_pack_ids(graph, file.path(staging, "graph.pairs"),
+        tile, memory_limit, disk)
+    path <- file.path(directory, "graph.pairs")
+    result$packed_graph$path <- path
+    result$packed_graph$packed_identity$paths <- path
+    massive_checkpoint_write(result$packed_graph,
+        file.path(staging, "receipt.rds"))
+    if (full_backed_artifact_exists(directory) ||
+        !suppressWarnings(file.rename(staging, directory))) stop(
+        "The packed CUDA t-SNE directory could not be published.",
+        call. = FALSE)
+    massive_tsne_packed_receipt(result)
+    result
 }
 
 massive_tsne_packed_resources <- function(graph, init, path, memory_limit,
@@ -89,17 +209,19 @@ massive_tsne_packed_receipt <- function(graph) {
 
 massive_tsne_packed_corrections <- function(graph, packed) {
     corrections <- embedding_graph_corrections(graph)
-    if (is.null(corrections) && is.null(packed$correction_identity)) return()
-    if (is.null(corrections) || !identical(packed$correction_identity,
-        massive_checkpoint_signature(corrections))) stop(
+    identity <- if (!is.null(corrections))
+        massive_checkpoint_signature(corrections) else NULL
+    if (!identical(packed$correction_identity, identity)) stop(
         "Packed CUDA t-SNE corrections do not match the receipt.",
         call. = FALSE)
+    if (is.null(identity) && is.null(packed$builder_bytes)) return()
     disk <- c(packed$encoded_bytes, packed$disk_upper_bytes,
         packed$disk_limit_bytes)
     ram <- c(packed$builder_bytes, packed$builder_ram_limit_bytes,
         packed$ram_limit_bytes, packed$correction_bytes)
     if (!is.numeric(c(disk, ram)) || length(disk) != 3L || length(ram) != 4L ||
-        any(!is.finite(c(disk, ram)) | c(disk, ram) <= 0) ||
+        any(!is.finite(c(disk, ram))) || any(c(disk, ram[1:3]) <= 0) ||
+        (if (is.null(identity)) ram[[4L]] != 0 else ram[[4L]] <= 0) ||
         is.unsorted(disk) || ram[[1L]] > ram[[2L]] ||
         ram[[2L]] + ram[[4L]] != ram[[3L]] ||
         !identical(disk[[1L]], packed$packed_identity$bytes)) stop(

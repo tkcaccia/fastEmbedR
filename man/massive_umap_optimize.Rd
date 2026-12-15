@@ -102,8 +102,11 @@ An experimental file-backed \code{fastEmbedR_massive_matrix}.
 Reads a symmetric fuzzy CSR graph. CPU coordinates use float32 RAM or
 an explicitly requested writable memory-mapped file. A single CUDA
 device reuses cached edge batches when they fit its memory budget and
-streams them otherwise. The result records the graph feeder and cache
-size. CUDA layouts use device memory by default. Explicit managed
+streams them otherwise. Above the signed 32-bit row limit, CUDA
+uses a bounded single-device stream and needs a supplied layout
+that fits in device memory. Smaller graphs use 32-bit row indices,
+including when the input stores IDs in 64-bit fields.
+The result records the graph feeder and cache size. Explicit managed
 storage allows CUDA paging from host RAM.
 Sampling times are derived from edge weights instead of storing a
 per-edge schedule. CPU supports file-backed 2D or 3D initialization

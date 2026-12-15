@@ -261,6 +261,14 @@ project_embedding_affine_parallel_cpp <- function(reference_data_sexp, query_dat
     .Call(`_fastEmbedR_project_embedding_affine_parallel_cpp`, reference_data_sexp, query_data_sexp, reference_layout_sexp, projection_indices, projection_distances_sexp, max_neighbors, ridge, max_extrapolation, n_threads)
 }
 
+wide_tsne_output_lock_cpp <- function(path) {
+    .Call(`_fastEmbedR_wide_tsne_output_lock_cpp`, path)
+}
+
+wide_tsne_output_unlock_cpp <- function(token) {
+    invisible(.Call(`_fastEmbedR_wide_tsne_output_unlock_cpp`, token))
+}
+
 faissr_knn_select_cpp <- function(request) {
     .Call(`_fastEmbedR_faissr_knn_select_cpp`, request)
 }
@@ -633,8 +641,8 @@ massive_nccl_available_cpp <- function() {
     .Call(`_fastEmbedR_massive_nccl_available_cpp`)
 }
 
-massive_umap_optimize_cuda_cpp <- function(offsets_path, indices_path, weights_path, n_vertices, init_path, init_format, output, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, chunk_rows, edge_capacity, memory_limit_bytes, start_epoch = 0L, checkpoint_every = 0L, checkpoint_callback = NULL, visits_done = 0, dimensions = 2L, layout_storage = "memory", devices = NULL, cache_graph = TRUE, device_memory_limit = 0) {
-    .Call(`_fastEmbedR_massive_umap_optimize_cuda_cpp`, offsets_path, indices_path, weights_path, n_vertices, init_path, init_format, output, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, chunk_rows, edge_capacity, memory_limit_bytes, start_epoch, checkpoint_every, checkpoint_callback, visits_done, dimensions, layout_storage, devices, cache_graph, device_memory_limit)
+massive_umap_optimize_cuda_cpp <- function(offsets_path, indices_path, weights_path, n_vertices, init_path, init_format, output, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, chunk_rows, edge_capacity, memory_limit_bytes, start_epoch = 0L, checkpoint_every = 0L, checkpoint_callback = NULL, visits_done = 0, dimensions = 2L, layout_storage = "memory", devices = NULL, cache_graph = TRUE, device_memory_limit = 0, wide_index_bytes = 0L) {
+    .Call(`_fastEmbedR_massive_umap_optimize_cuda_cpp`, offsets_path, indices_path, weights_path, n_vertices, init_path, init_format, output, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, chunk_rows, edge_capacity, memory_limit_bytes, start_epoch, checkpoint_every, checkpoint_callback, visits_done, dimensions, layout_storage, devices, cache_graph, device_memory_limit, wide_index_bytes)
 }
 
 massive_tsne_packed_cuda_available_cpp <- function() {

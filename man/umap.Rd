@@ -133,7 +133,9 @@ or \code{"out_of_core_graph"}. When omitted, a prepared file-backed graph
 selects full-graph mode; a file-backed matrix selects a full fit unless
 landmarks are supplied. A file-backed graph fit needs file-backed \code{init}.
 Build the graph with \code{\link[=massive_umap_fuzzy_graph]{massive_umap_fuzzy_graph()}}. CUDA full-graph fits
-keep the 2D or 3D coordinate layout on the selected devices.}
+keep the 2D or 3D coordinate layout on the selected devices.
+Above the signed 32-bit row limit, file-backed CUDA uses the active
+device with a supplied \code{init} that fits in device memory.}
 
 \item{output}{New \code{.f32} path for experimental file-backed coordinates.
 A one-call full fit writes KNN, a symmetric UMAP graph, and spectral

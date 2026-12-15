@@ -1867,6 +1867,27 @@ test_that("bucketed fuzzy sort matches the global graph byte for byte", {
         "does not support checkpoints")
 })
 
+test_that("bucketed UMAP budgets reuse space released by earlier rows", {
+    source <- tempfile()
+    output <- tempfile()
+    on.exit(unlink(c(paste0(source, c(".indices.u32", ".distances.f32")),
+        paste0(output, c(".offsets.u64", ".indices.u32", ".weights.f32",
+            ".fuzzy.rds", ".work"))), recursive = TRUE), add = TRUE)
+    neighbors <- outer(seq_len(12L), seq_len(2L), function(row, col) {
+        ifelse(row <= 4L, (row - 1L + col) %% 4L + 1L,
+            (row - 7L + col) %% 6L + 7L)
+    })
+    distances <- matrix(rep(c(0.25, 0.75), 12L), ncol = 2L, byrow = TRUE)
+    write_massive_graph_fixture(source, neighbors, distances)
+    knn <- massive_knn_graph(source, 12L, 2L)
+    graph <- massive_umap_fuzzy_graph(knn, output, "64MB",
+        sort_method = "bucketed", n.cores = 1L)
+    # Staging uses 480 bytes. The first block releases a net 32 bytes.
+    # The second block can add 224 bytes, and offsets use 104 bytes.
+    expect_equal(graph$sort_resources$budget_bytes, 776)
+    expect_lte(graph$sort_resources$peak_payload_bytes, 776)
+})
+
 test_that("bucketed sorting clears its own partial files on failure", {
     source <- tempfile()
     output <- tempfile()
@@ -3023,7 +3044,12 @@ test_that("streamed UMAP optimizer matches resident CSR on a small graph", {
     expect_identical(result$mode, "out_of_core_graph")
     expect_equal(dim(observed), c(12L, 2L))
     expect_true(all(is.finite(observed)))
-    expect_equal(observed, reference, tolerance = 0.02)
+    expect_streamed_layout <- function(actual, resident, tolerance) {
+        expect_identical(attr(resident, "native_optimizer_workers"), 1L)
+        attr(resident, "native_optimizer_workers") <- NULL
+        expect_equal(actual, resident, tolerance = tolerance)
+    }
+    expect_streamed_layout(observed, reference, tolerance = 0.02)
     if (.Platform$OS.type != "windows") {
         mapped <- massive_umap_optimize(graph, init, output_mmap,
             n_epochs = 30L, negative_sample_rate = 0L,
@@ -3053,7 +3079,7 @@ test_that("streamed UMAP optimizer matches resident CSR on a small graph", {
         massive_read_rows(init, 1L, 12L),
         2L, 0.1, 2L, 1, repulsion, 1L, 1L, FALSE)
     expect_gt(short$updates$negative_updates, 0)
-    expect_equal(massive_read_rows(short, 1L, 12L),
+    expect_streamed_layout(massive_read_rows(short, 1L, 12L),
         reference_short, tolerance = 0.001)
     start_3d <- cbind(start, seq_len(12L) / 30)
     writeBin(as.vector(t(start_3d)), init_3d_path,
@@ -3068,7 +3094,7 @@ test_that("streamed UMAP optimizer matches resident CSR on a small graph", {
         massive_read_rows(init_3d, 1L, 12L),
         2L, 0.1, 2L, 1, repulsion, 1L, 1L, FALSE)
     expect_gt(short_3d$updates$negative_updates, 0)
-    expect_equal(massive_read_rows(short_3d, 1L, 12L),
+    expect_streamed_layout(massive_read_rows(short_3d, 1L, 12L),
         reference_3d, tolerance = 0.001)
     with_negatives <- massive_umap_optimize(graph, init, output_neg,
         n_epochs = 30L, negative_sample_rate = 2L,
@@ -3077,7 +3103,8 @@ test_that("streamed UMAP optimizer matches resident CSR on a small graph", {
     reference_neg <- fastEmbedR:::fast_knn_umap_csr_init_cpp(
         native$offsets, native$neighbors, native$weights,
         start, 30L, 0.1, 2L, 0.05, 1, 1L, 1L, FALSE)
-    expect_equal(massive_read_rows(with_negatives, 1L, 12L),
+    expect_streamed_layout(
+        massive_read_rows(with_negatives, 1L, 12L),
         reference_neg, tolerance = 0.15)
     expect_gt(with_negatives$updates$negative_updates, 0)
     if (!fastEmbedR:::embedding_cuda_available_cpp()) {

@@ -62,8 +62,13 @@ full_backed_pipeline_paths <- function(data, output, dimensions,
     paths
 }
 
-full_backed_umap_layout_controls <- function(backend, layout_storage,
-        devices, cpu_update) {
+full_backed_umap_layout_controls <- function(rows, backend, layout_storage,
+        devices, cpu_update, init) {
+    massive_umap_validate_wide_cuda_storage(rows, backend, devices,
+        layout_storage)
+    if (backend == "cuda" && rows > .Machine$integer.max && is.null(init)) stop(
+        "Wide CUDA UMAP requires supplied file-backed `init` coordinates.",
+        call. = FALSE)
     if (!is.character(layout_storage) ||
         length(layout_storage) != 1L || is.na(layout_storage) ||
         !layout_storage %in% c("memory", "mmap", "managed")) stop(
@@ -282,8 +287,8 @@ run_full_backed_umap <- function(data, landmarks, n_neighbors,
         "One-call file-backed KNN requires Euclidean distance.", call. = FALSE)
     backend <- resolve_embedding_backend(backend)
     workers <- resolve_n_cores(n.cores)
-    full_backed_umap_layout_controls(backend, layout_storage,
-        devices, cpu_update)
+    full_backed_umap_layout_controls(data$nrow, backend, layout_storage,
+        devices, cpu_update, init)
     fit_workers <- if (backend == "cpu" &&
         cpu_update == "synchronized") workers else 1L
     k <- n_neighbors %||% auto_embedding_k(data$nrow, "umap")
@@ -349,7 +354,7 @@ full_backed_tsne_controls <- function(data, nn, settings, extra,
 
 full_backed_tsne_request <- function(data, output, policy,
         settings, workers, memory_limit, devices,
-        checkpoint, resume) {
+        checkpoint, resume, route = NULL) {
     controls <- list(method = "tsne", policy = policy,
         backend = settings$backend, workers = workers,
         seed = settings$seed, optimizer = settings$optimizer,
@@ -363,7 +368,7 @@ full_backed_tsne_request <- function(data, output, policy,
             fastembedr_device_memory_limit(memory_limit)
     full_backed_pipeline_start(data, output,
         settings$n_components, memory_limit, settings$Y_init,
-        controls, checkpoint, resume, settings$keep_knn)
+        c(controls, route), checkpoint, resume, settings$keep_knn)
 }
 
 full_backed_tsne_fit <- function(graph, prepared, paths,
@@ -392,6 +397,10 @@ run_full_backed_tsne <- function(data, nn, settings, extra, controls,
         settings$n_components, tsne = TRUE)
     backend <- settings$backend
     workers <- resolve_n_cores(settings$n_threads)
+    if (data$nrow > .Machine$integer.max && backend != "cpu") return(
+        run_full_backed_wide_gpu_tsne(data, output, policy, settings, extra,
+            controls, memory_limit, devices, landmark_method, checkpoint,
+            resume, workers))
     request <- full_backed_tsne_request(data, output, policy,
         settings, workers, memory_limit, devices,
         checkpoint, resume)

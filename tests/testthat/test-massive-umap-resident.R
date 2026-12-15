@@ -61,7 +61,7 @@ test_that("resident UMAP exactly reuses the synchronized CPU optimizer", {
         expect_equal(resident$resources$resident_pair_bytes,
             src$graph$n_edges * 4)
         expect_equal(resident$resources$directed_csr_retained_bytes, 0)
-        bits <- if (dims == 3L) 64L else 32L
+        bits <- 32L
         rank_bytes <- bits / 8L
         expect_equal(resident$resources$resident_vertex_id_bits, bits)
         expect_identical(resident$resources$resident_rank_storage,
@@ -327,7 +327,7 @@ test_that("both resident encodings share exact tiled CPU UMAP coordinates", {
         narrow <- fit(32L)
         wide <- fit(64L)
         expect_equal(narrow$resources$resident_vertex_id_bits, 32L)
-        expect_equal(wide$resources$resident_vertex_id_bits, 64L)
+        expect_equal(wide$resources$resident_vertex_id_bits, 32L)
         expect_equal(wide$resources$resident_spectral_workers, 2L)
         expect_equal(wide$resources$resident_spectral_product_columns, 2L)
         expect_identical(narrow$updates, wide$updates)

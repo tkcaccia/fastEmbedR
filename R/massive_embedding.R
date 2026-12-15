@@ -633,28 +633,41 @@ run_massive_tsne_graph <- function(data, nn, settings, extra,
     massive_tsne_graph_controls(data, nn, settings, extra,
         controls, output, chunk_rows, devices,
         landmark_method)
-    optimizer <- settings$optimizer
-    early <- optimizer$early_exaggeration_iter %||% 250L
-    normal <- optimizer$n_iter %||% 500L
+    workers <- normalize_nn_threads(resolve_n_cores(settings$n_threads))
+    schedule <- massive_tsne_graph_schedule(settings$optimizer, workers)
+    if (settings$backend == "cuda" && massive_tsne_is_direct(data) &&
+        data$n_vertices > .Machine$integer.max && is.null(data$packed_graph)) {
+        do.call(massive_tsne_validate_controls, schedule)
+        data <- massive_tsne_prepare_wide_pack(data, settings$Y_init,
+            output, memory_limit, workers, devices, checkpoint, resume)
+    }
+    massive_tsne_optimize(data, settings$Y_init, output,
+        early_exaggeration_iter = schedule$early_iter,
+        n_iter = schedule$normal_iter, early_exaggeration = schedule$early_exag,
+        exaggeration = schedule$exag, learning_rate = schedule$learning_rate,
+        initial_momentum = schedule$momentum,
+        final_momentum = schedule$final_momentum,
+        max_step_norm = schedule$max_step, memory_limit = memory_limit,
+        backend = settings$backend, n.cores = workers,
+        checkpoint = checkpoint, resume = resume,
+        devices = devices)
+}
+
+massive_tsne_graph_schedule <- function(optimizer, workers) {
     early_exag <- if (identical(optimizer$early_exaggeration,
         "auto")) 12 else optimizer$early_exaggeration
-    exag <- optimizer$exaggeration %||% 1
     step <- if (identical(optimizer$max_step_norm, "auto")) {
         5
     } else if (is.null(optimizer$max_step_norm)) {
         Inf
     } else optimizer$max_step_norm
-    workers <- normalize_nn_threads(resolve_n_cores(settings$n_threads))
-    massive_tsne_optimize(data, settings$Y_init, output,
-        early_exaggeration_iter = early, n_iter = normal,
-        early_exaggeration = early_exag, exaggeration = exag,
+    list(early_iter = optimizer$early_exaggeration_iter %||% 250L,
+        normal_iter = optimizer$n_iter %||% 500L, early_exag = early_exag,
+        exag = optimizer$exaggeration %||% 1,
         learning_rate = optimizer$learning_rate,
-        initial_momentum = optimizer$initial_momentum,
-        final_momentum = optimizer$final_momentum,
-        max_step_norm = step, memory_limit = memory_limit,
-        backend = settings$backend, n.cores = workers,
-        checkpoint = checkpoint, resume = resume,
-        devices = devices)
+        momentum = optimizer$initial_momentum,
+        final_momentum = optimizer$final_momentum, min_gain = 0.01,
+        max_step = step, n.cores = workers)
 }
 
 massive_tsne_graph_controls <- function(data, nn, settings, extra,

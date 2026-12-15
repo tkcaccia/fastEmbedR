@@ -8,7 +8,9 @@
 #' @param x Numeric data, a KNN object, an object returned by
 #'   [prepare_umap_knn()], or an
 #'   \code{\link{open_umap_spectral_archive}} descriptor
-#'   when `spectral_compression = TRUE`.
+#'   when `spectral_compression = TRUE`. For raw file-backed initialization,
+#'   use a validated symmetric CSR graph returned by
+#'   [massive_umap_fuzzy_graph()] or reopened with [massive_fuzzy_graph()].
 #' @param distances Optional KNN distance matrix when `x` is an index matrix.
 #' @param n_neighbors Number of non-self neighbors when `x` is data. `NULL`
 #'   uses the package's size-aware default.
@@ -21,10 +23,11 @@
 #' @param graph_mode UMAP graph weighting. `"fuzzy"` is the standard default;
 #'   `"binary"` requests the adjacency-only sensitivity graph.
 #' @param ... Unused. New file-backed controls require their full names.
-#' @param output Fresh .f32 path for compressed file-backed initialization.
-#'   Leave `NULL` for resident initialization.
-#' @param memory_limit RAM and optional VRAM budget for compressed spectral
-#'   initialization. Leave at its default for resident initialization.
+#' @param output Fresh .f32 path for file-backed initialization. Leave
+#'   `NULL` for resident initialization.
+#' @param memory_limit RAM budget for file-backed initialization. A separate
+#'   VRAM budget can be used for compressed CUDA initialization. Leave at
+#'   its default for resident initialization.
 #' @param spectral_compression Logical scalar. Defaults to `FALSE`.
 #'   `TRUE` uses an authenticated A2 archive for CUDA fuzzy spectral
 #'   initialization in two or three dimensions. Use `backend = "cuda"` and
@@ -49,8 +52,16 @@
 #' produces the same initialization; approximate KNN computed afresh may
 #' differ. The ordinary one-call CUDA UMAP path remains device resident.
 #'
-#' For a file-backed fit on a separate worker, verify and transfer the
-#' start using its `layout_sha256`. Stage the exact raw fuzzy CSR whose
+#' With a prepared raw CSR graph, CPU initialization accepts two or three
+#' dimensions and keeps the graph's stored endpoint width. Graph IDs may be
+#' uint32 or uint64 for both fuzzy and binary graphs. The graph is read in
+#' bounded blocks, while the spectral basis stays in RAM. Choose
+#' `backend = "cpu"` and supply a fresh `output` path. With `backend = NULL`
+#' this route also uses CPU. The result can initialize a compatible
+#' file-backed CPU or Metal fit with the same graph.
+#'
+#' For a fit using a compressed start on a separate worker, verify and
+#' transfer the start using its `layout_sha256`. Stage the exact raw CSR whose
 #' digests are reported in `resources$ordered_graph_csr_sha256`. Pass the
 #' CSR descriptor as `data` and the start's `layout` as `init` to [umap()]
 #' with `storage = "file_backed"`. After transfer, reopen the verified FP32
@@ -58,10 +69,10 @@
 #'
 #' @return For a resident fit, a `fastEmbedR_umap_initialization` with
 #'   `layout`, `prepared`, resolved `parameters`, and timings. Pass that
-#'   object to [umap_knn()]. A compressed fit returns a list with the
-#'   file-backed `layout`, backend, graph and layout digests, native work
-#'   in `resources`, and timings. Reuse its layout with a file-backed
-#'   [umap()] fit.
+#'   object to [umap_knn()]. File-backed initialization returns a list with
+#'   the file-backed `layout`, backend, native work in `resources`, and
+#'   timings. The compressed route also returns graph and layout digests.
+#'   Reuse the file-backed layout with [umap()] and the prepared graph.
 #'
 #' @examples
 #' x <- scale(as.matrix(iris[, 1:4]))
@@ -92,8 +103,16 @@ umap_init <- function(x, distances = NULL, n_neighbors = NULL,
         return(ordered_spectral_solve(x, ordered_spectral_manifest(x),
             output, plan))
     }
+    if (inherits(x, "fastEmbedR_massive_graph")) {
+        if (!is.null(distances) || !is.null(n_neighbors) || !missing(metric))
+            stop("A prepared CSR graph takes no KNN or metric arguments.",
+                call. = FALSE)
+        mode <- if (missing(graph_mode)) NULL else match.arg(graph_mode)
+        return(raw_csr_umap_init(x, output, n_components, backend, seed,
+            n.cores, mode, memory_limit))
+    }
     if (!is.null(output) || !identical(memory_limit, "available")) stop(
-        "File-backed `umap_init()` is unavailable in this build.",
+        "File-backed `umap_init()` needs a prepared UMAP CSR graph.",
         call. = FALSE)
     graph_mode_missing <- missing(graph_mode)
     request <- validate_umap_init_request(
@@ -115,6 +134,44 @@ umap_init <- function(x, distances = NULL, n_neighbors = NULL,
     assemble_umap_initialization(
         graph, initialized, cfg, seed, request$n_components
     )
+}
+
+raw_csr_umap_init <- function(graph, output, n_components, backend,
+        seed, n.cores, graph_mode, memory_limit) {
+    mode <- massive_umap_graph_mode(graph)
+    if (!isTRUE(graph$validated) || !isTRUE(graph$symmetrized) ||
+        !isTRUE(graph$storage %in% c("csr", "wide_csr")) ||
+        !isTRUE(mode %in% c("fuzzy", "binary"))) stop(
+        "Raw UMAP initialization needs a validated symmetric UMAP CSR graph.",
+        call. = FALSE)
+    if (!is.null(graph_mode) && !identical(mode, graph_mode)) stop(
+        "`graph_mode` does not match the prepared UMAP graph.", call. = FALSE)
+    if (!identical(backend %||% "cpu", "cpu")) stop(
+        "Raw file-backed UMAP initialization requires CPU.", call. = FALSE)
+    dimensions <- validate_n_components(n_components)
+    seed <- integer_scalar(seed)
+    if (!dimensions %in% c(2L, 3L) || is.na(seed) || seed < 0L) stop(
+        "Raw UMAP initialization needs two or three dimensions and a seed.",
+        call. = FALSE)
+    paths <- c(graph$offsets_path, graph$indices_path, graph$weights_path)
+    identity <- massive_checkpoint_validated_graph_identity(graph, paths)
+    limit <- massive_memory_bytes(memory_limit)
+    output <- massive_float_output(output, 4 * graph$n_vertices * dimensions)
+    started <- proc.time()[[3L]]
+    built <- massive_spectral_init_stream_cpp(paths[[1L]], paths[[2L]],
+        paths[[3L]], graph$n_vertices, output, dimensions, 50L, seed,
+        8192L, limit, cpu_workers = resolve_n_cores(n.cores))
+    if (!identical(identity, massive_checkpoint_input_files_identity(paths)))
+        stop("UMAP graph changed during spectral initialization.",
+            call. = FALSE)
+    if (!identical(built$backend_used, "native_cpu_streamed_spectral") ||
+        !identical(built$index_dtype, graph$index_dtype)) stop(
+        "Native UMAP initialization changed its backend or graph ID width.",
+        call. = FALSE)
+    list(layout = massive_matrix(output, graph$n_vertices, dimensions),
+        method = "streamed_csr_spectral", backend = "cpu",
+        graph_mode = mode, spectral_compression = FALSE, resources = built,
+        seconds = proc.time()[[3L]] - started)
 }
 
 validate_umap_spectral_compression <- function(value, unused) {

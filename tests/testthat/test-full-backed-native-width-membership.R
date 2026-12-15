@@ -61,7 +61,7 @@ test_that("one-call UMAP replays native wide memberships into sorting", {
     expect_true(file.exists(narrow))
 })
 
-test_that("one-call wide t-SNE uses global sorting without a checkpoint", {
+test_that("one-call t-SNE sorts legacy uint64 KNN into canonical affinities", {
     work <- tempfile("wide-tsne-native-pipeline-")
     dir.create(work)
     on.exit(unlink(work, recursive = TRUE), add = TRUE)
@@ -88,8 +88,13 @@ test_that("one-call wide t-SNE uses global sorting without a checkpoint", {
     released <- run("released", FALSE)
     narrow <- run("narrow", TRUE, checkpoint = TRUE)
     expect_identical(released$pipeline$graph$sort_method, "global")
-    expect_identical(released$pipeline$graph$index_dtype, "uint64")
-    expect_true(file.exists(file.path(work, "retained.knn.indices.u64")))
+    expect_identical(retained$pipeline$neighbors$index_dtype, "uint64")
+    expect_equal(file.size(file.path(work, "retained.knn.indices.u64")),
+        rows * 4L * 8L)
+    affinity <- released$pipeline$graph
+    expect_identical(affinity$index_dtype, "uint32")
+    expect_equal(file.size(affinity$indices_path), 4 * affinity$n_edges)
+    expect_identical(retained$pipeline$graph$index_dtype, affinity$index_dtype)
     expect_false(any(file.exists(file.path(work,
         c("released.knn.indices.u64", "released.knn.distances.f32")))))
     expect_true(released$pipeline$knn_released)

@@ -136,6 +136,11 @@ fastembedr_one_call_target_recall <- function(value, massive,
     value
 }
 
+knn_selection_row_count <- function(rows, file_backed) {
+    if (file_backed && isTRUE(rows > .Machine$integer.max)) return(rows)
+    integer_scalar(rows %||% NA_integer_)
+}
+
 fastembedr_knn_selection <- function(backend, n, p, k, metric,
         target_recall, n_query = n, self_query = TRUE,
         file_backed = FALSE, allow_ivf = TRUE,
@@ -160,9 +165,9 @@ fastembedr_knn_selection <- function(backend, n, p, k, metric,
     request <- list(
         backend = backend, metric = metric, cuda_method = cuda_method,
         metal_method = metal_method,
-        n_reference = integer_scalar(n %||% NA_integer_),
+        n_reference = knn_selection_row_count(n, file_backed),
         n_features = integer_scalar(p %||% NA_integer_),
-        n_query = integer_scalar(n_query %||% NA_integer_),
+        n_query = knn_selection_row_count(n_query, file_backed),
         k = integer_scalar(k), self_query = self_query,
         file_backed = file_backed, allow_ivf = allow_ivf,
         allow_metal_tiled = allow_metal_tiled,
@@ -444,6 +449,12 @@ run_precompute_knn <- function(x, k, metric, policy, n_threads,
 #'   results record `knn_provider = "faissR"` and the selected engine.
 #'   Both storage modes return `knn_selection` with the method, selection
 #'   reason, shape group, and requested recall tier reported by faissR.
+#'   For row counts above the signed 32-bit limit, automatic file-backed
+#'   self KNN on one CUDA device selects sharded CAGRA NN-descent with
+#'   bounded reference and query batches. Output IDs use uint32 through
+#'   2^32 - 1 rows and uint64 above that; the wider input needs a raw float32
+#'   file. A positive `audit_rows` requests an exact CPU search over the
+#'   entire reference for the sampled rows before the graph is published.
 #' @examples
 #' x <- scale(as.matrix(iris[, 1:4]))
 #' knn <- precompute_knn(x, k = 15, backend = "cpu", n.cores = 2)

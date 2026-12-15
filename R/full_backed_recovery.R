@@ -78,7 +78,8 @@ full_backed_knn_route <- function(backend, workers) {
 }
 
 full_backed_knn_stage <- function(data, k, backend, workers,
-        paths, memory_limit, devices, state, target_recall = 0.99) {
+        paths, memory_limit, devices, state, target_recall = 0.99,
+        within_stage_checkpoint = !is.null(state)) {
     saved <- full_backed_checkpoint_get(state, "knn",
         full_backed_stage_files(paths$knn, state$stages$knn$object))
     if (!is.null(saved)) return(list(object = saved$object,
@@ -95,8 +96,8 @@ full_backed_knn_stage <- function(data, k, backend, workers,
         output = paths$knn,
         memory_limit = memory_limit, devices = devices,
         target_recall = target_recall,
-        checkpoint = !is.null(state),
-        resume = !is.null(state) && file.exists(sidecar))
+        checkpoint = within_stage_checkpoint,
+        resume = within_stage_checkpoint && file.exists(sidecar))
     seconds <- proc.time()[[3L]] - started
     state <- full_backed_checkpoint_stage(state, "knn",
         neighbors, full_backed_stage_files(paths$knn, neighbors), seconds)
@@ -325,7 +326,12 @@ full_backed_checkpoint_finalize <- function(state, fit, paths,
     if (is.null(state$stages$fit)) state <-
         full_backed_checkpoint_stage(state, "fit", fit,
             paths$output, NA_real_)
-    if (!keep_knn) full_backed_checkpoint_retire_knn(state, paths$knn)
+    if (!keep_knn) {
+        packed <- state$stages$packed
+        if (!is.null(packed)) full_backed_wide_tsne_retire_pack(
+            packed, full_backed_wide_tsne_pack_directory(paths$output))
+        full_backed_checkpoint_retire_knn(state, paths$knn)
+    }
     full_backed_checkpoint_finish(state)
     fit
 }

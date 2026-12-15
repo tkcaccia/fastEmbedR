@@ -902,6 +902,18 @@ tsne_input_storage <- function(data, landmarks, massive, automatic,
 #'   with `perplexity = 30` and file-backed `Y_init` for a fresh 2D fit on
 #'   one CUDA or Metal device. In that case, the optimizer uses only the
 #'   neighbor IDs because the conditional weights are uniform.
+#'   With more than 2,147,483,647 rows, the experimental Linux CUDA route
+#'   needs the packed t-SNE build, one GPU, at least three CPU workers, and
+#'   explicit RAM and VRAM limits. A saved-KNN fit retains its validated
+#'   packed graph for reuse on retry. A full-data fit at this scale needs
+#'   2D, `k = perplexity = 30` and `devices = NULL`. Automatic KNN
+#'   selection uses sharded CAGRA NN-descent at this scale. With
+#'   `checkpoint = TRUE`, resume reuses recorded KNN, initialization,
+#'   and packing stages and restores the last optimizer snapshot when present.
+#'   Sharded KNN cannot resume within its stage. An interruption during
+#'   publication can leave partial artifacts requiring inspection before
+#'   retry. Resume requires the same input, build, GPU and controls.
+#'   The fit keeps the KNN and packed graph when `keep_knn = TRUE`.
 #' @param landmark_method Sampling method for experimental landmark mode:
 #'   `"reservoir"` (default) or `"random"` for fast random-access storage.
 #'   Auto mode uses ordinary t-SNE when its conservative memory estimate fits;
@@ -910,8 +922,8 @@ tsne_input_storage <- function(data, landmarks, massive, automatic,
 #'   Full-graph mode streams affinities into the CPU, Metal, or CUDA FFT
 #'   optimizer.
 #' @param output New `.f32` path for experimental file-backed coordinates.
-#'   A one-call full fit also writes KNN, affinity, and PCA initialization
-#'   files beside this path and reports their stage times.
+#'   A one-call full fit also prepares KNN, the embedding graph, and PCA
+#'   initialization when `Y_init` is omitted. It reports separate stage times.
 #' @param chunk_rows Maximum experimental query rows per batch.
 #' @param memory_limit Conservative experimental RAM budget. When omitted for
 #'   file-backed input, uses `options(memory_limit = ...)`, or

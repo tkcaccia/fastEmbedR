@@ -24,7 +24,9 @@ precompute_knn_selected_cagra <- function(data, k, output, selection,
             return(precompute_knn_file_compact(data, k, output, selection,
                 audit_rows, workers, limit, fit))
     }
-    if (selection$method == "cagra_sharded") return(
+    metal_grouped <- backend == "metal" &&
+        identical(selection$reason, "metal_cagra_grouped_for_capacity")
+    if (metal_grouped || selection$method == "cagra_sharded") return(
         precompute_knn_file_cagra_sharded(data, k, output, selection,
             audit_rows, devices, checkpoint))
     budget <- if (cuda_auto && length(devices) < 2L)
@@ -218,34 +220,77 @@ massive_file_cagra_graph <- function(data, output, setup,
     graph
 }
 
+file_cagra_shard_query <- function(index, data, first, count,
+        reference_first, metal) {
+    if (data$nrow > .Machine$integer.max) {
+        data <- massive_matrix_rows(data, first, count)
+        first <- 1L
+    }
+    if (metal) {
+        result <- index$query_batch(data, first, count,
+            reference_first = as.integer(reference_first))
+        expected <- "faissr_native_metal_cagra_file_query"
+    } else {
+        result <- index$query_batch(data, first, count)
+        expected <- "cuda_cuvs_cagra_file_query"
+    }
+    if (!identical(result$backend_used, expected) ||
+        !isTRUE(result$index_reused)) stop(
+        "Sharded CAGRA changed backend or rebuilt a query index.",
+        call. = FALSE)
+    result
+}
+
+file_cagra_shard_index <- function(builder, reference, k, selection) {
+    resources <- selection$resources
+    arguments <- list(reference, k, resources$chunk_rows,
+        resources$memory_limit_bytes, selection$target_recall,
+        selection$backend == "cuda")
+    if (selection$backend == "cuda") {
+        arguments$profile <- list(graph_degree = resources$graph_degree,
+            intermediate_degree = resources$intermediate_degree,
+            batch_rows = resources$chunk_rows,
+            memory_limit_bytes = resources$memory_limit_bytes)
+        if (!is.null(resources$builder))
+            arguments$profile$builder <- resources$builder
+    }
+    do.call(builder, arguments)
+}
+
 file_cagra_shard_fit <- function(data, first, rows, k, selection, parts,
         initial, identity, builder) {
     resources <- selection$resources
-    profile <- list(graph_degree = resources$graph_degree,
-        intermediate_degree = resources$intermediate_degree,
-        batch_rows = resources$chunk_rows,
-        memory_limit_bytes = resources$memory_limit_bytes)
-    if (!is.null(resources$builder)) profile$builder <- resources$builder
+    metal <- selection$backend == "metal"
     reference <- massive_matrix_rows(data, first, rows)
-    index <- builder(reference, k, resources$chunk_rows,
-        resources$memory_limit_bytes, selection$target_recall, TRUE, profile)
+    index <- file_cagra_shard_index(builder, reference, k, selection)
     on.exit(index$release(), add = TRUE)
     if (!is.function(index$query_batch)) stop(
         "The installed faissR lacks external file-backed CAGRA queries.",
         call. = FALSE)
-    times <- c(search = 0, write = 0)
-    query_first <- 1L
+    if (metal && (!identical(index$backend_used,
+        "faissr_native_metal_cagra_file") ||
+        !identical(index$device_ids, 0L) ||
+        !identical(index$params$builder, "metal_nn_descent_overlapping_tiles")))
+        stop("Sharded CAGRA did not build a tiled Metal NN-descent index.",
+            call. = FALSE)
+    times <- c(search = 0, write = 0, query_read = 0, native_search = 0)
+    query_first <- 1
+    staging <- 0
     while (query_first <= data$nrow) {
         massive_full_knn_assert_source(data, identity)
         count <- as.integer(min(resources$chunk_rows,
             data$nrow - query_first + 1L))
         started <- proc.time()[[3L]]
-        result <- index$query_batch(data, query_first, count)
+        result <- file_cagra_shard_query(index, data, query_first, count,
+            first, metal)
         times[["search"]] <- times[["search"]] + proc.time()[[3L]] - started
-        if (!identical(result$backend_used, "cuda_cuvs_cagra_file_query") ||
-            !isTRUE(result$index_reused)) stop(
-            "Sharded CAGRA changed backend or rebuilt a query index.",
-            call. = FALSE)
+        if (metal) {
+            times[["query_read"]] <- times[["query_read"]] +
+                (result$query_read_seconds %||% 0)
+            times[["native_search"]] <- times[["native_search"]] +
+                (result$search_seconds %||% 0)
+            staging <- max(staging, result$query_staging_bytes %||% 0)
+        }
         started <- proc.time()[[3L]]
         massive_merge_knn_shard_cpp(parts[["indices"]], parts[["distances"]],
             result$indices, result$distances, query_first, first, rows,
@@ -253,9 +298,84 @@ file_cagra_shard_fit <- function(data, first, rows, k, selection, parts,
         times[["write"]] <- times[["write"]] + proc.time()[[3L]] - started
         query_first <- query_first + count
     }
-    list(timing = c(upload = index$source_read_and_upload_seconds,
-        build = index$build_seconds, times), params = index$params,
-        device = index$device_ids)
+    list(timing = c(upload = index$source_read_and_upload_seconds %||% 0,
+        build = index$build_seconds %||% 0, times), params = index$params,
+        device = index$device_ids, staging = staging)
+}
+
+file_cagra_shard_output <- function(output, rows, output_bytes,
+        staged = FALSE) {
+    index_bytes <- if (rows > (2^32 - 1)) 8L else 4L
+    paths <- massive_knn_paths(output, output_bytes,
+        index_bytes = index_bytes)
+    if (!staged && rows <= .Machine$integer.max)
+        return(list(prefix = output, paths = paths))
+    if (any(full_backed_artifact_exists(c(paths, paste0(paths, ".part")))))
+        stop("CAGRA graph output already exists.", call. = FALSE)
+    work <- tempfile(paste0(basename(output), ".cagra-stage-"),
+        dirname(paths[[1L]]))
+    list(work = work, prefix = file.path(work, basename(output)),
+        paths = stats::setNames(file.path(work, basename(paths)), names(paths)),
+        finals = paths)
+}
+
+file_cagra_remove_owned_links <- function(paths, expected) {
+    for (i in seq_along(paths)) {
+        current <- tryCatch(massive_graph_publication_identity_cpp(paths[[i]]),
+            error = function(e) NA_character_)
+        if (identical(current, expected[[i]])) unlink(paths[[i]])
+    }
+}
+
+file_cagra_publish_staged <- function(graph, output) {
+    massive_checkpoint_validated_graph_identity(graph, output$paths)
+    expected <- massive_graph_publication_identity_cpp(output$paths)
+    if (anyNA(expected) || anyDuplicated(expected))
+        stop("CAGRA staging files are missing or aliased.", call. = FALSE)
+    committed <- FALSE
+    on.exit(if (!committed) suspendInterrupts(
+        file_cagra_remove_owned_links(output$finals, expected)), add = TRUE)
+    suspendInterrupts({
+        massive_graph_publish_links(output$paths, output$finals, expected,
+            committed = FALSE)
+        if (!all(file.remove(output$paths))) stop(
+            "Cannot retire staged CAGRA graph files.", call. = FALSE)
+        massive_graph_publication_match(output$finals, expected)
+        identity <- massive_checkpoint_input_files_identity(output$finals)
+        graph$indices_path <- output$finals[[1L]]
+        graph$values_path <- graph$distances_path <- output$finals[[2L]]
+        graph$file_identity <- identity[c("paths", "bytes", "modified")]
+        graph$validated_input_identity <- identity
+        committed <- TRUE
+        graph
+    })
+}
+
+file_cagra_sharded_builder <- function(backend = "cuda") {
+    stopifnot(backend %in% c("cuda", "metal"))
+    library <- asNamespace("faissR")
+    entry <- if (backend == "metal") "metal_cagra_file" else
+        "cuvs_cagra_wide_file"
+    builder <- get0(entry, envir = library, inherits = FALSE)
+    if (!is.function(builder) || (backend == "metal" &&
+        !is.function(get0("file_metal_cagra_query_cpp", envir = library,
+            inherits = FALSE)))) stop(
+        "The installed faissR lacks file-backed sharded CAGRA support.",
+        call. = FALSE)
+    builder
+}
+
+file_cagra_assert_metal_group_plan <- function(data, k, resources) {
+    planned <- unlist(resources[c("n_shards", "chunk_rows",
+        "reference_chunk_rows", "memory_limit_bytes")], use.names = FALSE)
+    if (length(planned) != 4L || !is.numeric(planned) ||
+        any(!is.finite(planned) | planned < 1 | planned != floor(planned)) ||
+        data$nrow > .Machine$integer.max || resources$n_shards < 2L ||
+        floor(data$nrow / resources$n_shards) <= k ||
+        ceiling(data$nrow / resources$n_shards) >
+            resources$reference_chunk_rows || resources$chunk_rows > 1024L ||
+        !isTRUE(resources$output_bytes == 8 * as.double(data$nrow) * k))
+        stop("Invalid faissR grouped Metal CAGRA plan.", call. = FALSE)
 }
 
 precompute_knn_file_cagra_sharded <- function(data, k, output, selection,
@@ -265,33 +385,65 @@ precompute_knn_file_cagra_sharded <- function(data, k, output, selection,
         call. = FALSE)
     k <- validate_precompute_k(k, data$nrow - 1L, "nrow(data) - 1")
     audit_rows <- file_cagra_audit_rows(audit_rows, data$nrow)
-    builder <- get0("cuvs_cagra_wide_file", envir = asNamespace("faissR"),
-        inherits = FALSE)
-    if (!is.function(builder)) stop(
-        "The installed faissR lacks file-backed CAGRA support.", call. = FALSE)
+    metal <- selection$backend == "metal"
+    if (metal) file_cagra_assert_metal_group_plan(data, k, selection$resources)
+    builder <- file_cagra_sharded_builder(selection$backend)
+    work <- file_cagra_shard_output(output, data$nrow,
+        selection$resources$output_bytes, staged = metal)
+    owned <- FALSE
+    on.exit(if (owned) unlink(work$work, recursive = TRUE), add = TRUE)
+    if (!is.null(work$work)) suspendInterrupts({
+        if (!dir.create(work$work, mode = "0700", showWarnings = FALSE))
+            stop("Cannot create a private CAGRA staging directory.",
+                call. = FALSE)
+        owned <- TRUE
+    })
+    run_file_cagra_sharded(data, k, work, selection, audit_rows, builder)
+}
+
+file_cagra_shards_fit <- function(data, k, parts, selection, identity,
+        builder) {
     resources <- selection$resources
-    paths <- massive_knn_paths(output, resources$output_bytes)
-    parts <- stats::setNames(paste0(unname(paths), ".part"), names(paths))
-    on.exit(unlink(parts), add = TRUE)
-    identity <- massive_checkpoint_source_identity(data)
-    first <- 1L
+    first <- 1
     base <- floor(data$nrow / resources$n_shards)
     remainder <- data$nrow %% resources$n_shards
-    timing <- c(upload = 0, build = 0, search = 0, write = 0)
+    timing <- c(upload = 0, build = 0, search = 0, write = 0, query_read = 0,
+        native_search = 0)
+    staging <- 0
     for (shard in seq_len(resources$n_shards)) {
         count <- base + as.integer(shard <= remainder)
         fit <- file_cagra_shard_fit(data, first, count, k, selection, parts,
             shard == 1L, identity, builder)
         timing <- timing + fit$timing
+        staging <- max(staging, fit$staging)
         first <- first + count
     }
+    list(timing = timing, params = fit$params, device = fit$device,
+        staging = staging)
+}
+
+run_file_cagra_sharded <- function(data, k, output, selection, audit_rows,
+        builder) {
+    resources <- selection$resources
+    paths <- output$paths
+    parts <- stats::setNames(paste0(unname(paths), ".part"), names(paths))
+    if (is.null(output$work)) on.exit(unlink(parts), add = TRUE)
+    identity <- massive_checkpoint_source_identity(data)
+    fit <- file_cagra_shards_fit(data, k, parts, selection, identity, builder)
+    timing <- fit$timing
     massive_full_knn_assert_source(data, identity)
     finish <- proc.time()[[3L]]
     massive_knn_finish(NULL, NULL, parts, paths, data$nrow, k)
     timing[["write"]] <- timing[["write"]] + proc.time()[[3L]] - finish
-    index <- list(backend_used = "cuda_cuvs_cagra_file_sharded",
-        device_ids = fit$device, params = c(fit$params, resources[
-            c("n_shards", "reference_chunk_rows")]),
+    method <- if (selection$backend == "metal") {
+        resources$query_staging_bytes <- fit$staging
+        "faissr_native_metal_cagra_file_query"
+    } else {
+        "cuda_cuvs_cagra_file_sharded"
+    }
+    index <- list(backend_used = method, device_ids = fit$device,
+        params = c(fit$params, resources[c("n_shards",
+            "reference_chunk_rows")]),
         device_bytes_estimate = resources$device_bytes_estimate,
         host_batch_bytes_estimate = resources$host_batch_bytes_estimate,
         source_read_and_upload_seconds = timing[["upload"]],
@@ -299,9 +451,14 @@ precompute_knn_file_cagra_sharded <- function(data, k, output, selection,
     measurement <- list(search_seconds = timing[["search"]],
         graph_write_seconds = timing[["write"]],
         seconds = sum(timing[c("search", "write")]))
+    if (selection$backend == "metal") index$search_timing <- function()
+        list(query_read_seconds = timing[["query_read"]],
+            native_search_seconds = timing[["native_search"]])
     setup <- list(k = k, workers = 1L, resources = resources,
         target_recall = selection$target_recall)
-    graph <- massive_file_cagra_graph(data, output, setup,
+    graph <- massive_file_cagra_graph(data, output$prefix, setup,
         index, selection, measurement, identity)
-    massive_full_knn_audit(graph, data, audit_rows, setup)
+    graph <- massive_full_knn_audit(graph, data, audit_rows, setup)
+    if (!is.null(output$work)) return(file_cagra_publish_staged(graph, output))
+    graph
 }

@@ -25,7 +25,8 @@ in binary mode and the bucketed sort in fuzzy mode. The global fuzzy sort
 uses directed memberships from \code{\link[=massive_umap_memberships]{massive_umap_memberships()}}.}
 
 \item{output}{New prefix for \code{.offsets.u64}, \code{.indices.u32} (or
-\code{.indices.u64} for uint64 input), and \code{.weights.f32} output files.}
+\code{.indices.u64} above the unsigned 32-bit row limit), and
+\code{.weights.f32} output files.}
 
 \item{memory_limit}{RAM budget for external sorting, at least 64 MB. When
 omitted, uses \code{options(memory_limit = ...)}, or detected available RAM.}
@@ -63,7 +64,8 @@ when either endpoint lists the other as a neighbor. In bucketed fuzzy
 mode, KNN distances are converted to memberships in parallel. The bucketed
 path merges outgoing and incoming neighbors in bounded row blocks and
 uses temporary files. Only the global sort supports checkpoints.
-Both sorts are CPU-only and preserve the stored endpoint width.
+Both sorts are CPU-only. New graphs use 32-bit endpoint IDs through
+\code{2^32 - 1} rows and 64-bit endpoint IDs above that limit.
 Use \code{\link[=massive_fuzzy_graph]{massive_fuzzy_graph()}} after a restart.
 }
 \keyword{internal}

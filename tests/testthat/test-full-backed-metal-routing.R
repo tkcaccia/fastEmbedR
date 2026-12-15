@@ -102,15 +102,30 @@ test_that("file-backed Metal UMAP budgets its bounded optimizer buffers", {
     expect_equal(plan$delta_bytes, 1048576)
     expect_lt(plan$peak_ram_estimate, plan$limit)
 
-    graph <- list(n_vertices = 1e9, max_degree = 1000000L,
-        indices_path = "graph.indices.u64")
+    graph <- list(n_vertices = 1e9, n_edges = 30e9, max_degree = 1000000L,
+        indices_path = "graph.indices.u64", index_dtype = "uint64")
     plan <- fastEmbedR:::massive_umap_plan_layout(graph, list(ncol = 3L),
         list(chunk_rows = 8192L), "25GB", "metal", "mmap", "sgd")
-    expect_equal(plan$peak_ram_estimate, 24277171968)
+    expect_equal(plan$peak_ram_estimate, 24244394752)
     expect_equal(plan$delta_bytes, 24000000)
+    graph32 <- utils::modifyList(graph,
+        list(indices_path = "graph.indices.u32", index_dtype = "uint32"))
+    plan32 <- fastEmbedR:::massive_umap_plan_layout(graph32, list(ncol = 3L),
+        list(chunk_rows = 8192L), "25GB", "metal", "mmap", "sgd")
+    expect_identical(plan, plan32)
     expect_error(fastEmbedR:::massive_umap_plan_layout(
         graph, list(ncol = 3L), list(chunk_rows = 8192L),
         "22GB", "metal", "mmap", "sgd"), "exceeds `memory_limit`")
+
+    # Above the signed row limit, the stored width can bound the endpoint
+    # arrays and slot keys even though both routes use wide coordinates.
+    graph$n_vertices <- graph32$n_vertices <- 2^31
+    workspace <- fastEmbedR:::massive_umap_metal_workspace
+    layout <- list(ncol = 3L)
+    staged <- 8192 * 3 * 4
+    wide <- workspace(graph, layout, staged, plan$metal_capacity)
+    narrow <- workspace(graph32, layout, staged, plan$metal_capacity)
+    expect_equal(wide$total - narrow$total, 32777216)
 })
 
 test_that("Metal UMAP reports the native bounded memory fields", {

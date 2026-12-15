@@ -45,7 +45,9 @@ annotate_opentsne_affinity_support <- function(layout,
 }
 
 validate_opentsne_neighbor_counts <- function(n, available) {
-    n <- as.integer(n)
+    wide <- is.numeric(n) && length(n) == 1L && is.finite(n) &&
+        n > .Machine$integer.max && n == floor(n)
+    if (!wide) n <- as.integer(n)
     if (length(n) != 1L || is.na(n) || n < 2L) {
         stop("`data` must contain at least two rows.", call. = FALSE)
     }

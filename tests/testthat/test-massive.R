@@ -434,7 +434,8 @@ test_that("Linux cgroup headroom credits inactive clean file pages", {
     local_mocked_bindings(massive_available_ram_bytes = available,
         massive_disk_available_cpp = function(...) 1e12,
         .package = "fastEmbedR")
-    graph <- list(n_vertices = 1e9, n_edges = 30e9, index_dtype = "uint32",
+    graph <- list(n_vertices = 1e9, n_edges = 30e9, k = 30L,
+        index_dtype = "uint32",
         weight_method = "tsne_uniform_ids")
     plan <- function() massive_tsne_resource_plan(graph, list(ncol = 2L),
         "unused.f32", 335544320000, "cpu", NULL, "resident_ids")

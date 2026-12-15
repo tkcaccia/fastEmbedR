@@ -218,7 +218,7 @@ before installing the packages.
 
 ```r
 install.packages("remotes")
-remotes::install_github("tkcaccia/faissR@57f5dccfcbb174be611ac115f4c2c463d661df8a")
+remotes::install_github("tkcaccia/faissR@72223c7995fa1a0ef0b74ef2ec8b2d2b14c8b1ec")
 remotes::install_github("tkcaccia/fastEmbedR")
 ```
 

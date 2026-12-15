@@ -40,6 +40,7 @@
 #include <vector>
 #include "csr_edge_tiles.h"
 #include "massive_umap_metal.h"
+#include "metal_umap_csr_feed.h"
 #include "massive_umap_metal_index.h"
 #include "metal_umap_delta_slots.h"
 
@@ -8872,6 +8873,21 @@ std::uint32_t run_compact_umap_spill(MetalEmbeddingState& state,
   return params.n_epochs - 1;
 }
 
+std::uint32_t run_compact_umap_csr_tail(MetalEmbeddingState& state,
+    id<MTLBuffer> layout, id<MTLBuffer> cache, std::size_t cached,
+    id<MTLBuffer> tile, std::size_t tile_edges, std::size_t tail_edges,
+    const FastembedrUmapCompactTail& replay, const EmbedParams& params) {
+  auto* target = static_cast<FastembedrUmapCompactEdge*>([tile contents]);
+  for (std::uint32_t epoch = 1; epoch < params.n_epochs; ++epoch) {
+    compact_umap_step(state, layout, cache, cached, params, epoch);
+    fastembedr::metal_umap_csr_tiles(replay, target, tile_edges, tail_edges,
+      [&](std::size_t count) {
+        compact_umap_step(state, layout, tile, count, params, epoch);
+      });
+  }
+  return params.n_epochs - 1;
+}
+
 Rcpp::RObject metal_umap_compact_fit(const IntegerVector& offsets,
     const IntegerVector& neighbors, SEXP weights, SEXP init,
     const EmbedParams& params) {
@@ -8986,7 +9002,8 @@ FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
     int n, int epochs, int negatives, double learning_rate,
     double a, double b, double repulsion, int seed, std::uint64_t edge_bound,
     double memory_limit, const std::string& output,
-    const std::function<void(const FastembedrUmapCompactAppend&)>& fill,
+    const FastembedrUmapCompactFill& fill,
+    const FastembedrUmapCompactTail& replay_tail,
     const std::function<void(std::int32_t*)>& initialize,
     const std::function<std::uint64_t(const std::int32_t*)>& finish) {
   using Clock = std::chrono::steady_clock;
@@ -9016,12 +9033,15 @@ FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
       static_cast<std::size_t>(edge_bound) :
       (edge_limit > reserve ? edge_limit - reserve : 0);
     if (cache_edges == 0) return {};
+    bool stream_csr_tail = false;
     if (edge_bound > cache_edges) {
       auto folder = std::filesystem::path(output).parent_path();
       if (folder.empty()) folder = ".";
       const auto bytes = (edge_bound - cache_edges) * stride;
       const auto available = std::filesystem::space(folder).available;
-      if (available < bytes || available - bytes < layout_bytes) return {};
+      if (available < layout_bytes)
+        Rcpp::stop("Insufficient disk space for the Metal UMAP layout.");
+      stream_csr_tail = available - layout_bytes < bytes;
     }
     const auto options = MTLResourceStorageModeShared;
     using Buffer = std::unique_ptr<void, MetalBufferRelease>;
@@ -9043,18 +9063,20 @@ FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
       std::copy_n(edges, keep, destination + cached);
       cached += keep;
       if (keep == count) return;
-      if (!spill) spill = open_umap_spill(output);
-      if (std::fwrite(edges + keep, stride, count - keep,
-          spill.get()) != count - keep)
-        Rcpp::stop("Cannot write Metal UMAP edge scratch.");
+      if (!stream_csr_tail) {
+        if (!spill) spill = open_umap_spill(output);
+        if (std::fwrite(edges + keep, stride, count - keep,
+            spill.get()) != count - keep)
+          Rcpp::stop("Cannot write Metal UMAP edge scratch.");
+      }
       spilled += count - keep;
     };
-    fill(append);
+    fill(stream_csr_tail ? cache_edges : edge_bound, append);
     if (cached + spilled == 0)
       Rcpp::stop("Compact Metal UMAP has no active edges.");
     Buffer tile;
     if (spilled) {
-      if (std::fflush(spill.get()) != 0)
+      if (spill && std::fflush(spill.get()) != 0)
         Rcpp::stop("Could not flush Metal UMAP edge scratch.");
       tile.reset([state.device newBufferWithLength:tile_edges * stride
         options:options]);
@@ -9068,18 +9090,25 @@ FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
       static_cast<float>(learning_rate), static_cast<float>(a),
       static_cast<float>(b), 1.0f, static_cast<float>(repulsion)};
     const auto ready = Clock::now();
-    const auto completed = spilled ?
-      run_compact_umap_spill(state, coords.get(), cache.get(), cached,
-        tile.get(), tile_edges, spill.get(), spilled, params) :
-      metal_umap_compact_epochs(state, coords.get(), cache.get(), cached,
-        params);
+    std::uint32_t completed;
+    if (!spilled) {
+      completed = metal_umap_compact_epochs(state, coords.get(), cache.get(),
+        cached, params);
+    } else if (stream_csr_tail) {
+      completed = run_compact_umap_csr_tail(state, coords.get(), cache.get(),
+        cached, tile.get(), tile_edges, spilled, replay_tail, params);
+    } else {
+      completed = run_compact_umap_spill(state, coords.get(), cache.get(),
+        cached, tile.get(), tile_edges, spill.get(), spilled, params);
+    }
     const auto done = Clock::now();
     const auto changed = finish(fixed);
     return {[cache.get() allocatedSize] + [coords.get() allocatedSize] +
         (tile ? [tile.get() allocatedSize] : 0),
       std::chrono::duration<double>(ready - started).count(),
       std::chrono::duration<double>(done - ready).count(),
-      cached + spilled, changed, completed, cached, spilled * stride};
+      cached + spilled, changed, completed, cached,
+      stream_csr_tail ? 0 : spilled * stride, stream_csr_tail ? spilled : 0};
   }
 }
 
@@ -9574,6 +9603,23 @@ struct MassiveMetalUmapContext {
   std::uint64_t capped_bytes, resident_allocated_bytes;
 };
 
+static void validate_massive_metal_umap_device_layout(
+    id<MTLDevice> device, std::uint64_t bytes) {
+  if (device == nil) Rcpp::stop("No Metal device is available.");
+  if (!fastembedr_metal_umap_device_layout_fits(bytes, device.maxBufferLength,
+      device.recommendedMaxWorkingSetSize)) {
+    Rcpp::stop("Metal UMAP layout exceeds device shared memory.");
+  }
+}
+
+void fastembedr_massive_umap_metal_validate_device_layout(
+    std::uint64_t bytes) {
+  @autoreleasepool {
+    validate_massive_metal_umap_device_layout(
+      MTLCreateSystemDefaultDevice(), bytes);
+  }
+}
+
 void* fastembedr_massive_umap_metal_create_streamed(
     const MetalUmapLayoutReader& read, std::uint64_t vertices,
     int dimensions, int block_rows, int epochs, int negatives,
@@ -9592,11 +9638,7 @@ void* fastembedr_massive_umap_metal_create_streamed(
   @autoreleasepool {
     MetalEmbeddingState& state = metal_embedding_state();
     const auto bytes = static_cast<std::size_t>(shape.bytes);
-    const auto working_set = state.device.recommendedMaxWorkingSetSize;
-    if (bytes > state.device.maxBufferLength ||
-        (working_set > 0 && bytes > 0.3 * working_set)) {
-      Rcpp::stop("Metal UMAP layout exceeds device shared memory.");
-    }
+    validate_massive_metal_umap_device_layout(state.device, bytes);
     if (shape.wide_coordinates) {
       const auto slot = shape.endpoint_bytes == 8 ? 1 : 0;
       if (state.massive_umap_snapshot_wide[slot] == nil)

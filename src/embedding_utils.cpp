@@ -2,9 +2,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -21,6 +23,13 @@
 extern "C" void F77_NAME(sgemm)(const char*, const char*, const int*,
     const int*, const int*, const float*, const float*, const int*,
     const float*, const int*, const float*, float*, const int* FCLEN FCLEN);
+#endif
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include "float_matrix_common.h"
@@ -2294,4 +2303,95 @@ List project_embedding_affine_parallel_cpp(SEXP reference_data_sexp,
     Rcpp::Named("n_threads") = requested_threads,
     Rcpp::Named("n_threads_effective") = threads
   );
+}
+
+#ifndef _WIN32
+namespace {
+
+constexpr char wide_tsne_lock_marker[] = "fastEmbedR wide t-SNE output lock";
+constexpr char wide_tsne_lock_error[] =
+    "Cannot reserve the wide t-SNE output. A run may own this prefix.";
+
+struct WideTsneOutputLock {
+  explicit WideTsneOutputLock(const std::string& name) : path(name) {}
+
+  ~WideTsneOutputLock() {
+    if (fd < 0) return;
+    if (owned && matches_path()) ::unlink(path.c_str());
+    ::close(fd);
+  }
+
+  bool matches_path() const {
+    struct stat opened, named;
+    return ::fstat(fd, &opened) == 0 &&
+        ::lstat(path.c_str(), &named) == 0 &&
+        S_ISREG(named.st_mode) && opened.st_dev == named.st_dev &&
+        opened.st_ino == named.st_ino;
+  }
+
+  bool is_marked() const {
+    char actual[sizeof(wide_tsne_lock_marker)];
+    return ::pread(fd, actual, sizeof(actual), 0) ==
+        static_cast<ssize_t>(sizeof(actual)) &&
+        std::memcmp(actual, wide_tsne_lock_marker, sizeof(actual)) == 0;
+  }
+
+  std::string path;
+  int fd = -1;
+  bool owned = false;
+};
+
+SEXP wide_tsne_lock_tag() {
+  return Rf_install("fastEmbedR_wide_tsne_output_lock");
+}
+
+}  // namespace
+#endif
+
+// [[Rcpp::export(rng = false)]]
+SEXP wide_tsne_output_lock_cpp(const std::string& path) {
+#ifndef _WIN32
+  auto lock = std::make_unique<WideTsneOutputLock>(path);
+  const int flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+  lock->fd = ::open(path.c_str(), flags | O_CREAT | O_EXCL, 0600);
+  const bool created = lock->fd >= 0;
+  if (!created && errno == EEXIST) lock->fd = ::open(path.c_str(), flags);
+
+  struct stat st;
+  if (lock->fd < 0 || ::fstat(lock->fd, &st) != 0 ||
+      !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() ||
+      (st.st_mode & 0077) != 0 || st.st_nlink != 1 ||
+      (!created && (st.st_size !=
+          static_cast<off_t>(sizeof(wide_tsne_lock_marker)) ||
+          !lock->is_marked())) ||
+      ::flock(lock->fd, LOCK_EX | LOCK_NB) != 0 ||
+      !lock->matches_path()) {
+    Rcpp::stop(wide_tsne_lock_error);
+  }
+  lock->owned = true;
+  if (created && ::write(lock->fd, wide_tsne_lock_marker,
+          sizeof(wide_tsne_lock_marker)) !=
+      static_cast<ssize_t>(sizeof(wide_tsne_lock_marker))) {
+    Rcpp::stop(wide_tsne_lock_error);
+  }
+  Rcpp::XPtr<WideTsneOutputLock> token(lock.get(), true, wide_tsne_lock_tag());
+  lock.release();
+  return token;
+#else
+  Rcpp::stop("Wide t-SNE output requires POSIX file locking.");
+#endif
+}
+
+// [[Rcpp::export(rng = false)]]
+void wide_tsne_output_unlock_cpp(SEXP token) {
+#ifndef _WIN32
+  if (TYPEOF(token) != EXTPTRSXP ||
+      R_ExternalPtrTag(token) != wide_tsne_lock_tag()) {
+    Rcpp::stop("Invalid wide t-SNE output lock.");
+  }
+  Rcpp::XPtr<WideTsneOutputLock> handle(token);
+  handle.release();
+#else
+  Rcpp::stop("Wide t-SNE output requires POSIX file locking.");
+#endif
 }

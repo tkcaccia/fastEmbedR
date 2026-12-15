@@ -16,7 +16,7 @@ This build uses faissR Flat and HNSW for resident CPU neighbor search.
 Install faissR first, following its
 [installation guide](https://github.com/tkcaccia/faissR/blob/main/docs/installation.md).
 The development checks use
-[`57f5dcc`](https://github.com/tkcaccia/faissR/commit/57f5dccfcbb174be611ac115f4c2c463d661df8a).
+[`72223c7`](https://github.com/tkcaccia/faissR/commit/72223c7995fa1a0ef0b74ef2ec8b2d2b14c8b1ec).
 For a matched installation, use the revision recorded in the analysis
 manifest.
 

@@ -3,12 +3,18 @@
 #' Reads a symmetric fuzzy CSR graph. CPU coordinates use float32 RAM or
 #' an explicitly requested writable memory-mapped file. A single CUDA
 #' device reuses cached edge batches when they fit its memory budget and
-#' streams them otherwise. The result records the graph feeder and cache
-#' size. CUDA layouts use device memory by default. Explicit managed
+#' streams them otherwise. Above the signed 32-bit row limit, CUDA
+#' uses a bounded single-device stream and needs a supplied layout
+#' that fits in device memory. Smaller graphs use 32-bit row indices,
+#' including when the input stores IDs in 64-bit fields.
+#' The result records the graph feeder and cache size. Explicit managed
 #' storage allows CUDA paging from host RAM.
 #' Sampling times are derived from edge weights instead of storing a
 #' per-edge schedule. CPU supports file-backed 2D or 3D initialization
 #' and validated fuzzy graphs with wide row counts or uint64 IDs.
+#' Resident CPU spectral initialization retains the exact row accumulation
+#' order. Its reported spectral worker and product-column counts reflect the
+#' memory budget and admitted graph tiles.
 #' Completed CPU, Metal, or CUDA epochs can be checkpointed and resumed without
 #' rescanning earlier epochs.
 #'
@@ -95,9 +101,12 @@ massive_umap_optimize <- function(graph, init, output,
             call. = FALSE)
     }
     if (plan$backend == "cuda" && is.null(plan$devices) &&
+        is.null(plan$parameters$wide_index_bytes) &&
         !built$backend_used %in% c("native_cuda_umap_stream",
             "native_cuda_umap_cached")) stop(
         "CUDA UMAP used an unexpected native route.", call. = FALSE)
+    if (!is.null(plan$parameters$wide_index_bytes))
+        massive_umap_validate_wide_cuda_fit(plan, graph, built)
     if (plan$backend == "metal") validate_massive_metal_umap_fit(built)
     if (!is.null(plan$devices))
         massive_umap_validate_cuda_fit(plan, graph, built, saved)
@@ -123,6 +132,17 @@ validate_massive_metal_umap_fit <- function(built) {
         !is.numeric(built$cpu_tail_seconds) ||
         any(!is.finite(c(built$metal_seconds, built$cpu_tail_seconds))))
         stop("Metal UMAP stage accounting is incomplete.", call. = FALSE)
+}
+
+massive_umap_validate_wide_cuda_fit <- function(plan, graph, built) {
+    if (!identical(built$backend_used, "native_cuda_umap_wide_csr") ||
+        !isTRUE(built$optimizer_row_bits == 64L) ||
+        !isTRUE(built$endpoint_index_bits == 8L *
+            plan$parameters$wide_index_bytes) ||
+        !isTRUE(built$n_vertices == graph$n_vertices) ||
+        !isTRUE(built$n_edges == graph$n_edges)) stop(
+        "Wide CUDA UMAP graph and backend accounting are inconsistent.",
+        call. = FALSE)
 }
 
 massive_umap_validate_cuda_fit <- function(plan, graph, built, saved) {
@@ -180,7 +200,7 @@ massive_umap_native_fit <- function(graph, init, plan, saved,
             saved$edge_visits, init$ncol, layout_storage,
             plan$devices %||% integer(),
             isTRUE(getOption("fastEmbedR.cuda_umap_graph_cache", TRUE)),
-            plan$device_limit)
+            plan$device_limit, plan$parameters$wide_index_bytes %||% 0L)
     } else if (backend == "metal") {
         massive_umap_optimize_metal_cpp(graph$offsets_path,
             graph$indices_path, graph$weights_path, graph$n_vertices,
@@ -208,8 +228,9 @@ massive_umap_layout_ram <- function(plan, init, layout_storage) {
         return(plan$layout_bytes + plan$edge_capacity * 16)
     if (plan$backend == "cuda") return(
         min(plan$chunk_rows, 8192L) * init$ncol * 4 +
-        plan$edge_capacity * (if (length(plan$devices) > 1L)
-            48 * length(plan$devices) else 16))
+        plan$edge_capacity * (if (!is.null(plan$parameters$wide_index_bytes))
+            plan$parameters$wide_index_bytes + 16 else
+            if (length(plan$devices) > 1L) 48 * length(plan$devices) else 16))
     if (plan$backend == "metal") return(
         plan$layout_bytes + min(plan$chunk_rows, 8192L) * init$ncol * 4)
     if (layout_storage == "memory") return(plan$layout_bytes)
@@ -245,8 +266,7 @@ massive_umap_result <- function(plan, graph, init, built, saved,
         estimated_peak_ram_bytes = plan$peak_ram_estimate,
         layout_mmap_bytes = plan$layout_bytes * (layout_storage == "mmap"),
         graph_bytes = graph$n_edges * edge_bytes + (graph$n_vertices + 1) * 8,
-        optimizer_row_bits = if (plan$backend == "cpu")
-            built$optimizer_row_bits else NULL,
+        optimizer_row_bits = built$optimizer_row_bits,
         effective_cpu_workers = if (plan$backend == "cpu") plan$n.cores
             else if (plan$backend == "metal") built$cpu_tail_workers %||% 0L
             else NULL,
@@ -300,7 +320,8 @@ massive_umap_metal_result <- function(result, plan, built) {
         result$optimizer_stage_seconds <- c(result$optimizer_stage_seconds,
             cache_prepare = built$cache_prepare_seconds)
         result$optimizer_work <- built[c("active_edges", "coordinates_changed",
-            "epochs_dispatched", "cached_edges", "packed_scratch_bytes")]
+            "epochs_dispatched", "cached_edges", "packed_scratch_bytes",
+            "csr_tail_edges_per_epoch")]
         result$resources$estimated_peak_ram_bytes <- max(
             result$resources$estimated_peak_ram_bytes,
             built$optimizer_workspace_estimate_bytes)
@@ -395,8 +416,9 @@ massive_umap_cuda_stream_resources <- function(resources, stream, workspace) {
 massive_umap_cuda_resource_memory <- function(resources, plan,
         layout_storage, device_layout) {
     multi <- length(plan$devices) > 1L
+    wide <- plan$parameters$wide_index_bytes
     resources$device_buffer_bytes <- plan$edge_capacity *
-        (if (multi) 48 else 16) +
+        (if (!is.null(wide)) 2 * wide + 8 else if (multi) 48 else 16) +
         if (!is.null(plan$devices)) 3 * device_layout else
         if (layout_storage == "memory") plan$layout_bytes else 0
     resources$pinned_batch_bytes <-
@@ -545,8 +567,8 @@ massive_umap_checkpoint_commit <- function(plan, sidecar, signature,
 }
 
 massive_umap_metal_workspace <- function(graph, init, staged, capacity) {
-    width <- if (isTRUE(endsWith(as.character(graph$indices_path), ".u64")))
-        8 else 4
+    width <- if (graph$n_vertices > .Machine$integer.max &&
+        identical(graph$index_dtype, "uint64")) 8 else 4
     layout <- graph$n_vertices * init$ncol * 4
     delta <- min(graph$n_vertices, 2 * capacity) * init$ncol * 4
     labels <- 8 * capacity
@@ -574,7 +596,10 @@ massive_umap_plan_layout <- function(graph, init, controls,
     required <- 128 * 1024^2 + delta + resident * 1.25
     if (backend == "metal") {
         workspace <- massive_umap_metal_workspace(graph, init, staged, capacity)
-        required <- workspace$total
+        # The host reserve includes the default CSR offset read of 8192 rows.
+        offset_bytes <- 8 * max(0,
+            min(graph$n_vertices, controls$chunk_rows) - 8192)
+        required <- workspace$total + offset_bytes
         delta <- workspace$delta
     }
     if (!is.finite(bytes) || required > limit) stop(
@@ -598,10 +623,8 @@ massive_umap_optimize_plan <- function(graph, init, output,
         else NULL
     controls <- massive_umap_validate_controls(n_epochs, negative_sample_rate,
         learning_rate, min_dist, repulsion_strength, seed, chunk_rows)
-    if (backend == "cuda" && is.null(devices) &&
-        isTRUE(getOption("fastEmbedR.cuda_umap_csr_device_cache",
-            getOption("fastEmbedR.cuda_umap_graph_cache", TRUE))))
-        controls$csr_device_cache <- TRUE
+    if (backend == "cuda")
+        controls <- massive_umap_cuda_plan_controls(controls, graph, devices)
     layout <- massive_umap_plan_layout(graph, init, controls,
         memory_limit, backend, layout_storage, cpu_update)
     device_limit <- fastembedr_device_memory_limit(memory_limit)
@@ -615,7 +638,8 @@ massive_umap_optimize_plan <- function(graph, init, output,
         massive_umap_cuda_capacity(graph, layout$bytes,
             controls$chunk_rows, layout$limit, init$ncol, layout_storage,
             devices, device_limit, csr = isTRUE(controls$csr_device_cache),
-            max_batch = if (is.list(memory_limit)) 4000000L else 1000000L)
+            max_batch = if (is.list(memory_limit)) 4000000L else 1000000L,
+            wide_index_bytes = controls$wide_index_bytes)
     } else layout$metal_capacity
     list(output = path, layout_bytes = layout$bytes, backend = backend,
         delta_bytes = layout$delta_bytes,
@@ -632,6 +656,18 @@ massive_umap_optimize_plan <- function(graph, init, output,
         parameters = massive_umap_plan_parameters(controls, graph,
             learning_rate, min_dist, repulsion_strength, n.cores, cpu_update,
             layout_storage, devices, identity))
+}
+
+massive_umap_cuda_plan_controls <- function(controls, graph, devices) {
+    if (graph$n_vertices > .Machine$integer.max) {
+        controls$wide_index_bytes <- if (graph$index_dtype == "uint64")
+            8L else 4L
+    } else if (is.null(devices) &&
+        isTRUE(getOption("fastEmbedR.cuda_umap_csr_device_cache",
+            getOption("fastEmbedR.cuda_umap_graph_cache", TRUE)))) {
+        controls$csr_device_cache <- TRUE
+    }
+    controls
 }
 
 massive_umap_plan_parameters <- function(controls, graph, learning_rate,
@@ -652,8 +688,18 @@ massive_umap_plan_parameters <- function(controls, graph, learning_rate,
                 gpu_identity = identity))
 }
 
+massive_umap_validate_wide_cuda_storage <- function(rows, backend, devices,
+        layout_storage) {
+    if (rows > .Machine$integer.max && backend == "cuda" &&
+        (!is.null(devices) || !identical(layout_storage, "memory"))) stop(
+        "Wide CUDA UMAP uses one device and needs device layout storage. ",
+        "Omit `devices` and set `layout_storage = 'memory'`.", call. = FALSE)
+}
+
 massive_umap_plan_storage <- function(devices, backend, graph,
         init, layout_storage) {
+    massive_umap_validate_wide_cuda_storage(graph$n_vertices, backend,
+        devices, layout_storage)
     devices <- massive_validate_devices(devices, backend,
         graph$n_vertices)
     if (!is.null(devices) && layout_storage != "memory") stop(
@@ -693,7 +739,8 @@ massive_umap_cuda_capacity <- function(graph, layout_bytes,
                                         dimensions, layout_storage,
                                         devices = NULL,
                                         device_limit = Inf,
-                                        max_batch = 1000000L, csr = FALSE) {
+                                        max_batch = 1000000L, csr = FALSE,
+                                        wide_index_bytes = NULL) {
     free_bytes <- if (is.null(devices)) {
         massive_cuda_memory_cpp()$free_bytes
     } else massive_auto_cuda_free(devices, graph$n_vertices)
@@ -703,6 +750,9 @@ massive_umap_cuda_capacity <- function(graph, layout_bytes,
             if (is.null(devices)) 1 else 3
     } else 0
     available <- min(device_limit, free_bytes - 64 * 1024^2) - device_layout
+    if (!is.null(wide_index_bytes)) return(massive_umap_cuda_wide_capacity(
+        graph, dimensions, chunk_rows, limit, available, max_batch,
+        wide_index_bytes))
     host_layout <- if (layout_storage == "managed") {
         layout_bytes
     } else 0
@@ -712,9 +762,11 @@ massive_umap_cuda_capacity <- function(graph, layout_bytes,
         min(chunk_rows, 8192L) * dimensions * 4
     host_capacity <- host_bytes / (per_edge * host_batches)
     if (csr) {
+        target_bytes <- if (identical(graph$index_dtype, "uint64")) 16 else 8
         csr_bytes <- host_bytes - 8
         host_capacity <- min(host_capacity,
-            max(csr_bytes / 20, (csr_bytes - 12 * chunk_rows) / 8))
+            max(csr_bytes / (target_bytes + 12),
+                (csr_bytes - 12 * chunk_rows) / target_bytes))
     }
     capacity <- floor(min(graph$n_edges, max_batch, available / per_edge,
         host_capacity))
@@ -722,6 +774,17 @@ massive_umap_cuda_capacity <- function(graph, layout_bytes,
         stop("CUDA layout or edge batch exceeds the RAM/VRAM ",
             "budget; no CPU fallback was used.", call. = FALSE)
     }
+    as.integer(capacity)
+}
+
+massive_umap_cuda_wide_capacity <- function(graph, dimensions, chunk_rows,
+        ram, device, max_batch, width) {
+    ram <- ram - 128 * 1024^2 - 8 * min(chunk_rows, 8192L) * dimensions - 8
+    capacity <- floor(min(graph$n_edges, max_batch, ram / (width + 16),
+        device / (2 * width + 8)))
+    if (!is.finite(capacity) || capacity < 1) stop(
+        "Wide CUDA UMAP layout or edge batch exceeds the RAM/VRAM budget.",
+        call. = FALSE)
     as.integer(capacity)
 }
 
@@ -752,9 +815,6 @@ massive_umap_validate_inputs <- function(graph, init, backend,
         stop("`graph` must be a symmetric massive UMAP CSR graph.",
             call. = FALSE)
     }
-    if (identical(graph$storage, "wide_csr") && backend == "cuda") stop(
-        "Wide file-backed UMAP CSR currently requires CPU or Metal.",
-        call. = FALSE)
     if (!spectral && (!inherits(init, "fastEmbedR_massive_matrix") ||
         !init$format %in% c("f32", "fbin") ||
         init$nrow != graph$n_vertices ||

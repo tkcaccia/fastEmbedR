@@ -67,8 +67,9 @@ massive_tsne_optimize <- function(graph, init, output,
         " rows; ", graph$n_edges, " edges; backend=", backend)
     saved <- massive_tsne_checkpoint_prepare(plan, checkpoint,
         resume, checkpoint_every)
-    rows <- if (backend == "cpu") as.double(graph$n_vertices) else
-        as.integer(graph$n_vertices)
+    narrow <- backend != "cpu" && is.null(plan$packed_graph)
+    rows <- if (narrow) as.integer(graph$n_vertices) else
+        as.double(graph$n_vertices)
     args <- list(graph$offsets_path, graph$indices_path,
         graph$weights_path, graph$access, init$path, plan$output,
         rows, as.integer(init$ncol),
@@ -180,6 +181,7 @@ massive_tsne_result <- function(plan, graph, init, fit, saved) {
     result$parameters$resumed_from_iteration <- saved$iteration
     result$resources <- massive_tsne_result_resources(plan, graph, fit, saved)
     result$resources$optimizer_row_bits <- fit$row_index_bits
+    result$resources$resident_id_index_bits <- fit$resident_id_index_bits
     if (plan$backend == "cpu" && massive_tsne_is_direct(graph))
         result$resources$neighbor_corrections_applied <-
             fit$neighbor_corrections_applied
@@ -303,19 +305,24 @@ massive_tsne_result_resources <- function(plan, graph, fit, saved) {
     resources
 }
 
+massive_tsne_checkpoint_path <- function(output, checkpoint, resume) {
+    massive_checkpoint_validate_controls(checkpoint, resume)
+    sidecar <- paste0(output, ".checkpoint.rds")
+    if (resume && !file.exists(sidecar))
+        stop("No t-SNE checkpoint exists to resume.", call. = FALSE)
+    if (!resume && (file.exists(sidecar) ||
+        length(Sys.glob(paste0(output, ".iter_*.state.f32*"))))) stop(
+        "t-SNE checkpoint files already exist.", call. = FALSE)
+    sidecar
+}
+
 massive_tsne_checkpoint_prepare <- function(plan, checkpoint,
         resume, checkpoint_every) {
-    massive_checkpoint_validate_controls(checkpoint, resume)
-    sidecar <- paste0(plan$output, ".checkpoint.rds")
-    snapshots <- Sys.glob(paste0(plan$output,
-        ".iter_*.state.f32*"))
-    if (!checkpoint) {
-        if (file.exists(sidecar) || length(snapshots)) stop(
-            "t-SNE checkpoint files already exist.", call. = FALSE)
+    sidecar <- massive_tsne_checkpoint_path(plan$output, checkpoint, resume)
+    if (!checkpoint)
         return(list(iteration = 0L, state_path = "",
             every = 0L, progress = NULL, sidecar = NULL,
             prior_elapsed_seconds = 0))
-    }
     every <- integer_scalar(checkpoint_every)
     if (is.na(every) || every < 1L ||
         !identical(as.double(every),
@@ -336,8 +343,6 @@ massive_tsne_checkpoint_prepare <- function(plan, checkpoint,
     saved <- if (resume) {
         massive_tsne_checkpoint_load(plan, sidecar, signature)
     } else {
-        if (file.exists(sidecar) || length(snapshots)) stop(
-            "t-SNE checkpoint files already exist.", call. = FALSE)
         list(iteration = 0L, state_path = "", elapsed_seconds = 0)
     }
     state <- new.env(parent = emptyenv())
@@ -484,11 +489,9 @@ massive_tsne_is_direct <- function(graph) {
 }
 
 massive_tsne_graph_bytes <- function(graph) {
-    if (massive_tsne_is_direct(graph)) {
-        width <- if (identical(graph$index_dtype, "uint64")) 8 else 4
-        return(width * graph$n_edges)
-    }
-    8 * graph$n_edges + 8 * (graph$n_vertices + 1)
+    width <- if (identical(graph$index_dtype, "uint64")) 8 else 4
+    if (massive_tsne_is_direct(graph)) return(width * graph$n_edges)
+    (width + 4) * graph$n_edges + 8 * (graph$n_vertices + 1)
 }
 
 massive_tsne_plan_sources <- function(graph, init) {
@@ -523,7 +526,8 @@ massive_tsne_validate_graph_init <- function(graph, init, backend) {
             (!identical(graph$weight_method, "tsne_compact_affinity") ||
             !isTRUE(graph$symmetrized)))) stop(
         "Expected a normalized t-SNE affinity graph.", call. = FALSE)
-    if (backend != "cpu" && identical(graph$storage, "wide_csr")) stop(
+    if (backend != "cpu" && identical(graph$storage, "wide_csr") &&
+        (graph$n_vertices > .Machine$integer.max || backend == "metal")) stop(
         "GPU t-SNE optimization requires signed 32-bit row indexing.",
         call. = FALSE)
     if (!inherits(init, "fastEmbedR_massive_matrix") ||
@@ -541,8 +545,9 @@ massive_tsne_validate_graph_init <- function(graph, init, backend) {
     if (backend != "cpu" && massive_tsne_is_direct(graph)) {
         if (init$ncol != 2L) stop(
             "Compact t-SNE requires a 2D CUDA or Metal fit.", call. = FALSE)
-        if (!identical(graph$index_dtype, "uint32") ||
-            graph$n_vertices > .Machine$integer.max) stop(
+        wide <- !identical(graph$index_dtype, "uint32") ||
+            graph$n_vertices > .Machine$integer.max
+        if (wide && !(backend == "cuda" && !is.null(graph$packed_graph))) stop(
             "Compact GPU t-SNE requires signed 32-bit rows and uint32 IDs.",
             call. = FALSE)
     }
@@ -586,7 +591,7 @@ massive_tsne_graph_access <- function(graph, backend,
             edge_chunk_capacity != 8388608) stop(
             "Metal graph controls require `backend = 'metal'`.",
             call. = FALSE)
-        bytes <- graph$n_edges * 8 + (graph$n_vertices + 1) * 8
+        bytes <- massive_tsne_graph_bytes(graph)
         mode <- if (backend == "cuda" &&
                 bytes < 0.4 * massive_auto_memory_limit(memory_limit))
             "mmap" else if (backend == "cuda" && is.list(memory_limit))
@@ -722,11 +727,11 @@ massive_tsne_resource_plan <- function(graph, init, path,
                 (if (massive_tsne_is_direct(graph)) 16 else 8) +
             1024 * 1024^2
     } else {
-        wide <- n > .Machine$integer.max ||
-            identical(graph$index_dtype, "uint64")
+        wide <- n > .Machine$integer.max
         row_workspace <- if (init$ncol == 2L || wide) 8 else 4
+        id_bytes <- if (n > 2^32 - 1) 8 else 4
         graph_bytes <- if (identical(graph_access, "resident_ids"))
-            2 * massive_tsne_graph_bytes(graph) + 8 * (n + 1) +
+            2 * n * graph$k * id_bytes + 8 * (n + 1) +
                 as.double(utils::object.size(graph$neighbor_corrections)) else 0
         coords * 16 + n * row_workspace + 512 * 1024^2 + graph_bytes
     }
@@ -751,7 +756,8 @@ massive_tsne_cuda_buffers <- function(graph, dimensions, grid, access,
     feeders <- max(1L, length(devices))
     per_edge <- if (feeders > 1L) 36 else 12
     direct <- massive_tsne_is_direct(graph)
-    host_per_edge <- per_edge * feeders + if (direct) 8 else 0
+    legacy <- !direct && identical(graph$index_dtype, "uint64")
+    host_per_edge <- per_edge * feeders + if (direct || legacy) 8 else 0
     mapped <- if (access == "mmap") massive_tsne_graph_bytes(graph) else 0
     fixed_ram <- 64 * 1024^2 + mapped
     if (direct && access == "stream" && isTRUE(getOption(
@@ -781,7 +787,7 @@ massive_tsne_cuda_buffers <- function(graph, dimensions, grid, access,
     list(edge_capacity = capacity, peak_vram = peak_vram,
         peak_ram = fixed_ram + capacity * host_per_edge,
         host_cache_budget = if (feeders == 1L && dimensions == 2L && symmetric)
-            max(0, 0.9 * limit - fixed_ram - capacity * per_edge) else 0,
+            max(0, 0.9 * limit - fixed_ram - capacity * host_per_edge) else 0,
         device_limit = if (is.list(memory_limit)) requested,
         cache_budget = if (is.finite(requested) || direct)
             device - peak_vram else -1)

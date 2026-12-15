@@ -9,13 +9,19 @@ namespace {
 
 void validate_faissr_batch(Rcpp::List result, int rows, int k,
                            const std::string& backend,
-                           Rcpp::IntegerVector devices) {
+                           Rcpp::IntegerVector devices,
+                           double reference_rows = 0) {
   const std::string expected = backend == "cpu" ?
     "faiss_cpu_stream_exact" : backend == "metal" ?
     "faissr_native_metal_exact_file_batch" :
     devices.size() > 1 ? "faiss_gpu_flat_file_shards" :
     "faiss_gpu_flat_file_batch";
-  Rcpp::IntegerMatrix ids(result["indices"]);
+  const SEXP ids = result["indices"];
+  const SEXP shape = Rf_getAttrib(ids, R_DimSymbol);
+  const bool wide_ids = backend == "cpu" && reference_rows > INT_MAX;
+  const bool identifiers_match = TYPEOF(ids) == (wide_ids ? REALSXP : INTSXP) &&
+    TYPEOF(shape) == INTSXP && Rf_length(shape) == 2 &&
+    INTEGER(shape)[0] == rows && INTEGER(shape)[1] == k;
   Rcpp::NumericMatrix distances(result["distances"]);
   Rcpp::IntegerVector used(result["device_ids"]);
   const bool implicit_cuda = backend == "cuda" &&
@@ -37,7 +43,7 @@ void validate_faissr_batch(Rcpp::List result, int rows, int k,
       !Rcpp::as<bool>(result["exact"]) ||
       (residency != "resident" && residency != "mixed" &&
         residency != "file-backed") ||
-      ids.nrow() != rows || ids.ncol() != k ||
+      !identifiers_match ||
       distances.nrow() != rows || distances.ncol() != k ||
       !devices_match ||
       !std::isfinite(build) || build < 0 ||
@@ -46,6 +52,13 @@ void validate_faissr_batch(Rcpp::List result, int rows, int k,
       !std::isfinite(ram) || ram < 0 ||
       !std::isfinite(vram) || vram < 0) {
     Rcpp::stop("faissR KNN batch changed shape, device, or metadata");
+  }
+  if (wide_ids && !std::all_of(REAL(ids), REAL(ids) + XLENGTH(ids),
+      [&](double id) {
+        return std::isfinite(id) && id >= 1 && id <= reference_rows &&
+          id == std::floor(id);
+      })) {
+    Rcpp::stop("faissR KNN batch returned invalid wide row identifiers");
   }
 }
 
@@ -78,9 +91,11 @@ Rcpp::List faissr_matrix_knn_batch_cpp(SEXP query, SEXP reference,
     Rcpp::wrap(method), Rcpp::wrap(reference_chunk),
     Rcpp::wrap(memory_limit), Rcpp::wrap(n_threads),
     Rcpp::wrap(exclude_self));
+  const double reference_rows = backend == "cpu" ?
+    Rcpp::as<double>(Rcpp::List(reference)["nrow"]) : 0;
   validate_faissr_batch(result, row_ids.size(), k, backend,
     backend == "cpu" ? Rcpp::IntegerVector() :
-      Rcpp::IntegerVector::create(backend == "cuda" ? -1 : 0));
+      Rcpp::IntegerVector::create(backend == "cuda" ? -1 : 0), reference_rows);
   return result;
 }
 

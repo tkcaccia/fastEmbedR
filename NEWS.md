@@ -1,5 +1,12 @@
 # fastEmbedR 0.1
 
+* Support row counts beyond the signed 32-bit limit on selected
+  file-backed routes. Keep 32-bit graph IDs where they fit, with
+  independent checked counts and offsets. Use faissR for sharded CUDA
+  CAGRA, accept prepared CUDA UMAP graphs with supplied coordinates,
+  and route eligible 2D CUDA t-SNE at k = perplexity = 30 to packed
+  graph processing. Record the stored index width and native route.
+
 * Vectorize negative forces in synchronized resident CPU UMAP on eligible
   x86-64 builds with AVX2. The graph, update order, and fixed-point
   accumulation are unchanged. Fit resources identify the kernel used.

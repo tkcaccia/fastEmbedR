@@ -2521,7 +2521,8 @@ template <typename Id>
 class ResidentTsneIds {
  public:
   ResidentTsneIds(const std::string& path, std::uint64_t rows, int threads,
-      int dims, const EmbeddingNeighborCorrections& corrections) : rows_(rows) {
+      int dims, std::uint64_t stored_width,
+      const EmbeddingNeighborCorrections& corrections) : rows_(rows) {
     const std::uint16_t order = 1;
     if (*reinterpret_cast<const unsigned char*>(&order) != 1 ||
         rows > std::numeric_limits<Id>::max() ||
@@ -2531,23 +2532,35 @@ class ResidentTsneIds {
     }
     const auto edges = static_cast<std::size_t>(rows) * kTsneCompactDegree;
     constexpr std::uint64_t block_rows = 262144;
-    if (std::filesystem::file_size(path) != edges * sizeof(Id)) {
-      Rcpp::stop("Resident compact t-SNE ID file has the wrong size.");
-    }
-    std::ifstream input(path, std::ios::binary);
     outgoing_.reset(new Id[edges]);
-    for (std::uint64_t first = 0; first < rows;) {
-      const auto count = std::min(block_rows, rows - first);
-      auto* block = outgoing_.get() + first * kTsneCompactDegree;
-      input.read(reinterpret_cast<char*>(block),
-        count * kTsneCompactDegree * sizeof(Id));
-      if (!input) Rcpp::stop("Resident compact t-SNE read was incomplete.");
-      if constexpr (std::is_same_v<Id, std::uint32_t>)
-        corrections.apply_compact_ids(block, first, count);
-      first += count;
-      Rcpp::checkUserInterrupt();
+    {
+      std::ifstream input(path, std::ios::binary);
+      std::vector<std::uint64_t> decode;
+      if (stored_width > sizeof(Id))
+        decode.resize(std::min(rows, block_rows) * kTsneCompactDegree);
+      for (std::uint64_t first = 0; first < rows;) {
+        const auto count = std::min(block_rows, rows - first);
+        const auto block_edges = count * kTsneCompactDegree;
+        auto* block = outgoing_.get() + first * kTsneCompactDegree;
+        void* read_into = decode.empty() ? static_cast<void*>(block) :
+          static_cast<void*>(decode.data());
+        input.read(static_cast<char*>(read_into), block_edges * stored_width);
+        if (!input)
+          Rcpp::stop("Resident compact t-SNE read was incomplete.");
+        if (!decode.empty()) {
+          for (std::uint64_t j = 0; j < block_edges; ++j) {
+            const auto id = decode[j];
+            if (!id || id > rows)
+              Rcpp::stop("Resident compact t-SNE graph has an invalid ID.");
+            block[j] = static_cast<Id>(id);
+          }
+        }
+        if constexpr (std::is_same_v<Id, std::uint32_t>)
+          corrections.apply_compact_ids(block, first, count);
+        first += count;
+        Rcpp::checkUserInterrupt();
+      }
     }
-    input.close();
     std::atomic<bool> invalid{false};
     parallel_for(rows, threads, [&](std::int64_t begin, std::int64_t end,
                                    int) {
@@ -2719,6 +2732,7 @@ List massive_tsne_optimize_impl(const std::string& offsets_path,
   Attraction resident;
   bool attraction_lookahead = false;
   const bool compact = access == "resident_ids";
+  const auto resident_id_width = tsne_compact_id_bytes(n);
   if (!compact && corrections != R_NilValue)
     Rcpp::stop("CPU t-SNE corrections require resident compact IDs.");
   const EmbeddingNeighborCorrections corrected(corrections, n,
@@ -2726,18 +2740,18 @@ List massive_tsne_optimize_impl(const std::string& offsets_path,
   if (compact) {
     const auto width = tsne_compact_file_id_bytes(
       n, std::filesystem::file_size(indices_path));
-    if (!corrected.empty() && (width != sizeof(std::uint32_t) || n > INT_MAX))
-      Rcpp::stop("CPU t-SNE corrections require signed rows and uint32 IDs.");
+    if (!corrected.empty() && n > INT_MAX)
+      Rcpp::stop("CPU t-SNE corrections require signed 32-bit rows.");
     const auto load = [&](auto id) -> Attraction {
       auto graph = std::make_shared<ResidentTsneIds<decltype(id)>>(
-        indices_path, n, threads, dims, corrected);
+        indices_path, n, threads, dims, width, corrected);
       attraction_lookahead = graph->attraction_lookahead();
       return [graph, dims, threads](const std::vector<float>& y,
                                    float exag, std::vector<float>& grad) {
         graph->attract(y, dims, exag, threads, grad);
       };
     };
-    resident = width == sizeof(std::uint64_t) ?
+    resident = resident_id_width == sizeof(std::uint64_t) ?
       load(std::uint64_t{}) : load(std::uint32_t{});
   }
   const auto graph_prepare_seconds = std::chrono::duration<double>(
@@ -2837,6 +2851,8 @@ List massive_tsne_optimize_impl(const std::string& offsets_path,
     Rcpp::Named("neighbor_corrections_applied") = !corrected.empty(),
     Rcpp::Named("resident_attraction_lookahead") = attraction_lookahead,
     Rcpp::Named("row_index_bits") = static_cast<int>(sizeof(Row) * CHAR_BIT),
+    Rcpp::Named("resident_id_index_bits") = compact ?
+      static_cast<int>(resident_id_width * CHAR_BIT) : NA_INTEGER,
     Rcpp::Named("repulsion") = dims == 2 ? "fft_grid" : "fft_grid_3d",
     Rcpp::Named("fft_grid_size") = dims == 2 ?
       tsne_fft_grid_size(n) : tsne_fft_3d_grid_size(n),
@@ -2880,8 +2896,7 @@ List massive_tsne_optimize_cpp(std::string offsets_path,
       min_gain, max_step_norm, n_threads, start_iter, state_path,
       checkpoint_every, checkpoint_callback, corrections);
   };
-  if (n > INT_MAX ||
-      std::filesystem::path(indices_path).extension() == ".u64") {
+  if (n > INT_MAX) {
     return run(static_cast<std::int64_t>(n));
   }
   return run(static_cast<int>(n));

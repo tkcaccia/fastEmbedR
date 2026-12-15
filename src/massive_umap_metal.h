@@ -32,22 +32,30 @@ struct FastembedrUmapCompactResult {
   std::uint32_t epochs_dispatched = 0;
   std::uint64_t cached_edges = 0;
   std::uint64_t spill_bytes = 0;
+  std::uint64_t csr_tail_edges = 0;
 };
 
 using FastembedrUmapCompactAppend = std::function<void(
   const FastembedrUmapCompactEdge*, std::size_t)>;
+using FastembedrUmapCompactFill = std::function<void(
+  std::uint64_t, const FastembedrUmapCompactAppend&)>;
+using FastembedrUmapCompactTail = std::function<void(
+  const FastembedrUmapCompactAppend&)>;
 
 FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
     int n, int epochs, int negatives, double learning_rate,
     double a, double b, double repulsion, int seed, std::uint64_t edge_bound,
     double memory_limit, const std::string& output,
-    const std::function<void(const FastembedrUmapCompactAppend&)>& fill,
+    const FastembedrUmapCompactFill& fill,
+    const FastembedrUmapCompactTail& replay_tail,
     const std::function<void(std::int32_t*)>& initialize,
     const std::function<std::uint64_t(const std::int32_t*)>& finish);
 
 using MetalUmapLayoutReader = std::function<void(
   std::uint64_t, std::uint64_t, float*)>;
 
+void fastembedr_massive_umap_metal_validate_device_layout(
+    std::uint64_t bytes);
 void* fastembedr_massive_umap_metal_create_streamed(
     const MetalUmapLayoutReader& read, std::uint64_t vertices,
     int dimensions, int block_rows, int epochs, int negatives,

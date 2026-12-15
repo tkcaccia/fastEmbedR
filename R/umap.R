@@ -380,6 +380,8 @@ umap_input_storage <- function(data, landmarks, massive, automatic,
 #'   landmarks are supplied. A file-backed graph fit needs file-backed `init`.
 #'   Build the graph with [massive_umap_fuzzy_graph()]. CUDA full-graph fits
 #'   keep the 2D or 3D coordinate layout on the selected devices.
+#'   Above the signed 32-bit row limit, file-backed CUDA uses the active
+#'   device with a supplied `init` that fits in device memory.
 #' @param init File-backed 2D or 3D initial coordinates for experimental
 #'   full-graph UMAP. A resident CPU graph fit can instead compute its
 #'   own spectral initialization in RAM.

@@ -10,9 +10,13 @@ using Rcpp::NumericVector;
 FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
     int, int, int, double, double, double, double, int, std::uint64_t,
     double, const std::string&,
-    const std::function<void(const FastembedrUmapCompactAppend&)>&,
+    const FastembedrUmapCompactFill&, const FastembedrUmapCompactTail&,
     const std::function<void(std::int32_t*)>&,
     const std::function<std::uint64_t(const std::int32_t*)>&) {
+  Rcpp::stop("Full-graph Metal UMAP requires macOS Metal.");
+}
+
+void fastembedr_massive_umap_metal_validate_device_layout(std::uint64_t) {
   Rcpp::stop("Full-graph Metal UMAP requires macOS Metal.");
 }
 

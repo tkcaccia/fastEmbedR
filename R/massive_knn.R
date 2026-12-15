@@ -63,14 +63,21 @@ massive_knn_cuda_resources <- function(resources, reference, k,
 }
 
 massive_knn_paths <- function(output, output_bytes, resume = FALSE,
-        allow_final_resume = FALSE, allow_mixed_resume = FALSE) {
+        allow_final_resume = FALSE, allow_mixed_resume = FALSE,
+        index_bytes = 4L) {
     if (!is.character(output) || length(output) != 1L ||
         is.na(output) || !nzchar(output)) {
         stop("`output` must be one file prefix.", call. = FALSE)
     }
     parent <- normalizePath(dirname(output), mustWork = TRUE)
     prefix <- file.path(parent, basename(output))
-    paths <- c(indices = paste0(prefix, ".indices.u32"),
+    index_path <- paste0(prefix, ".indices.u", 8L * index_bytes)
+    alternate <- paste0(prefix,
+        if (index_bytes == 8L) ".indices.u32" else ".indices.u64")
+    if (any(file.exists(c(alternate, paste0(alternate, ".part")))))
+        stop("KNN output with a different index width already exists.",
+            call. = FALSE)
+    paths <- c(indices = index_path,
         distances = paste0(prefix, ".distances.f32"))
     parts <- paste0(paths, ".part")
     part_exists <- file.exists(parts)
@@ -86,7 +93,8 @@ massive_knn_paths <- function(output, output_bytes, resume = FALSE,
             call. = FALSE)
     }
     written <- if (resume) sum(file.info(parts)$size[part_exists]) else 0
-    if (any(finished & file.info(paths)$size != output_bytes / 2)) {
+    expected <- output_bytes / (index_bytes + 4) * c(index_bytes, 4)
+    if (any(finished & file.info(paths)$size != expected)) {
         stop("Completed KNN file has the wrong byte count.",
             call. = FALSE)
     }
@@ -284,15 +292,18 @@ massive_knn_finish <- function(indices, distances, parts,
         close(indices)
         close(distances)
     }
-    expected <- as.double(nrow) * k * 4
+    width <- if (endsWith(paths[[1L]], ".u64")) 8 else 4
+    expected <- as.double(nrow) * k * c(width, 4)
     sizes <- file.info(parts)$size
     if (anyNA(sizes) || any(sizes != expected)) {
         observed <- paste(ifelse(is.na(sizes), "missing",
             format(sizes, scientific = FALSE, trim = TRUE)),
             collapse = ", ")
-        stop("Landmark KNN output size mismatch: expected ",
-            format(expected, scientific = FALSE, trim = TRUE),
-            " bytes per file; observed ", observed, ".",
+        formatted <- format(expected, scientific = FALSE, trim = TRUE)
+        expected <- if (width == 4) paste(formatted[1L], "bytes per file") else
+            paste(paste(formatted, collapse = ", "), "bytes")
+        stop("Landmark KNN output size mismatch: expected ", expected,
+            "; observed ", observed, ".",
             call. = FALSE)
     }
     if (!file.rename(parts[["indices"]], paths[["indices"]])) {
@@ -2211,11 +2222,18 @@ massive_full_knn_audit_reference_rows <- function(x, setup) {
     as.integer(min(setup$resources$reference_chunk_rows, rows))
 }
 
+massive_full_knn_audit_rows <- function(n, count) {
+    positions <- seq_len(count) - 0.5
+    if (n <= .Machine$integer.max)
+        return(as.integer(floor(positions * n / count) + 1))
+    floor(positions / count * n) + 1
+}
+
 massive_full_knn_audit <- function(graph, x, audit_rows, setup, rows = NULL) {
     if (audit_rows == 0L) return(graph)
-    if (is.null(rows)) rows <- as.integer(floor(
-        (seq_len(audit_rows) - 0.5) * x$nrow / audit_rows) + 1)
-    if (length(rows) != audit_rows || anyNA(rows) ||
+    if (is.null(rows)) rows <- massive_full_knn_audit_rows(x$nrow, audit_rows)
+    if (!is.numeric(rows) || length(rows) != audit_rows ||
+        any(!is.finite(rows) | rows != floor(rows)) ||
         any(rows < 1L | rows > x$nrow) || anyDuplicated(rows)) stop(
         "Full-graph audit rows are invalid.", call. = FALSE)
     identity <- if (!is.null(x$path))

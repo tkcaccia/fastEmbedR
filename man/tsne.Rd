@@ -178,11 +178,23 @@ file-backed matrix selects a full fit unless landmarks are supplied.
 A saved KNN graph with 30 neighbors per row can also be supplied directly
 with \code{perplexity = 30} and file-backed \code{Y_init} for a fresh 2D fit on
 one CUDA or Metal device. In that case, the optimizer uses only the
-neighbor IDs because the conditional weights are uniform.}
+neighbor IDs because the conditional weights are uniform.
+With more than 2,147,483,647 rows, the experimental Linux CUDA route
+needs the packed t-SNE build, one GPU, at least three CPU workers, and
+explicit RAM and VRAM limits. A saved-KNN fit retains its validated
+packed graph for reuse on retry. A full-data fit at this scale needs
+2D, \code{k = perplexity = 30} and \code{devices = NULL}. Automatic KNN
+selection uses sharded CAGRA NN-descent at this scale. With
+\code{checkpoint = TRUE}, resume reuses recorded KNN, initialization,
+and packing stages and restores the last optimizer snapshot when present.
+Sharded KNN cannot resume within its stage. An interruption during
+publication can leave partial artifacts requiring inspection before
+retry. Resume requires the same input, build, GPU and controls.
+The fit keeps the KNN and packed graph when \code{keep_knn = TRUE}.}
 
 \item{output}{New \code{.f32} path for experimental file-backed coordinates.
-A one-call full fit also writes KNN, affinity, and PCA initialization
-files beside this path and reports their stage times.}
+A one-call full fit also prepares KNN, the embedding graph, and PCA
+initialization when \code{Y_init} is omitted. It reports separate stage times.}
 
 \item{chunk_rows}{Maximum experimental query rows per batch.}
 

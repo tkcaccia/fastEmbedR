@@ -97,3 +97,34 @@ test_that("file-backed full t-SNE runs through the main API", {
         "requires `checkpoint = TRUE`")
     expect_length(events, 0L)
 })
+
+test_that("wide one-call CUDA UMAP checks storage before preparing KNN", {
+    reached <- character()
+    testthat::local_mocked_bindings(
+        full_backed_umap_request = function(data, output, n_components,
+                memory_limit, init, k, backend, workers, fit_workers,
+                seed, devices, chunk_rows, layout_storage, ...) {
+            reached <<- c(reached, layout_storage)
+            list(completed = "ready")
+        },
+        .package = "fastEmbedR")
+    fit <- function(rows, layout = "memory", devices = NULL,
+            supplied_init = TRUE) {
+        data <- structure(list(format = "f32", nrow = rows, ncol = 4L),
+            class = "fastEmbedR_massive_matrix")
+        init <- if (supplied_init) structure(
+            list(format = "f32", nrow = rows, ncol = 2L),
+            class = "fastEmbedR_massive_matrix")
+        umap(data, n_neighbors = 30L, storage = "file_backed",
+            backend = "cuda", output = "umap.f32", init = init,
+            layout_storage = layout, devices = devices)
+    }
+    expect_error(fit(3e9, "managed"), "Wide CUDA UMAP uses one device")
+    expect_error(fit(3e9, devices = 0L), "Wide CUDA UMAP uses one device")
+    expect_error(fit(3e9, supplied_init = FALSE), "requires supplied")
+    expect_length(reached, 0L)
+    expect_identical(fit(.Machine$integer.max, "managed",
+        supplied_init = FALSE), "ready")
+    expect_identical(fit(3e9 + 1), "ready")
+    expect_identical(reached, c("managed", "memory"))
+})

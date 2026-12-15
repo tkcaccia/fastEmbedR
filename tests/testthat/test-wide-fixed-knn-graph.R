@@ -88,7 +88,7 @@ test_that("CSR validation and previews use the stored index width", {
     graph$weight_method <- "tsne_compact_affinity"
     graph$symmetrized <- TRUE
     expect_error(massive_tsne_validate_graph_init(graph, NULL, "cuda"),
-        "signed 32-bit row indexing")
+        "must be a matching file-backed")
     write_fixed_graph_ids(paths[2L], c(3, 2, ids[-(1:2)]), 8L)
     expect_error(massive_csr_graph(prefix, 3L), "invalid targets")
 })
@@ -125,8 +125,12 @@ test_that("CPU t-SNE fits the same 2D and 3D layouts with wide CSR IDs", {
             memory_limit = "2GB", n.cores = 2L)
         reference <- fit(narrow, "reference")
         candidate <- fit(wide, "wide")
+        expect_equal(reference$resources$graph_bytes,
+            sum(narrow$file_identity$bytes))
+        expect_equal(candidate$resources$graph_bytes,
+            sum(wide$file_identity$bytes))
         expect_identical(reference$resources$optimizer_row_bits, 32L)
-        expect_identical(candidate$resources$optimizer_row_bits, 64L)
+        expect_identical(candidate$resources$optimizer_row_bits, 32L)
         expect_identical(candidate$graph_index$row_id_dtype, "uint64")
         expect_identical(massive_read_rows(candidate, 1L, n),
             massive_read_rows(reference, 1L, n))
@@ -161,8 +165,8 @@ test_that("public CPU UMAP preserves narrow fits with uint64 graph IDs", {
         path <- file.path(work, paste0("init-", dims, ".f32"))
         writeBin(sin(seq_len(n * dims)), path, size = 4L, endian = "little")
         init <- massive_matrix(path, n, dims)
-        expect_error(massive_umap_validate_inputs(wide, init, "cuda", 1L),
-            "Wide file-backed UMAP CSR currently requires CPU or Metal")
+        expect_null(massive_umap_plan_storage(NULL, "cuda", wide,
+            init, "managed"))
         for (update in c("sgd", "synchronized")) {
             fit <- function(graph, name) umap(graph, n_components = dims,
                 init = init, output = file.path(work,
@@ -173,7 +177,7 @@ test_that("public CPU UMAP preserves narrow fits with uint64 graph IDs", {
             old <- suppressMessages(fit(narrow, "narrow"))
             new <- suppressMessages(fit(wide, "wide"))
             expect_identical(old$resources$optimizer_row_bits, 32L)
-            expect_identical(new$resources$optimizer_row_bits, 64L)
+            expect_identical(new$resources$optimizer_row_bits, 32L)
             expect_identical(new$graph_index$row_id_dtype, "uint64")
             expect_equal(new$resources$graph_bytes - old$resources$graph_bytes,
                 8 * n)
@@ -184,7 +188,7 @@ test_that("public CPU UMAP preserves narrow fits with uint64 graph IDs", {
     }
 })
 
-test_that("bucketed UMAP construction preserves both row ID widths", {
+test_that("bucketed UMAP writes 32-bit IDs for a small graph", {
     work <- tempfile("umap-wide-builder-")
     dir.create(work)
     on.exit(unlink(work, recursive = TRUE), add = TRUE)
@@ -205,7 +209,7 @@ test_that("bucketed UMAP construction preserves both row ID widths", {
         knn <- massive_knn_graph(input, n, k)
         graph <- suppressMessages(massive_umap_fuzzy_graph(knn, output,
             sort_method = "bucketed", memory_limit = "128MB", n.cores = 2L))
-        expect_identical(graph$index_dtype, paste0("uint", width))
+        expect_identical(graph$index_dtype, "uint32")
         expect_identical(graph$row_merge, "outgoing_incoming_row_blocks")
         expect_identical(massive_fuzzy_graph(output, n)$file_identity,
             graph$file_identity)
@@ -252,7 +256,7 @@ test_that("one-call CPU UMAP preserves spectral fits across CSR widths", {
         wide <- fit(64L, dims)
         resources <- wide$pipeline$initialization$resources
         expect_identical(resources$backend_used, "native_cpu_streamed_spectral")
-        expect_identical(resources$index_dtype, "uint64")
+        expect_identical(resources$index_dtype, "uint32")
         expect_identical(resources$multiply_precision, "float64")
         expect_identical(narrow$pipeline$initialization$resources$index_dtype,
             "uint32")
@@ -269,6 +273,72 @@ test_that("one-call CPU UMAP preserves spectral fits across CSR widths", {
         expect_identical(fitted$cpu_graph_workers, 2L)
         expect_identical(readBin(parallel, "raw", n * dims * 4),
             readBin(narrow$pipeline$init$path, "raw", n * dims * 4))
+    }
+})
+
+test_that("UMAP can reuse raw fuzzy and binary starts across ID widths", {
+    work <- tempfile("umap-raw-csr-init-")
+    dir.create(work)
+    on.exit(unlink(work, recursive = TRUE), add = TRUE)
+    n <- 17L
+    k <- 3L
+    ids <- vapply(seq_len(n), function(row)
+        (row + c(-2L, 0L, 3L)) %% n + 1L, integer(k))
+    distances <- rep(c(0.25, 0.5, 2), n) + rep(seq_len(n) / n, each = k)
+    for (mode in c("fuzzy", "binary")) {
+        graphs <- lapply(c(32L, 64L), function(width) {
+            prefix <- file.path(work, paste(mode, width, sep = "-"))
+            write_fixed_graph_ids(paste0(prefix, ".indices.u", width),
+                c(ids), width / 8L)
+            writeBin(distances, paste0(prefix, ".distances.f32"),
+                size = 4L, endian = "little")
+            graph <- massive_umap_fuzzy_graph(massive_knn_graph(prefix, n, k),
+                paste0(prefix, "-graph"), memory_limit = "64MB",
+                sort_method = "bucketed", graph_mode = mode)
+            if (width == 32L) return(graph)
+            legacy <- paste0(prefix, "-legacy")
+            expect_true(all(file.copy(c(graph$offsets_path, graph$weights_path),
+                paste0(legacy, c(".offsets.u64", ".weights.f32")))))
+            edges <- massive_read_graph_edges(graph, 1L, n)
+            write_fixed_graph_ids(paste0(legacy, ".indices.u64"), edges$to, 8L)
+            result <- massive_csr_graph(legacy, n)
+            result$symmetrized <- TRUE
+            result$weight_method <- graph$weight_method
+            result
+        })
+        for (dims in 2:3) {
+            starts <- lapply(graphs, function(graph) {
+                path <- file.path(work, paste0(paste(mode, graph$index_dtype,
+                    dims, sep = "-"), ".f32"))
+                start <- umap_init(graph, output = path, n_components = dims,
+                    n.cores = 2L, seed = 19L, memory_limit = "64MB")
+                expect_identical(start$backend, "cpu")
+                expect_identical(start$graph_mode, mode)
+                expect_identical(start$resources$index_dtype, graph$index_dtype)
+                expect_identical(start$resources$cpu_graph_workers, 1L)
+                expect_false(start$spectral_compression)
+                expect_true(all(is.finite(
+                    massive_read_rows(start$layout, 1, n))))
+                start
+            })
+            bytes <- n * dims * 4
+            expect_identical(readBin(starts[[1L]]$layout$path, "raw", bytes),
+                readBin(starts[[2L]]$layout$path, "raw", bytes))
+            fitted <- umap(graphs[[2L]], init = starts[[2L]]$layout,
+                backend = "cpu", n_components = dims, storage = "file_backed",
+                memory_limit = "1GB", graph_mode = mode,
+                output = file.path(work, paste0(mode, "-fit-", dims, ".f32")))
+            expect_true(all(is.finite(massive_read_rows(fitted, 1, n))))
+        }
+        path <- file.path(work, paste0(mode, "-rejected.f32"))
+        for (backend in c("cuda", "metal")) {
+            expect_error(umap_init(graphs[[2L]], output = path,
+                backend = backend), "requires CPU")
+        }
+        other <- if (mode == "fuzzy") "binary" else "fuzzy"
+        expect_error(umap_init(graphs[[2L]], output = path, graph_mode = other),
+            "does not match")
+        expect_false(file.exists(path))
     }
 })
 
@@ -314,11 +384,25 @@ test_that("bounded CSR reads preserve wide sources and edge offsets together", {
         expect_error(massive_spectral_init_stream_cpp(offsets, indices,
             weights, row + 1, layout, 2L, 1L, 11L, 8L, 1024),
             "exceeds RAM budget")
+        identity <- massive_checkpoint_input_files_identity(
+            c(offsets, indices, weights))
+        prepared <- structure(list(storage = "wide_csr", validated = TRUE,
+            symmetrized = TRUE, weight_method = "umap_fuzzy_union",
+            n_vertices = row + 1, index_dtype = paste0("uint", 8L * width),
+            offsets_path = offsets, indices_path = indices,
+            weights_path = weights, validated_input_identity = identity),
+            class = "fastEmbedR_massive_graph")
+        expect_error(testthat::with_mocked_bindings(
+            umap_init(prepared, output = layout, n_components = 3L,
+                backend = "cpu", memory_limit = 1024, n.cores = 1L),
+            massive_disk_available_cpp = function(path) 1e15,
+            .package = "fastEmbedR"), "exceeds RAM budget")
         expect_false(file.exists(layout))
+        expect_false(file.exists(paste0(layout, ".part")))
     }
 })
 
-test_that("global fuzzy and affinity sorts preserve stored endpoint widths", {
+test_that("global fuzzy and affinity sorts write narrow IDs when possible", {
     work <- tempfile("global-graph-width-")
     dir.create(work)
     on.exit(unlink(work, recursive = TRUE), add = TRUE)
@@ -340,7 +424,7 @@ test_that("global fuzzy and affinity sorts preserve stored endpoint widths", {
             massive_tsne_affinities(knn, 2, paste0(prefix, "-affinity"),
                 memory_limit = "64MB"))
         lapply(graphs, function(graph) {
-            expect_identical(graph$index_dtype, paste0("uint", width * 8L))
+            expect_identical(graph$index_dtype, "uint32")
             expect_lte(graph$sort_resources$peak_payload_bytes,
                 graph$sort_resources$budget_bytes)
             massive_read_graph_edges(graph, 1L, n)

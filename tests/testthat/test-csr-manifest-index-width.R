@@ -1,3 +1,20 @@
+csr_manifest_widen <- function(graph, prefix, n, reload) {
+    raw_ids <- readBin(graph$indices_path, integer(), n = graph$n_edges,
+        size = 4L, endian = "little")
+    index <- paste0(prefix, ".indices.u64")
+    writeBin(as.integer(rbind(raw_ids, 0L)), index, size = 4L,
+        endian = "little")
+    stopifnot(file.remove(graph$indices_path))
+    manifest <- readRDS(graph$manifest_path)
+    manifest$index_dtype <- "uint64"
+    manifest$hashes <- unname(tools::md5sum(
+        c(graph$offsets_path, index, graph$weights_path)))
+    manifest$sort_resources <- NULL
+    manifest$peak_graph_stage_bytes <- NULL
+    saveRDS(manifest, graph$manifest_path)
+    reload(prefix, n)
+}
+
 csr_manifest_pair <- function(root, method) {
     n <- 29L
     k <- 3L
@@ -22,9 +39,13 @@ csr_manifest_pair <- function(root, method) {
             massive_tsne_affinities(x, 2, out, memory_limit = "512MB")
         }
     }
-    list(wide = build(TRUE), narrow = build(FALSE), n = n,
-        reload = if (method == "umap") massive_fuzzy_graph else
-            massive_affinity_graph)
+    reload <- if (method == "umap") massive_fuzzy_graph else
+        massive_affinity_graph
+    from_wide_ids <- build(TRUE)
+    expect_identical(readRDS(from_wide_ids$manifest_path)$index_dtype, "uint32")
+    list(wide = csr_manifest_widen(from_wide_ids,
+        file.path(root, "out-wide"), n, reload),
+        narrow = build(FALSE), n = n, reload = reload)
 }
 
 test_that("new CSR manifests bind exact endpoint width on reload", {

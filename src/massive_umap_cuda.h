@@ -77,6 +77,24 @@ extern "C" int fastembedr_massive_umap_cuda_finish_epoch(void* context);
 extern "C" int fastembedr_massive_umap_cuda_download(
     void* context, int first, int rows, float* layout);
 extern "C" void fastembedr_massive_umap_cuda_destroy(void* context);
+
+extern "C" void* fastembedr_massive_umap_cuda_wide_create(
+    std::uint64_t vertices, int dimensions, int edge_capacity,
+    int epochs, int negatives, float learning_rate, float a, float b,
+    float repulsion, float max_weight, unsigned int seed,
+    std::uint32_t index_bytes);
+extern "C" int fastembedr_massive_umap_cuda_wide_upload(
+    void* context, std::uint64_t first, int rows, const float* layout);
+// CSR endpoints are one-based file IDs; first is a zero-based layout row.
+extern "C" int fastembedr_massive_umap_cuda_wide_step(
+    void* context, std::uint64_t first, int rows, const int* row_ends,
+    const void* tails, const float* weights, int edges, int epoch,
+    float min_weight);
+extern "C" int fastembedr_massive_umap_cuda_wide_finish_epoch(void* context);
+extern "C" int fastembedr_massive_umap_cuda_wide_download(
+    void* context, std::uint64_t first, int rows, float* layout);
+extern "C" void fastembedr_massive_umap_cuda_wide_destroy(void* context);
+
 extern "C" void* fastembedr_massive_umap_multigpu_create(
     int vertices, int dimensions, int edge_capacity, int epochs,
     int negatives,
