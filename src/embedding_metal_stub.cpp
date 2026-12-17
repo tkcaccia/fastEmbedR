@@ -9,7 +9,7 @@ using Rcpp::NumericVector;
 
 FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
     int, int, int, double, double, double, double, int, std::uint64_t,
-    double, const std::string&,
+    double, double, double, const std::string&,
     const FastembedrUmapCompactFill&, const FastembedrUmapCompactTail&,
     const std::function<void(std::int32_t*)>&,
     const std::function<std::uint64_t(const std::int32_t*)>&) {

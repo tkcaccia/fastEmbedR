@@ -33,6 +33,8 @@ struct FastembedrUmapCompactResult {
   std::uint64_t cached_edges = 0;
   std::uint64_t spill_bytes = 0;
   std::uint64_t csr_tail_edges = 0;
+  std::uint64_t live_process_bytes = 0;
+  std::uint64_t buffer_budget_bytes = 0;
 };
 
 using FastembedrUmapCompactAppend = std::function<void(
@@ -45,7 +47,8 @@ using FastembedrUmapCompactTail = std::function<void(
 FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
     int n, int epochs, int negatives, double learning_rate,
     double a, double b, double repulsion, int seed, std::uint64_t edge_bound,
-    double memory_limit, const std::string& output,
+    double memory_limit, double process_limit, double host_workspace,
+    const std::string& output,
     const FastembedrUmapCompactFill& fill,
     const FastembedrUmapCompactTail& replay_tail,
     const std::function<void(std::int32_t*)>& initialize,

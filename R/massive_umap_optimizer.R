@@ -209,7 +209,8 @@ massive_umap_native_fit <- function(graph, init, plan, saved,
             learning_rate, min_dist, repulsion_strength, plan$seed,
             plan$chunk_rows, plan$edge_capacity, plan$limit,
             saved$epoch, saved$positive, saved$negative,
-            saved$every, saved$progress, layout_storage, plan$n.cores)
+            saved$every, saved$progress, layout_storage, plan$n.cores,
+            process_limit_bytes = plan$metal_process_limit)
     } else massive_umap_optimize_cpp(graph$offsets_path,
         graph$indices_path, graph$weights_path, graph$n_vertices,
         saved$start_path, saved$format, init$ncol, plan$output,
@@ -322,9 +323,6 @@ massive_umap_metal_result <- function(result, plan, built) {
         result$optimizer_work <- built[c("active_edges", "coordinates_changed",
             "epochs_dispatched", "cached_edges", "packed_scratch_bytes",
             "csr_tail_edges_per_epoch")]
-        result$resources$estimated_peak_ram_bytes <- max(
-            result$resources$estimated_peak_ram_bytes,
-            built$optimizer_workspace_estimate_bytes)
     }
     result$parameters$metal_epochs <- built$metal_epochs
     result$parameters$cpu_tail_epochs <- built$cpu_tail_epochs
@@ -333,7 +331,8 @@ massive_umap_metal_result <- function(result, plan, built) {
         built$cpu_tail_workspace_estimate_bytes
     result$resources$metal_epoch_host_layout_bytes <-
         built$metal_epoch_host_layout_bytes
-    result$resources$estimated_peak_ram_bytes <- max(
+    result$resources$estimated_peak_ram_bytes <-
+        built$optimizer_workspace_estimate_bytes %||% max(
         result$resources$estimated_peak_ram_bytes,
         (built$metal_optimizer_workspace_bound %||% plan$peak_ram_estimate) +
             max(0, built$cpu_tail_workspace_estimate_bytes))
@@ -342,7 +341,8 @@ massive_umap_metal_result <- function(result, plan, built) {
     result$parameters$metal_delta_storage <- built$metal_delta_storage
     if (is.null(built$metal_delta_storage)) result$resources$delta_ram_bytes <-
         NULL
-    result$resources <- c(result$resources,
+    result$resources <- c(result$resources, Filter(Negate(is.null), built[
+        c("metal_live_process_bytes", "metal_additional_buffer_budget_bytes")]),
         list(metal_memory_model = "unified_shared",
             metal_buffer_bytes_estimate =
                 built$metal_device_buffer_bytes_bound %||%
@@ -583,7 +583,10 @@ massive_umap_metal_workspace <- function(graph, init, staged, capacity) {
 massive_umap_plan_layout <- function(graph, init, controls,
         memory_limit, backend, layout_storage, cpu_update) {
     bytes <- graph$n_vertices * init$ncol * 4
-    limit <- massive_auto_memory_limit(memory_limit)
+    ram <- fastembedr_memory_component(memory_limit, "ram")
+    limit <- massive_auto_memory_limit(ram)
+    process_limit <- if (backend == "metal" && !identical(ram, "available"))
+        massive_memory_bytes(ram) else 0
     capacity <- if (backend == "metal") as.integer(
         max(1, min(1e6, graph$n_edges,
             max(65536, graph$max_degree)))) else NULL
@@ -602,10 +605,13 @@ massive_umap_plan_layout <- function(graph, init, controls,
         required <- workspace$total + offset_bytes
         delta <- workspace$delta
     }
-    if (!is.finite(bytes) || required > limit) stop(
+    # Native admission uses the selected 2D Metal optimizer's workspace.
+    if (!is.finite(bytes) ||
+        (required > limit && !(backend == "metal" && init$ncol == 2L))) stop(
         "UMAP layout exceeds `memory_limit`.", call. = FALSE)
     list(bytes = bytes, limit = limit, metal_capacity = capacity,
-        delta_bytes = delta, peak_ram_estimate = required)
+        delta_bytes = delta, peak_ram_estimate = required,
+        metal_process_limit = process_limit)
 }
 
 massive_umap_optimize_plan <- function(graph, init, output,
@@ -646,6 +652,7 @@ massive_umap_optimize_plan <- function(graph, init, output,
         peak_ram_estimate = layout$peak_ram_estimate,
         edge_capacity = edge_capacity, limit = layout$limit,
         device_limit = device_limit,
+        metal_process_limit = layout$metal_process_limit,
         devices = devices, gpu_identity = identity,
         n.cores = as.integer(n.cores), cpu_update = cpu_update,
         source_paths = if (spectral) paths else c(paths, init$path),

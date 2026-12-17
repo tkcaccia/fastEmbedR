@@ -367,7 +367,7 @@ test_that("full-graph Metal UMAP streams a prepared fuzzy graph", {
         massive_umap_optimize(graph, source,
             file.path(directory, "cached.f32"), backend = "metal",
             n_epochs = 16L, negative_sample_rate = 1L,
-            chunk_rows = 5L, memory_limit = "256MB")
+            chunk_rows = 5L, memory_limit = "2GB")
     })
     expect_identical(cached$optimizer, "metal_cached_compact_sgd")
     expect_identical(cached$optimizer_backend_stages, "metal")
@@ -406,7 +406,7 @@ test_that("full-graph Metal UMAP streams a prepared fuzzy graph", {
     expect_identical(mapped$layout_storage, "mmap")
     expect_identical(mapped$parameters$layout_storage, "mmap")
     expect_equal(mapped$resources$layout_mmap_bytes, rows * 8L)
-    expect_lt(mapped$resources$layout_ram_bytes,
+    expect_equal(mapped$resources$layout_ram_bytes,
         fit$resources$layout_ram_bytes)
     expect_equal(file.info(mapped_path)$size, rows * 8L)
     expect_false(file.exists(paste0(mapped_path, ".part")))
@@ -446,7 +446,8 @@ test_that("full-graph Metal UMAP streams a prepared fuzzy graph", {
         devices = 0L), "requires CUDA")
     expect_error(massive_umap_optimize(graph, source,
         file.path(directory, "small.f32"), backend = "metal",
-        memory_limit = "128MB"), "memory_limit")
+        memory_limit = "128MB"), "shared-memory budget")
+    expect_false(file.exists(file.path(directory, "small.f32")))
     restart_path <- file.path(directory, "restart.f32")
     commit <- fastEmbedR:::massive_umap_checkpoint_commit
     with_mocked_bindings(

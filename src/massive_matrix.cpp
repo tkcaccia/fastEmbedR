@@ -7412,7 +7412,8 @@ List massive_umap_metal_fit(Graph& graph, const std::string& init_path,
     int edge_capacity, double memory_limit_bytes, int start_epoch,
     std::uint64_t initial_positive, std::uint64_t initial_negative,
     int checkpoint_every, SEXP checkpoint_callback,
-    const std::string& layout_storage, int cpu_workers) {
+    const std::string& layout_storage, int cpu_workers,
+    double process_limit_bytes) {
   edge_capacity = static_cast<int>(std::min<std::uint64_t>(
     edge_capacity, std::max<std::uint64_t>(graph.edges(), 1)));
   constexpr auto endpoint_width = Graph::index_size();
@@ -7428,6 +7429,14 @@ List massive_umap_metal_fit(Graph& graph, const std::string& init_path,
     std::min(chunk_rows, 8192)) * n_components * 4;
   const auto offset_bytes = fastembedr_metal_umap_extra_csr_offset_bytes(
     graph.vertices(), chunk_rows);
+  SEXP cached_setting = Rf_GetOption1(
+    Rf_install("fastEmbedR.metal_umap_cache_graph"));
+  const bool cache_graph = Rf_isNull(cached_setting) ?
+    graph.vertices() >= 100000 :
+    Rf_isLogical(cached_setting) && Rf_xlength(cached_setting) == 1 &&
+      LOGICAL(cached_setting)[0] == TRUE;
+  const bool cached = cache_graph && n_components == 2 &&
+    checkpoint_every == 0 && start_epoch == 0 && !shape.wide_coordinates;
   const auto delta = metal_umap_delta::delta_bytes(
     graph.vertices(), edge_capacity, n_components);
   const auto labels = metal_umap_delta::label_bytes(edge_capacity);
@@ -7439,7 +7448,7 @@ List massive_umap_metal_fit(Graph& graph, const std::string& init_path,
     edge_capacity * (2.0 * endpoint_width + 16.0) + 8.0 * 65536;
   const double required = host_bytes + device_bytes;
   if (!std::isfinite(memory_limit_bytes) || memory_limit_bytes > (1ULL << 53) ||
-      required > memory_limit_bytes) {
+      memory_limit_bytes <= 0 || (!cached && required > memory_limit_bytes)) {
     Rcpp::stop("Metal UMAP layout exceeds the shared-memory budget.");
   }
   if (layout_storage == "mmap" && init_path == output + ".part") {
@@ -7459,14 +7468,6 @@ List massive_umap_metal_fit(Graph& graph, const std::string& init_path,
     Rcpp::stop("The full-graph Metal UMAP graph has no positive edges.");
   }
   const auto curve = fastembedr_umap_curve(min_dist);
-  SEXP cached_setting = Rf_GetOption1(
-    Rf_install("fastEmbedR.metal_umap_cache_graph"));
-  const bool cache_graph = Rf_isNull(cached_setting) ?
-    graph.vertices() >= 100000 :
-    Rf_isLogical(cached_setting) && Rf_xlength(cached_setting) == 1 &&
-      LOGICAL(cached_setting)[0] == TRUE;
-  const bool cached = cache_graph && n_components == 2 &&
-    checkpoint_every == 0 && start_epoch == 0 && !shape.wide_coordinates;
   if (cached) {
     const auto scan = [&](std::uint64_t first, const auto& consume) {
       massive_umap_scan(graph, chunk_rows, edge_capacity, consume, first);
@@ -7481,8 +7482,8 @@ List massive_umap_metal_fit(Graph& graph, const std::string& init_path,
       fastembedr::metal_umap_csr_fill(scan, tail, max_weight, n_epochs,
         0, nullptr, append);
     };
-    const double cache_limit = memory_limit_bytes - staging_bytes -
-      offset_bytes - 128.0 * 1024 * 1024 - edge_capacity * 32.0;
+    const double host_workspace = staging_bytes + offset_bytes +
+      edge_capacity * 32.0 + 65536.0 * 12.0;
     const auto block_rows = std::min(chunk_rows, 8192);
     const auto layout_workspace = static_cast<std::size_t>(block_rows) * 2;
     std::vector<float> block(layout_workspace);
@@ -7524,8 +7525,9 @@ List massive_umap_metal_fit(Graph& graph, const std::string& init_path,
     const auto result = fastembedr_massive_umap_metal_compact(
       static_cast<int>(graph.vertices()), n_epochs,
       negative_sample_rate, learning_rate, curve.first, curve.second,
-      repulsion_strength, seed, graph.edges(), cache_limit, output, fill,
-      replay_tail, initialize, finish);
+      repulsion_strength, seed, graph.edges(), memory_limit_bytes,
+      process_limit_bytes, host_workspace, output, fill, replay_tail,
+      initialize, finish);
     if (result.bytes > 0) {
       return List::create(
         Rcpp::Named("n_vertices") = static_cast<double>(graph.vertices()),
@@ -7543,9 +7545,12 @@ List massive_umap_metal_fit(Graph& graph, const std::string& init_path,
         Rcpp::Named("csr_tail_edges_per_epoch") =
           static_cast<double>(result.csr_tail_edges),
         Rcpp::Named("optimizer_workspace_estimate_bytes") =
-          static_cast<double>(result.bytes) +
-            layout_workspace * sizeof(float) + offset_bytes +
-            edge_capacity * 32.0 + 65536.0 * 12.0,
+          static_cast<double>(result.bytes) + host_workspace +
+            result.live_process_bytes,
+        Rcpp::Named("metal_live_process_bytes") =
+          static_cast<double>(result.live_process_bytes),
+        Rcpp::Named("metal_additional_buffer_budget_bytes") =
+          static_cast<double>(result.buffer_budget_bytes),
         Rcpp::Named("active_edges") = static_cast<double>(result.active_edges),
         Rcpp::Named("coordinates_changed") =
           static_cast<double>(result.coordinates_changed),
@@ -7737,12 +7742,14 @@ List massive_umap_optimize_metal_cpp(std::string offsets_path,
     int start_epoch = 0, double positive_done = 0,
     double negative_done = 0, int checkpoint_every = 0,
     SEXP checkpoint_callback = R_NilValue,
-    std::string layout_storage = "memory", int cpu_workers = 1) {
+    std::string layout_storage = "memory", int cpu_workers = 1,
+    double process_limit_bytes = 0) {
   require_little_endian();
   if ((n_components != 2 && n_components != 3) ||
       n_epochs < 2 || negative_sample_rate < 0 ||
       negative_sample_rate > 1000 || chunk_rows < 1 ||
       edge_capacity < 1 || start_epoch < 0 || cpu_workers < 1 ||
+      !std::isfinite(process_limit_bytes) || process_limit_bytes < 0 ||
       start_epoch > n_epochs || checkpoint_every < 0 ||
       (start_epoch > 0 && checkpoint_every == 0) ||
       (checkpoint_every > 0 && checkpoint_callback == R_NilValue) ||
@@ -7759,7 +7766,8 @@ List massive_umap_optimize_metal_cpp(std::string offsets_path,
         n_components, output, n_epochs, negative_sample_rate, learning_rate,
         min_dist, repulsion_strength, seed, chunk_rows, edge_capacity,
         memory_limit_bytes, start_epoch, initial_positive, initial_negative,
-        checkpoint_every, checkpoint_callback, layout_storage, cpu_workers);
+        checkpoint_every, checkpoint_callback, layout_storage, cpu_workers,
+        process_limit_bytes);
     });
 }
 

@@ -54,3 +54,20 @@ test_that("native Metal UMAP includes offset bytes before visiting edges", {
         fixed = TRUE)
     expect_false(file.exists(file.path(work, "fit.f32")))
 })
+
+test_that("2D Metal planning separates available RAM from the process cap", {
+    local_mocked_bindings(massive_available_ram_bytes = function() 10e9,
+        .package = "fastEmbedR")
+    graph <- list(n_vertices = 1e9, n_edges = 30e9, max_degree = 30L,
+        index_dtype = "uint32")
+    plan <- function(limit) massive_umap_plan_layout(
+        graph, list(ncol = 2L), list(chunk_rows = 8192L), limit,
+        "metal", "memory", "sgd")
+    auto <- plan("available")
+    expect_equal(auto$limit, 10e9)
+    expect_equal(auto$metal_process_limit, 0)
+    limited <- plan(12e9)
+    expect_equal(limited$limit, 10e9)
+    expect_equal(limited$metal_process_limit, 12e9)
+    expect_equal(plan(9e9)$limit, 9e9)
+})
