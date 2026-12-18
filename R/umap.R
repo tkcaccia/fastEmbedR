@@ -8,7 +8,7 @@
 #' @param data Numeric matrix/data frame, `float::float32` matrix,
 #'   [massive_matrix()] descriptor, prepared file-backed fuzzy or binary graph,
 #'   a list containing KNN `indices` and `distances`, or a validated
-#'   [massive_knn_graph()] for the compressed CUDA fit.
+#'   [massive_knn_graph()] with Euclidean distances.
 #' @param n_neighbors Number of non-self neighbors. `NULL` chooses the package
 #'   default for the data size.
 #' @param n_components Output dimensionality. The CPU backend supports positive
@@ -411,15 +411,24 @@ umap_input_storage <- function(data, landmarks, massive, automatic,
 #'   The optimizer loads one copy of each reciprocal edge and retains the
 #'   graph and coordinates in RAM under `memory_limit`. When `init` is
 #'   omitted, independent FP64 spectral initialization uses the resident
-#'   graph and one product column as scratch. The fit writes the coordinates
-#'   to a file. This route accepts exact row counts through `2^32 - 1`.
+#'   graph and one or two product columns as scratch. This prepared graph
+#'   route accepts exact row counts through `2^32 - 1`.
+#'   For a validated [massive_knn_graph()], resident CPU UMAP reads the
+#'   neighbor IDs and distances into RAM, applies any saved corrections,
+#'   and builds the fuzzy graph before spectral initialization. Use
+#'   `cpu_update = "synchronized"`, two or three dimensions, no `init`, and a
+#'   new `.f32` output. This requires 32-bit IDs, float32 Euclidean distances,
+#'   at most `2^31 - 1` rows and at most 2,048 neighbors per row. The fit
+#'   writes only the coordinates. Input loading, fuzzy graph construction
+#'   and spectral initialization have separate timings in `fit$resources`.
 #' @param target_recall Requested KNN tuning tier: `0.9`, `0.95`, or `0.99`.
 #'   `NULL` uses `options(fastEmbedR.target_recall = ...)`, then `0.99`.
 #'   Non-default tiers require resident or full file-backed input without
 #'   landmarks or supplied KNN. An exact KNN route remains exact.
 #' @param checkpoint Save file-backed workflow stages and completed batches.
-#'   Resident matrix fits cannot checkpoint or resume. Resident saved-graph
-#'   fits can save completed optimizer epochs. A one-call
+#'   Resident matrix and saved KNN fits cannot checkpoint or resume.
+#'   Resident fits from a prepared fuzzy graph can save completed optimizer
+#'   epochs. A one-call
 #'   file-backed fit records source-identified stages and uses the
 #'   restartable global graph sort, which needs more SSD space than the
 #'   default bucketed sort. The paired CUDA graph uses temporary

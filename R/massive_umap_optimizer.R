@@ -76,6 +76,9 @@ massive_umap_optimize <- function(graph, init, output,
         checkpoint_every = 10L, layout_storage = "memory",
         devices = NULL, cpu_update = "sgd", resident_graph = FALSE,
         resident_dimensions = NULL) {
+    if (identical(graph$storage, "fixed_knn")) graph <-
+        umap_resident_knn_input(graph, init, resident_dimensions, checkpoint,
+            resume, resident_graph, backend, devices, layout_storage)
     # Graph storage and index width must not change the fit schedule.
     if (missing(n_epochs) && !is.null(graph$source_k))
         n_epochs <- umap_size_defaults(graph$n_vertices,
@@ -209,6 +212,7 @@ massive_umap_validate_cuda_fit <- function(plan, graph, built, saved) {
 massive_umap_native_fit <- function(graph, init, plan, saved,
         learning_rate, min_dist, repulsion_strength, layout_storage) {
     backend <- plan$backend
+    knn <- identical(graph$storage, "fixed_knn")
     built <- if (backend == "cuda") {
         massive_umap_optimize_cuda_cpp(graph$offsets_path,
             graph$indices_path, graph$weights_path, graph$n_vertices,
@@ -233,8 +237,9 @@ massive_umap_native_fit <- function(graph, init, plan, saved,
             saved$every, saved$progress, layout_storage, plan$n.cores,
             process_limit_bytes = plan$metal_process_limit,
             reciprocal = identical(graph$storage, "reciprocal"))
-    } else massive_umap_optimize_cpp(graph$offsets_path,
-        graph$indices_path, graph$weights_path, graph$n_vertices,
+    } else massive_umap_optimize_cpp(if (knn) "" else graph$offsets_path,
+        graph$indices_path, if (knn) graph$values_path else graph$weights_path,
+        graph$n_vertices,
         saved$start_path, saved$format, init$ncol, plan$output,
         plan$n_epochs, plan$negative_sample_rate, learning_rate,
         min_dist, repulsion_strength, plan$seed,
@@ -243,7 +248,9 @@ massive_umap_native_fit <- function(graph, init, plan, saved,
         saved$progress, layout_storage, plan$n.cores,
         plan$cpu_update,
         identical(plan$parameters$graph_storage, "resident_reciprocal"),
-        identical(graph$storage, "reciprocal"))
+        identical(graph$storage, "reciprocal"),
+        resident_knn = if (knn) list(k = as.integer(graph$k),
+            corrections = embedding_graph_corrections(graph)))
     built
 }
 
@@ -301,6 +308,8 @@ massive_umap_result <- function(plan, graph, init, built, saved,
     result <- massive_umap_backend_result(result, plan, built, layout_storage)
     result$updates <- built[c("positive_updates", "negative_updates")]
     if (plan$backend == "cuda") result$updates$edge_visits <- built$edge_visits
+    if (identical(graph$storage, "fixed_knn"))
+        result <- umap_resident_knn_result(result, built, graph$k)
     result$source_identity <- plan$source_identity
     if (!is.null(saved$sidecar)) massive_umap_checkpoint_cleanup(
         plan$output, saved$sidecar)
@@ -665,7 +674,6 @@ massive_umap_optimize_plan <- function(graph, init, output,
     devices <- massive_umap_plan_storage(devices, backend,
         graph, init, layout_storage)
     identity <- if (length(devices)) massive_cuda_device_uuids(devices)
-        else NULL
     controls <- massive_umap_validate_controls(n_epochs, negative_sample_rate,
         learning_rate, min_dist, repulsion_strength, seed, chunk_rows)
     if (backend == "cuda")
@@ -675,8 +683,9 @@ massive_umap_optimize_plan <- function(graph, init, output,
     device_limit <- fastembedr_device_memory_limit(memory_limit)
     path <- massive_float_output(output, layout$bytes,
         resume = resume && layout_storage == "mmap")
-    paths <- c(graph$offsets_path, graph$indices_path, graph$weights_path)
-    source <- massive_checkpoint_validated_graph_identity(graph, paths)
+    source <- if (identical(graph$storage, "fixed_knn")) umap_pair_input(graph)
+        else massive_checkpoint_validated_graph_identity(graph,
+            c(graph$offsets_path, graph$indices_path, graph$weights_path))
     if (!spectral) source <- Map(c, source,
         massive_checkpoint_input_files_identity(init$path))
     edge_capacity <- if (backend == "cuda") {
@@ -694,7 +703,7 @@ massive_umap_optimize_plan <- function(graph, init, output,
         metal_process_limit = layout$metal_process_limit,
         devices = devices, gpu_identity = identity,
         n.cores = as.integer(n.cores), cpu_update = cpu_update,
-        source_paths = if (spectral) paths else c(paths, init$path),
+        source_paths = source$paths,
         source_identity = source, init_format = init$format,
         n_epochs = controls$n_epochs,
         negative_sample_rate = controls$negative_sample_rate,
@@ -873,6 +882,8 @@ massive_umap_validate_inputs <- function(graph, init, backend,
         "CPU UMAP needs one worker for SGD or explicit ",
         "cpu_update='synchronized'; no fallback was used.",
         call. = FALSE)
+    if (spectral && backend == "cpu" && identical(graph$storage, "fixed_knn"))
+        return(invisible(NULL))
     if (!inherits(graph, "fastEmbedR_massive_graph") ||
         !isTRUE(graph$storage %in% c("csr", "wide_csr", "reciprocal")) ||
         !isTRUE(graph$symmetrized) ||

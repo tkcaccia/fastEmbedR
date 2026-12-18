@@ -136,6 +136,17 @@ class ResidentPairsT {
 public:
     using vertex_type = Vertex;
 
+    // The resident KNN builder hands off sorted upper rows without a copy.
+    ResidentPairsT(WeightedRows&& graph, float maximum, Count peak)
+        : n(graph.offsets.size() - 1), codec(n),
+          offsets(std::move(graph.offsets)), pairs(std::move(graph.pairs)),
+          max_weight(maximum), original_edges(pairs.size() * 2),
+          preload_peak(peak) {
+        if (n < 2 || !maximum || offsets.back() != pairs.size() ||
+            n > std::numeric_limits<Id>::max() || codec.raw_split())
+            throw std::runtime_error("Invalid resident UMAP pair handoff");
+    }
+
     // The caller owns a bounded CSR reader and releases it after this call.
     template<class Visit>
     ResidentPairsT(Count rows, Count arcs, Count reader_bytes,

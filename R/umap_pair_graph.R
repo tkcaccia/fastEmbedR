@@ -119,11 +119,12 @@ umap_pair_saved <- function(data, output, dimensions, backend, seed, cores,
     dimensions <- validate_n_components(dimensions)
     mode <- match.arg(mode, c("fuzzy", "binary"))
     backend <- resolve_embedding_backend(backend)
-    if (resident || !(identical(update, "sgd") ||
+    if (resident) massive_umap_validate_resident(data, backend, update, layout)
+    if (!(identical(update, "sgd") ||
         backend == "cpu" && identical(update, "synchronized")) ||
         !umap_use_pairs(data, backend, dimensions, mode, init, devices,
             layout)) stop(
-        "Saved KNN needs file-backed fuzzy UMAP on CPU, Metal or 2D CUDA, ",
+        "Saved KNN needs fuzzy UMAP on CPU, Metal or 2D CUDA, ",
         "a spectral start and validated 32-bit Euclidean neighbors. ",
         "Otherwise supply a prepared UMAP graph.", call. = FALSE)
     massive_checkpoint_validate_controls(checkpoint, resume)
@@ -139,7 +140,28 @@ umap_pair_saved <- function(data, output, dimensions, backend, seed, cores,
         dimensions = dimensions, workers = resolve_n_cores(cores),
         seed = as.integer(seed), memory_limit = memory,
         chunk_rows = as.integer(rows))
+    if (resident) return(massive_umap_optimize(data, NULL, output,
+        seed = plan$seed, chunk_rows = plan$chunk_rows, memory_limit = memory,
+        backend = backend, n.cores = plan$workers, cpu_update = update,
+        checkpoint = checkpoint, resume = resume, resident_graph = TRUE,
+        resident_dimensions = dimensions))
     umap_pair_fit(data, output, plan, checkpoint, resume)
+}
+
+umap_resident_knn_input <- function(graph, init, dimensions, checkpoint,
+        resume, resident, backend, devices, layout) {
+    if (!resident || !umap_use_pairs(graph, backend, dimensions, "fuzzy",
+        init, devices, layout) || !identical(graph$value_dtype, "float32"))
+        stop("Resident KNN needs validated 32-bit Euclidean neighbors ",
+            "and fresh 2D or 3D spectral initialization.", call. = FALSE)
+    if (!identical(checkpoint, FALSE) || !identical(resume, FALSE)) stop(
+        "Resident KNN UMAP cannot checkpoint or resume.", call. = FALSE)
+    if (!is.null(graph$neighbor_repair$source_graph) &&
+        graph$neighbor_repair$changed_rows > 0 &&
+        is.null(graph$neighbor_corrections)) stop(
+        "Missing saved KNN corrections.", call. = FALSE)
+    graph$source_k <- graph$k
+    graph
 }
 
 umap_pair_preflight <- function(paths, prefix, resume) {
@@ -205,4 +227,23 @@ umap_pair_active_counts <- function(graph, devices, stream) {
         any(active != floor(active)) || !any(active > 0)) stop(
         "Compressed CUDA UMAP has invalid owner counts.", call. = FALSE)
     active
+}
+
+umap_resident_knn_result <- function(result, built, k) {
+    if (!identical(built$resident_input_encoding, "knn_float32")) stop(
+        "Resident UMAP did not build its graph from KNN.", call. = FALSE)
+    result$parameters$source_k <- k
+    result$parameters$graph_mode <- "fuzzy"
+    result$graph_index$offset_dtype <- "uint64"
+    result$parameters$graph_offset_dtype <- "uint64"
+    result$graph_index$edge_positions <- built$n_edges
+    result$parameters$graph_edge_positions <- built$n_edges
+    result$resources$graph_bytes <- built$resident_graph_bytes
+    fields <- c("resident_input_seconds", "resident_graph_build_seconds",
+        "resident_input_encoding")
+    result$resources <- c(result$resources, built[fields])
+    result$graph_seconds <- built$resident_graph_build_seconds
+    result$initialization <- list(seconds = built$resident_spectral_seconds,
+        backend = "cpu", method = "resident_spectral")
+    result
 }

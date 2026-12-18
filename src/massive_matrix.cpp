@@ -5112,6 +5112,7 @@ void umap_outgoing_block(Graph& graph, std::uint64_t first,
 }
 
 #include "umap_pair_build.h"
+#include "resident_umap_knn.h"
 
 template <typename Id>
 void umap_merge_bucket(GraphFile& outgoing,
@@ -7432,7 +7433,8 @@ List massive_umap_optimize_cpp(std::string offsets_path,
                                int n_threads = 1,
                                std::string cpu_update = "sgd",
                                bool resident_graph = false,
-                               bool reciprocal = false) {
+                               bool reciprocal = false,
+                               SEXP resident_knn = R_NilValue) {
   require_little_endian();
   const bool spectral = init_format == "spectral";
   if ((spectral && (!resident_graph || !init_path.empty() || start_epoch != 0)) ||
@@ -7462,7 +7464,13 @@ List massive_umap_optimize_cpp(std::string offsets_path,
       init_path == output + ".part") {
     Rcpp::stop("UMAP mapped input cannot be its output .part file.");
   }
-  if (offsets_path.empty() || indices_path.empty() || weights_path.empty())
+  const bool from_knn = !Rf_isNull(resident_knn);
+  if (from_knn && (!resident_graph || !spectral || reciprocal ||
+      !offsets_path.empty() || n_vertices > INT32_MAX || checkpoint_every ||
+      std::filesystem::path(indices_path).extension() != ".u32"))
+    Rcpp::stop("Invalid resident UMAP KNN controls.");
+  if ((!from_knn && offsets_path.empty()) || indices_path.empty() ||
+      weights_path.empty())
     Rcpp::stop("UMAP requires raw CSR offsets, indices, and weights.");
   if (reciprocal && (!std::isfinite(memory_limit_bytes) ||
       memory_limit_bytes <= 0 || n_vertices > INT32_MAX))
@@ -7490,9 +7498,24 @@ List massive_umap_optimize_cpp(std::string offsets_path,
     auto fit = [&](auto id, auto wide) {
       const auto started = Clock::now();
       using Vertex = decltype(id);
-      auto graph = massive_umap_preload_resident<Vertex, decltype(wide)::value>(
-        offsets_path, indices_path, weights_path, n_vertices, chunk_rows,
-        workspace, spectral_workspace, memory_limit_bytes, reciprocal);
+      double input_seconds = 0;
+      auto graph = [&] {
+        if constexpr (std::is_same_v<Vertex, std::uint32_t>) {
+          if (from_knn) {
+            const Rcpp::List input(resident_knn);
+            const auto k = Rcpp::as<int>(input["k"]);
+            KnnGraphSource source(indices_path, weights_path, n_vertices,
+                                  k, "stream", "distance");
+            source.set_corrections(input["corrections"]);
+            return resident_knn::build(source, n_threads, kResidentUmapReserve,
+              spectral_workspace, workspace, memory_limit_bytes, input_seconds);
+          }
+        }
+        return massive_umap_preload_resident<Vertex, decltype(wide)::value>(
+          offsets_path, indices_path, weights_path, n_vertices, chunk_rows,
+          workspace, spectral_workspace, memory_limit_bytes, reciprocal);
+      }();
+      const auto graph_seconds = elapsed_since(started) - input_seconds;
       const auto spectral_started = Clock::now();
       auto initial = spectral ? massive_umap_resident_spectral(
         graph, dimensions, block, seed, chunk_rows, n_threads,
@@ -7533,6 +7556,11 @@ List massive_umap_optimize_cpp(std::string offsets_path,
           static_cast<double>(graph.retained_bytes());
         if (!resident_graph)
           built["backend_used"] = "native_cpu_umap_reciprocal_cached";
+      }
+      if (from_knn) {
+        built["resident_input_encoding"] = "knn_float32";
+        built["resident_input_seconds"] = input_seconds;
+        built["resident_graph_build_seconds"] = graph_seconds;
       }
       built["resident_preparation_seconds"] = elapsed;
       built["resident_spectral_seconds"] = spectral_seconds;

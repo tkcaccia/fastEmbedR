@@ -147,6 +147,15 @@ inline void gather(const fs::path& path, Size first, Size last,
     Rcpp::stop("Incomplete UMAP pair bucket.");
 }
 
+inline Bits unite(Bits first, Bits second) {
+  float a, b;
+  std::memcpy(&a, &first, 4);
+  std::memcpy(&b, &second, 4);
+  a = std::min(1.0f, a + b - a * b);
+  std::memcpy(&first, &a, 4);
+  return first;
+}
+
 // Each sorted key occurs once or twice. The two orientations use precisely
 // the ordinary fuzzy union, without quantizing the resulting weight.
 inline Size collapse(std::vector<Size>& words, Size begin, Size end) {
@@ -157,11 +166,7 @@ inline Size collapse(std::vector<Size>& words, Size begin, Size end) {
     Bits bits = item & 0x7fffffff;
     if (j < end && (words[j] >> 32) == key) {
       const Bits other = words[j++] & 0x7fffffff;
-      float a, b;
-      std::memcpy(&a, &bits, 4);
-      std::memcpy(&b, &other, 4);
-      a = std::min(1.0f, a + b - a * b);
-      std::memcpy(&bits, &a, 4);
+      bits = unite(bits, other);
     }
     words[dest++] = (Size(bits) << 32) | ((key & 65535) << 16) | (key >> 16);
   }
