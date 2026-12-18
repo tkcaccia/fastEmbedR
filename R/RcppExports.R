@@ -409,8 +409,8 @@ umap_graph_csr_cpp <- function(indices, distances, col_start, n_cols, edge_budge
     .Call(`_fastEmbedR_umap_graph_csr_cpp`, indices, distances, col_start, n_cols, edge_budget, n_threads)
 }
 
-umap_graph_csr_float_cpp <- function(indices, distances, col_start, n_cols, edge_budget, n_threads, force_wide = FALSE) {
-    .Call(`_fastEmbedR_umap_graph_csr_float_cpp`, indices, distances, col_start, n_cols, edge_budget, n_threads, force_wide)
+umap_graph_csr_float_cpp <- function(indices, distances, col_start, n_cols, edge_budget, n_threads, force_wide = FALSE, pairs = FALSE) {
+    .Call(`_fastEmbedR_umap_graph_csr_float_cpp`, indices, distances, col_start, n_cols, edge_budget, n_threads, force_wide, pairs)
 }
 
 umap_graph_csr_binary_union_cpp <- function(indices, col_start, n_cols, n_threads, force_wide = FALSE) {
@@ -425,8 +425,8 @@ umap_cuda_diffusion_init_csr_cpp <- function(offsets, neighbors, weights, spectr
     .Call(`_fastEmbedR_umap_cuda_diffusion_init_csr_cpp`, offsets, neighbors, weights, spectral_n_iter, n_threads, seed)
 }
 
-fast_knn_umap_csr_init_cpp <- function(offsets, neighbors, weights, init_embedding, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, n_threads, seed, verbose) {
-    .Call(`_fastEmbedR_fast_knn_umap_csr_init_cpp`, offsets, neighbors, weights, init_embedding, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, n_threads, seed, verbose)
+fast_knn_umap_csr_init_cpp <- function(offsets, neighbors, weights, init_embedding, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, n_threads, seed, verbose, pairs = FALSE) {
+    .Call(`_fastEmbedR_fast_knn_umap_csr_init_cpp`, offsets, neighbors, weights, init_embedding, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, n_threads, seed, verbose, pairs)
 }
 
 fast_knn_umap_csr_clean_atomic_cpp <- function(offsets, neighbors, weights, init_embedding, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, n_threads, seed, decay_mode, verbose, start_epoch = 0L, total_epochs = -1L) {
@@ -441,8 +441,8 @@ knn_umap_refine_rows_cpp <- function(indices, distances, row_ids, init_embedding
     .Call(`_fastEmbedR_knn_umap_refine_rows_cpp`, indices, distances, row_ids, init_embedding, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, n_threads, seed, verbose)
 }
 
-fast_knn_umap_csr_cpp <- function(offsets, neighbors, weights, n_components, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, spectral_n_iter, n_threads, init_scale, seed, verbose) {
-    .Call(`_fastEmbedR_fast_knn_umap_csr_cpp`, offsets, neighbors, weights, n_components, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, spectral_n_iter, n_threads, init_scale, seed, verbose)
+fast_knn_umap_csr_cpp <- function(offsets, neighbors, weights, n_components, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, spectral_n_iter, n_threads, init_scale, seed, verbose, pairs = FALSE) {
+    .Call(`_fastEmbedR_fast_knn_umap_csr_cpp`, offsets, neighbors, weights, n_components, n_epochs, min_dist, negative_sample_rate, learning_rate, repulsion_strength, spectral_n_iter, n_threads, init_scale, seed, verbose, pairs)
 }
 
 fast_knn_umap_csr_wide_diffusion_cpp <- function(offsets, neighbors, weights, n_iterations, n_threads, seed, init_scale = NA_real_, n_components = 2L) {
@@ -633,12 +633,12 @@ massive_read_contracted_cpp <- function(path, n_vertices, n_edges) {
     .Call(`_fastEmbedR_massive_read_contracted_cpp`, path, n_vertices, n_edges)
 }
 
-massive_umap_optimize_cpp <- function(offsets_path, indices_path, weights_path, n_vertices, init_path, init_format, dimensions, output, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, chunk_rows, memory_limit_bytes, start_epoch = 0L, positive_done = 0, negative_done = 0, checkpoint_every = 0L, checkpoint_callback = NULL, layout_storage = "memory", n_threads = 1L, cpu_update = "sgd", resident_graph = FALSE) {
-    .Call(`_fastEmbedR_massive_umap_optimize_cpp`, offsets_path, indices_path, weights_path, n_vertices, init_path, init_format, dimensions, output, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, chunk_rows, memory_limit_bytes, start_epoch, positive_done, negative_done, checkpoint_every, checkpoint_callback, layout_storage, n_threads, cpu_update, resident_graph)
+massive_umap_optimize_cpp <- function(offsets_path, indices_path, weights_path, n_vertices, init_path, init_format, dimensions, output, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, chunk_rows, memory_limit_bytes, start_epoch = 0L, positive_done = 0, negative_done = 0, checkpoint_every = 0L, checkpoint_callback = NULL, layout_storage = "memory", n_threads = 1L, cpu_update = "sgd", resident_graph = FALSE, reciprocal = FALSE) {
+    .Call(`_fastEmbedR_massive_umap_optimize_cpp`, offsets_path, indices_path, weights_path, n_vertices, init_path, init_format, dimensions, output, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, chunk_rows, memory_limit_bytes, start_epoch, positive_done, negative_done, checkpoint_every, checkpoint_callback, layout_storage, n_threads, cpu_update, resident_graph, reciprocal)
 }
 
-massive_umap_optimize_metal_cpp <- function(offsets_path, indices_path, weights_path, n_vertices, init_path, init_format, n_components, output, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, chunk_rows, edge_capacity, memory_limit_bytes, start_epoch = 0L, positive_done = 0, negative_done = 0, checkpoint_every = 0L, checkpoint_callback = NULL, layout_storage = "memory", cpu_workers = 1L, process_limit_bytes = 0) {
-    .Call(`_fastEmbedR_massive_umap_optimize_metal_cpp`, offsets_path, indices_path, weights_path, n_vertices, init_path, init_format, n_components, output, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, chunk_rows, edge_capacity, memory_limit_bytes, start_epoch, positive_done, negative_done, checkpoint_every, checkpoint_callback, layout_storage, cpu_workers, process_limit_bytes)
+massive_umap_optimize_metal_cpp <- function(offsets_path, indices_path, weights_path, n_vertices, init_path, init_format, n_components, output, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, chunk_rows, edge_capacity, memory_limit_bytes, start_epoch = 0L, positive_done = 0, negative_done = 0, checkpoint_every = 0L, checkpoint_callback = NULL, layout_storage = "memory", cpu_workers = 1L, process_limit_bytes = 0, reciprocal = FALSE) {
+    .Call(`_fastEmbedR_massive_umap_optimize_metal_cpp`, offsets_path, indices_path, weights_path, n_vertices, init_path, init_format, n_components, output, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, chunk_rows, edge_capacity, memory_limit_bytes, start_epoch, positive_done, negative_done, checkpoint_every, checkpoint_callback, layout_storage, cpu_workers, process_limit_bytes, reciprocal)
 }
 
 massive_nccl_available_cpp <- function() {

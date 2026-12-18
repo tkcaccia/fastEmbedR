@@ -15,15 +15,18 @@ __global__ void umap_random_init_3d(float* values, int n,
 
 __global__ void umap_diffuse_init_3d(
     const int* neighbors, const float* weights,
-    const float* current, float* next, int n, int width) {
+    const float* current, float* next, int n, int width,
+    const int* offsets = nullptr) {
   int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (row >= n) return;
   float sum[3] = {0.0f, 0.0f, 0.0f};
   float weight_sum = 0.0f;
-  for (int rank = 0; rank < width; ++rank) {
-    std::size_t pos = static_cast<std::size_t>(row) * width + rank;
+  const std::size_t begin = offsets ? offsets[row] :
+    static_cast<std::size_t>(row) * width;
+  const std::size_t end = offsets ? offsets[row + 1] : begin + width;
+  for (std::size_t pos = begin; pos < end; ++pos) {
     int neighbor = neighbors[pos];
-    float weight = weights[pos];
+    float weight = weights ? weights[pos] : 1.0f;
     if (neighbor < 0 || neighbor >= n || neighbor == row ||
         weight <= 0.0f) continue;
     std::size_t base = static_cast<std::size_t>(neighbor) * 3u;
@@ -143,9 +146,8 @@ static __device__ __forceinline__ void update_umap_row_atomic_3d(
     head_coord[axis] = layout[head_base + axis];
   }
   for (int rank = lane; rank < width; rank += 32) {
-    std::size_t edge = static_cast<std::size_t>(head) * width + rank;
-    int tail = neighbors[edge];
-    float weight = weights[edge];
+    int tail = neighbors[rank];
+    float weight = weights ? weights[rank] : 1.0f;
     if (tail < 0 || tail >= p.n || tail == head || weight <= 0.0f) {
       continue;
     }
@@ -213,7 +215,7 @@ static __device__ __forceinline__ void update_umap_row_atomic_3d(
 
 __global__ void embed_epoch_row_atomic_3d_kernel(
     float* layout, const int* neighbors, const float* weights,
-    EmbedParams p, unsigned int epoch, int width) {
+    EmbedParams p, unsigned int epoch, const int* offsets) {
   int lane = static_cast<int>(threadIdx.x) & 31;
   int warp_in_block = static_cast<int>(threadIdx.x) >> 5;
   int warps_per_block = static_cast<int>(blockDim.x) >> 5;
@@ -221,9 +223,10 @@ __global__ void embed_epoch_row_atomic_3d_kernel(
     warp_in_block;
   int stride = static_cast<int>(gridDim.x) * warps_per_block;
   for (int head = first_row; head < p.n; head += stride) {
-    update_umap_row_atomic_3d(
-      layout, neighbors, weights, p, epoch, width, head, lane
-    );
+    const int begin = offsets[head];
+    update_umap_row_atomic_3d(layout, neighbors + begin,
+      weights ? weights + begin : nullptr, p, epoch,
+      offsets[head + 1] - begin, head, lane);
   }
 }
 

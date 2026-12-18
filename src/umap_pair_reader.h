@@ -23,11 +23,17 @@ class Reader {
   const Count n, arcs, tiles;
   GraphFile& payload;
   GraphFile offsets;
-  std::vector<Count> starts, base, cursor;
+  // Owners share the immutable directory. Each keeps its own file
+  // handles, cursors, row window and optional decoded interval.
+  struct Directory {
+    std::vector<Count> starts, base;
+  };
+  std::shared_ptr<Directory> index;
+  std::vector<Count> cursor;
   std::vector<Word> ids, weights;
-  Count origin = 0, limit = 0, tail = 0, saved = 0;
+  Count origin = 0, limit = 0, tail = 0, saved = 0, cache_stop = 0;
   std::unique_ptr<Word[]> cache;
-  std::unique_ptr<Count[]> packed;
+  std::shared_ptr<Count[]> packed;
   // For sparse block grids each column walk can otherwise trigger a seek
   // per small cell. Keep a bounded sequential window per earlier tile row.
   static constexpr Count ahead = 8192;
@@ -45,7 +51,7 @@ class Reader {
       return payload.read(8 * p, 8 * size);
     Count* line = lines.get() + lo * ahead;
     if (p < first[lo] || p + size > last[lo]) {
-      const auto end = starts[(lo + 1) * (2 * tiles - lo) / 2];
+      const auto end = index->starts[(lo + 1) * (2 * tiles - lo) / 2];
       const auto take = std::min(end - p, ahead);
       check(take >= size);
       std::memcpy(line, payload.read(8 * p, 8 * take), 8 * take);
@@ -60,8 +66,10 @@ class Reader {
   }
 
   void assemble(Count pos) {
-    const auto index = std::upper_bound(base.begin(), base.end(), pos);
-    const Count tile = index - base.begin() - 1;
+    const auto& base = index->base;
+    const auto& starts = index->starts;
+    const auto entry = std::upper_bound(base.begin(), base.end(), pos);
+    const Count tile = entry - base.begin() - 1;
     check(tile < tiles);
     const Count row = tile * width;
     const Count count = std::min(width, n - row);
@@ -108,10 +116,12 @@ class Reader {
   }
 
   Reader(Count rows, Count edges, const std::string& path,
-         GraphFile& pairs, GraphFile& directory, double budget)
+         GraphFile& pairs, GraphFile& directory, double budget,
+         const Reader* peer = nullptr)
       : n(rows), arcs(edges), tiles((n + width - 1) / width),
         payload(pairs), offsets(path, 8 * (n + 1), "stream"), tail(arcs) {
-    if (budget < workspace(n, arcs))
+    const auto shared = peer ? directory_bytes(n) : 0;
+    if (budget < workspace(n, arcs) - shared)
       throw std::runtime_error("UMAP pair reader exceeds RAM budget.");
     check(arcs && !(arcs % 2));
     if (ahead_bytes(n, arcs)) {
@@ -119,6 +129,18 @@ class Reader {
       first.resize(tiles);
       last.resize(tiles);
     }
+    cursor.resize(std::min(n, width));
+    if (peer) {
+      ids.resize(peer->ids.size());
+      weights.resize(ids.size());
+      check(peer->n == n && peer->arcs == arcs);
+      index = peer->index;
+      packed = peer->packed;
+      return;
+    }
+    index = std::make_shared<Directory>();
+    auto& starts = index->starts;
+    auto& base = index->base;
     starts.resize(directory_bytes(n) / 8);
     for (Count i = 0; i < starts.size();) {
       const Count k = std::min<Count>(width, starts.size() - i);
@@ -132,8 +154,10 @@ class Reader {
       base[t] = read_u64(offsets.read(8 * std::min(n, t * width), 8));
     check(!base.front() && base.back() == arcs &&
           std::is_sorted(base.begin(), base.end()));
-    cursor.resize(std::min(n, width));
-    ids.resize(std::min(arcs, window));
+    Count largest = 0;
+    for (Count t = 0; t < tiles; ++t)
+      largest = std::max(largest, base[t + 1] - base[t]);
+    ids.resize(std::min(largest, window));
     weights.resize(ids.size());
   }
 
@@ -159,6 +183,21 @@ class Reader {
       std::min<double>(arcs - first, room / 8));
     if (keep) cache.reset(new Word[2 * keep]);
     tail = saved = arcs - keep;
+    cache_stop = arcs;
+    return 8 * keep;
+  }
+
+  // Each worker revisits the same contiguous interval. Populate its
+  // private cache on the first sequential scan without a separate pass.
+  Count retain_interval(Count begin, Count end, double budget) {
+    check(begin <= end && end <= arcs && !cache && !packed);
+    if (budget < 8 || begin == end) return 0;
+    const Count keep = static_cast<Count>(
+      std::min<double>(end - begin, budget / 8));
+    check(keep <= std::numeric_limits<std::size_t>::max() / 8);
+    cache.reset(new Word[2 * keep]);
+    tail = saved = begin;
+    cache_stop = begin + keep;
     return 8 * keep;
   }
 
@@ -171,15 +210,16 @@ class Reader {
       if (!hit && (pos < origin || pos >= limit)) assemble(pos);
       Count stop = hit ? saved : limit;
       if (pos < tail) stop = std::min(stop, tail);
+      if (!hit && pos < cache_stop) stop = std::min(stop, cache_stop);
       const Count k = std::min(length, stop - pos);
       check(k != 0);
       const auto* x = hit ? cache.get() + (pos - tail) :
         ids.data() + (pos - origin);
-      const auto* w = hit ? cache.get() + (arcs - tail) + (pos - tail) :
+      const auto* w = hit ? cache.get() + (cache_stop - tail) + (pos - tail) :
         weights.data() + (pos - origin);
-      if (!hit && cache && pos == saved) {
+      if (!hit && cache && pos == saved && saved < cache_stop) {
         std::memcpy(cache.get() + (pos - tail), x, 4 * k);
-        std::memcpy(cache.get() + (arcs - tail) + (pos - tail), w, 4 * k);
+        std::memcpy(cache.get() + (cache_stop - tail) + (pos - tail), w, 4 * k);
         saved += k;
       }
       std::memcpy(id, x, 4 * k);

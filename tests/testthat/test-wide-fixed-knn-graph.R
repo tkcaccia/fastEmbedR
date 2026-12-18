@@ -254,6 +254,9 @@ test_that("one-call CPU UMAP preserves spectral fits across CSR widths", {
     for (dims in 2:3) {
         narrow <- fit(32L, dims)
         wide <- fit(64L, dims)
+        expect_identical(narrow$parameters$n_epochs, 500L)
+        expect_identical(wide$parameters$n_epochs, 500L)
+        expect_identical(wide$updates, narrow$updates)
         resources <- wide$pipeline$initialization$resources
         expect_identical(resources$backend_used, "native_cpu_streamed_spectral")
         expect_identical(resources$index_dtype, "uint32")

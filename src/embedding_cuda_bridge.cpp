@@ -411,6 +411,10 @@ NumericMatrix umap_cuda_optimize_csr_cpp(IntegerVector offsets,
   if (offsets.size() < 2) Rcpp::stop("CSR offsets must have length at least two");
   const int n = offsets.size() - 1;
   if (init.nrow() != n) Rcpp::stop("init row count must match CSR graph");
+  if (neighbors.size() > INT_MAX || offsets[0] != 0 ||
+      offsets[n] != neighbors.size()) {
+    Rcpp::stop("CUDA CSR requires complete signed 32-bit offsets");
+  }
   const int nnz = neighbors.size();
   IntegerVector heads(nnz);
   for (int row = 0; row < n; ++row) {
@@ -729,7 +733,7 @@ List umap_cuda_optimize_csr_multigpu_cpp(
   }
   const int cache_state = !reuse_csr && n_epochs > 1 ?
     fastembedr_massive_umap_multigpu_cache_begin(
-      context.get(), rank_edges.data()) : 0;
+      context.get(), rank_edges.data(), nullptr) : 0;
   if (cache_state < 0) resident_umap_check(1);
   const bool cached = cache_state == 1;
   std::vector<std::uint64_t> cached_visits(devices.size(), 0);
@@ -824,7 +828,7 @@ List umap_cuda_optimize_csr_multigpu_cpp(
       cached ? "resident_device_shards" : "staged_batches",
     Rcpp::Named("graph_cache_bytes") = reuse_csr ?
       fastembedr_cuda_umap_wide_graph_allocated_bytes(retained.get()) :
-      cached ? static_cast<double>(nnz) * 16.0 : 0.0,
+      cached ? static_cast<double>(nnz) * kUmapCudaScheduleBytes : 0.0,
     Rcpp::Named("graph_build") = graph_resources,
     Rcpp::Named("initialization_elapsed_sec") = initialization_seconds,
     Rcpp::Named("initialization_resources") = initialization_resources,

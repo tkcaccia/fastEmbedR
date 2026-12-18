@@ -36,7 +36,9 @@ massive_umap_optimize(
 \item{output}{New \code{.f32} file for the resulting coordinates.}
 
 \item{n_epochs}{Number of optimization epochs, at least two because
-the first epoch initializes the edge-sampling schedule.}
+the first epoch initializes the edge-sampling schedule. When this
+argument is omitted, graphs with a recorded neighbor count use 500
+epochs below 10,000 rows and 200 otherwise. Other graphs use 200.}
 
 \item{negative_sample_rate}{Negative samples per positive edge.}
 

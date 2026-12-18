@@ -23,7 +23,7 @@ test_that("one-call full UMAP resumes after graph-stage failure", {
         checkpoint = TRUE, resume = resume, target_recall = 0.95)
     expect_error(testthat::with_mocked_bindings(
         run(output),
-        massive_umap_fuzzy_graph = function(...) stop(
+        umap_pair_graph = function(...) stop(
             "injected graph interruption"),
         .package = "fastEmbedR"),
         "injected graph interruption")
@@ -69,7 +69,8 @@ test_that("streamed graph spectral initialization is bounded and stable", {
     native <- fastEmbedR:::massive_spectral_init_stream_cpp
     args <- list(graph$offsets_path, graph$indices_path,
         graph$weights_path, nrow(x), file.path(work, "low.f32"),
-        2L, 10L, 11L, 64L, 1024)
+        2L, 10L, 11L, 64L, 1024, reciprocal = TRUE)
+    expect_identical(graph$storage, "reciprocal")
     expect_error(do.call(native, args), "RAM budget")
     expect_false(file.exists(args[[5L]]))
     args[[5L]] <- file.path(work, "first.f32")
@@ -116,7 +117,7 @@ test_that("one-call spectral initialization rejects a changing graph", {
         massive_spectral_init_stream_cpp = function(...) {
             weights <- list(...)[[3L]]
             Sys.setFileTime(weights, Sys.time() + 10)
-            list(backend_used = "cpu")
+            list(backend_used = "cpu", reciprocal_graph = TRUE)
         }, .package = "fastEmbedR"),
         "graph changed during spectral initialization")
 })
@@ -198,8 +199,8 @@ test_that("one-call UMAP preserves completed graph-stage timing", {
             "injected init interruption"), .package = "fastEmbedR"),
         "injected init interruption")
     state <- readRDS(sub("\\.f32$", ".pipeline.rds", output))
-    saved <- state$stages$membership$seconds +
-        state$stages$graph$seconds
+    expect_identical(state$stages$graph$object$storage, "reciprocal")
+    saved <- state$stages$graph$seconds
     expect_true(is.finite(saved) && saved > 0)
     fit <- run(resume = TRUE)
     expect_equal(unname(fit$pipeline$stage_seconds[["graph"]]),

@@ -1,4 +1,5 @@
 #include <Rcpp.h>
+#include "massive_umap_cuda.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -33,6 +34,7 @@ int fastembedr_cuda_last_tsne_graph_capture();
 int fastembedr_cuda_last_tsne_stage_times(
     double* affinity, double* optimization, double* total);
 int fastembedr_cuda_last_umap_graph_capture();
+void fastembedr_cuda_last_umap_union(int* edges, double* bytes);
 void fastembedr_cuda_last_umap_stage_times(
     double* graph, double* initialization, double* optimization);
 int fastembedr_cuda_opentsne_fft_grid_size(int n);
@@ -228,7 +230,6 @@ const int* cuda_int_device_ptr_from_external(SEXP ptr, const char* name);
 const float* cuda_float_device_ptr_from_external(SEXP ptr, const char* name);
 int fastembedr_cuda_umap_optimize_coo(const int* heads,
                                       const int* tails,
-                                      const float* weights,
                                       const float* epochs_per_sample,
                                       const float* init,
                                       int n,
@@ -1231,6 +1232,13 @@ NumericMatrix spectral_knn_init_cuda_impl(IntegerMatrix indices,
 }
 
 void set_cuda_umap_stage_timing(NumericMatrix& layout) {
+  int edges;
+  double bytes;
+  fastembedr_cuda_last_umap_union(&edges, &bytes);
+  if (edges > 0) {
+    layout.attr("cuda_union_edges") = edges;
+    layout.attr("cuda_union_bytes") = bytes;
+  }
   double graph, initialization, optimization;
   fastembedr_cuda_last_umap_stage_times(&graph, &initialization, &optimization);
   layout.attr("cuda_umap_stage_timing") = List::create(
@@ -1485,6 +1493,7 @@ NumericMatrix knn_umap_cuda_fused_gpu_impl(SEXP gpu_knn,
   result.attr("cuda_graph_capture") =
     fastembedr_cuda_last_umap_graph_capture() != 0;
   result.attr("cuda_graph_scope") = "complete_umap_epoch_loop";
+  set_cuda_umap_stage_timing(result);
   return result;
 }
 
@@ -1500,10 +1509,14 @@ NumericMatrix umap_cuda_optimize_coo_impl(IntegerVector heads,
                                           double repulsion_strength,
                                           int seed,
                                           int optimizer_mode) {
-  std::vector<float> w = cuda_copy_float_vector(weights, "COO weights");
+  if (!cuda_is_float32_s4(weights) && TYPEOF(weights) != REALSXP) {
+    Rcpp::stop("COO weights must be numeric or float::float32");
+  }
+  const auto weight_count = cuda_is_float32_s4(weights) ?
+    cuda_float32_payload_slot(weights).size() : Rf_xlength(weights);
   std::vector<float> eps = cuda_copy_float_vector(epochs_per_sample, "COO epochs_per_sample");
   if (heads.size() != tails.size() ||
-      static_cast<std::size_t>(heads.size()) != w.size() ||
+      heads.size() > INT_MAX || heads.size() != weight_count ||
       static_cast<std::size_t>(heads.size()) != eps.size()) {
     Rcpp::stop("COO heads, tails, weights, and epochs_per_sample must have the same length");
   }
@@ -1529,7 +1542,6 @@ NumericMatrix umap_cuda_optimize_coo_impl(IntegerVector heads,
   const int status = fastembedr_cuda_umap_optimize_coo(
     heads.begin(),
     tails.begin(),
-    w.data(),
     eps.data(),
     init_float.data(),
     n,
@@ -1555,6 +1567,8 @@ NumericMatrix umap_cuda_optimize_coo_impl(IntegerVector heads,
         out[static_cast<std::size_t>(i) * n_components + axis]);
     }
   }
+  result.attr("cuda_schedule_bytes") =
+    static_cast<double>(n_edges) * kUmapCudaScheduleBytes;
   return result;
 }
 

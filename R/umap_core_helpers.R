@@ -265,7 +265,8 @@ build_umap_csr_state <- function(indices,
         allow_wide = cfg$backend %in% c("cpu", "metal") &&
             n_components %in% c(2L, 3L),
         compact_cpu = cfg$backend == "cpu" && n_components %in% c(2L, 3L),
-        compact_metal = cfg$backend == "metal"
+        compact_metal = cfg$backend == "metal",
+        pair_cpu = cfg$backend == "cpu"
     )
     cfg$graph_elapsed_sec <- proc.time()[[3L]] - started
     if (is.null(init)) {
@@ -325,6 +326,7 @@ optimize_umap_gpu_csr <- function(graph, init, cfg, backend, seed) {
             as.integer(seed),
             0L
         )
+        cfg$cuda_schedule_bytes <- attr(out, "cuda_schedule_bytes")
         return(list(layout = out, cfg = cfg))
     }
 
@@ -418,7 +420,9 @@ run_umap_cuda_host_fused <- function(
     cfg$graph_prep_backend <- paste0(
         "cuda_", graph_mode, "_union_device"
     )
-    cfg$graph_storage <- "native_cuda_device_row_major"
+    cfg$graph_storage <- "native_cuda_device_csr"
+    cfg$graph_nnz <- attr(layout, "cuda_union_edges")
+    cfg$cuda_graph_bytes <- attr(layout, "cuda_union_bytes")
     cfg$gpu_transfer_policy <- "host_knn_uploaded_once"
     cfg$gpu_umap_path <- "cuda_host_knn_fused_row_warp"
     cfg$gpu_optimizer_mode <- "row_warp_atomic_tail"
@@ -484,7 +488,7 @@ run_umap_cpu_generic <- function(indices, distances, knn, cfg,
         indices, distances, as.integer(knn$col_start),
         as.integer(knn$n_neighbors), as.integer(knn$n_neighbors),
         as.integer(cfg$n_threads),
-        graph_mode = graph_mode
+        graph_mode = graph_mode, pair_cpu = n_components == 3L
     )
     cfg <- add_gpu_transfer_metadata(
         cfg, indices, distances,
@@ -493,7 +497,8 @@ run_umap_cpu_generic <- function(indices, distances, knn, cfg,
     )
     cfg$init_backend <- paste0("cpu_", graph_mode, "_csr")
     cfg$graph_prep_backend <- cfg$init_backend
-    cfg$graph_storage <- cfg$graph_prep_backend
+    cfg$graph_storage <- if (isTRUE(graph$reciprocal))
+        "cpu_fuzzy_reciprocal" else cfg$graph_prep_backend
     cfg$graph_nnz <- as.double(graph$nnz)
     cfg$graph_max_weight <- as.numeric(graph$max_weight)
     cfg$graph_cuda_like_width <- graph$cuda_like_width
@@ -508,7 +513,8 @@ run_umap_cpu_generic <- function(indices, distances, knn, cfg,
         cfg$min_dist, as.integer(cfg$negative_sample_rate),
         cfg$learning_rate, cfg$repulsion_strength,
         as.integer(cfg$spectral_n_iter), as.integer(cfg$n_threads),
-        cfg$init_scale, as.integer(seed), isTRUE(verbose)
+        cfg$init_scale, as.integer(seed), isTRUE(verbose),
+        pairs = isTRUE(graph$reciprocal)
     )
     cfg$native_optimizer_workers <- attr(layout, "native_optimizer_workers")
     layout <- finalize_embedding_layout(
@@ -539,7 +545,8 @@ configure_umap_cpu_2d <- function(state, graph_mode,
     } else {
         "cpu_fuzzy_csr"
     }
-    cfg$graph_storage <- cfg$graph_prep_backend
+    cfg$graph_storage <- if (isTRUE(state$graph$reciprocal))
+        "cpu_fuzzy_reciprocal" else cfg$graph_prep_backend
     cfg$optimizer_mode <- "csr_epoch_schedule"
     cfg$optimizer_schedule <- if (identical(graph_mode, "binary")) {
         "epochs_per_sample_binary_csr"
@@ -572,7 +579,8 @@ run_umap_cpu_2d <- function(state, seed, verbose) {
         cfg$repulsion_strength,
         as.integer(cfg$n_threads),
         as.integer(seed))
-    if (!wide) args <- c(args, list(isTRUE(verbose)))
+    if (!wide) args <- c(args, list(isTRUE(verbose),
+        pairs = isTRUE(state$graph$reciprocal)))
     layout <- do.call(optimizer, args)
     cfg$native_optimizer_workers <- attr(layout, "native_optimizer_workers")
     layout <- finalize_embedding_layout(

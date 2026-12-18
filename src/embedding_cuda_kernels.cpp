@@ -102,6 +102,8 @@ struct KnnPrepParams {
 thread_local std::string embedding_last_error;
 thread_local bool last_tsne_cuda_graph_capture = false;
 thread_local bool last_umap_cuda_graph_capture = false;
+thread_local int last_umap_union_edges = 0;
+thread_local std::size_t last_umap_union_bytes = 0;
 thread_local double last_umap_graph_seconds = 0.0;
 thread_local double last_umap_init_seconds = 0.0;
 thread_local double last_umap_optimization_seconds = 0.0;
@@ -1271,9 +1273,22 @@ __global__ void prepare_directed_knn_kernel(const int* indices,
                                             const DistanceT* distances,
                                             int* neighbors,
                                             float* weights,
-                                            KnnPrepParams p) {
+                                            KnnPrepParams p,
+                                            bool binary = false) {
   const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (row >= p.n) return;
+  if (binary) {
+    // Include the complete KNN support even if a fuzzy membership for
+    // the same pair would underflow to zero.
+    for (int j = 0; j < p.k; ++j) {
+      const auto out = static_cast<std::size_t>(row) * p.width + j;
+      const auto at = static_cast<std::size_t>(j) * p.n + row;
+      const int peer = indices[at] >= p.offset ? indices[at] - p.offset : -1;
+      neighbors[out] = peer;
+      weights[out] = peer >= 0 && peer < p.n && peer != row ? 1.0f : 0.0f;
+    }
+    return;
+  }
 
   float rho = FASTEMBEDR_CUDA_FLOAT_INF;
   for (int j = 0; j < p.k; ++j) {
@@ -1305,7 +1320,8 @@ __global__ void prepare_directed_knn_kernel(const int* indices,
 
   for (int j = 0; j < p.k; ++j) {
     const std::size_t out = static_cast<std::size_t>(row) * p.width + j;
-    int nb = indices[static_cast<std::size_t>(j) * p.n + row] - p.offset;
+    const int id = indices[static_cast<std::size_t>(j) * p.n + row];
+    const int nb = id >= p.offset ? id - p.offset : -1;
     const float d = static_cast<float>(distances[static_cast<std::size_t>(j) * p.n + row]);
     if (nb < 0 || nb >= p.n || nb == row) {
       neighbors[out] = row;
@@ -1331,7 +1347,7 @@ static __device__ __forceinline__ float reverse_directed_weight(
                                          int k) {
   for (int j = 0; j < k; ++j) {
     const std::size_t pos = static_cast<std::size_t>(row) * width + j;
-    if (neighbors[pos] == target) return weights[pos];
+    if (neighbors[pos] == target) return fmaxf(weights[pos], 0.0f);
   }
   return 0.0f;
 }
@@ -1380,7 +1396,8 @@ __global__ void add_umap_outgoing_kernel(const int* direct_neighbors,
                                          int* union_neighbors,
                                          float* union_weights,
                                          int* row_counts,
-                                         KnnPrepParams p) {
+                                         KnnPrepParams p,
+                                         const int* offsets = nullptr) {
   const int gid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   const int total = p.n * p.k;
   if (gid >= total) return;
@@ -1389,16 +1406,18 @@ __global__ void add_umap_outgoing_kernel(const int* direct_neighbors,
   const std::size_t direct_pos = static_cast<std::size_t>(row) * p.k + col;
   const int nb = direct_neighbors[direct_pos];
   const float forward = direct_weights[direct_pos];
-  if (nb < 0 || nb >= p.n || nb == row || forward <= 0.0f) return;
+  if (nb < 0 || nb >= p.n || nb == row || !(forward > 0.0f)) return;
 
-  const float reverse = reverse_directed_weight(direct_neighbors,
-    direct_weights, p.k, nb, row, p.k);
-  const float w = forward + reverse - forward * reverse;
   const int pos = atomicAdd(row_counts + row, 1);
-  if (pos < p.width) {
-    const std::size_t out = static_cast<std::size_t>(row) * p.width + pos;
+  if (offsets || pos < p.width) {
+    const std::size_t out = offsets ? offsets[row] + pos :
+      static_cast<std::size_t>(row) * p.width + pos;
     union_neighbors[out] = nb;
-    union_weights[out] = w;
+    if (union_weights) {
+      const float reverse = reverse_directed_weight(direct_neighbors,
+        direct_weights, p.k, nb, row, p.k);
+      union_weights[out] = forward + reverse - forward * reverse;
+    }
   }
 }
 
@@ -1407,7 +1426,9 @@ __global__ void add_umap_incoming_kernel(const int* direct_neighbors,
                                          int* union_neighbors,
                                          float* union_weights,
                                          int* row_counts,
-                                         KnnPrepParams p) {
+                                         KnnPrepParams p,
+                                         const int* offsets = nullptr,
+                                         const unsigned* incoming = nullptr) {
   const int gid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   const int total = p.n * p.k;
   if (gid >= total) return;
@@ -1416,15 +1437,108 @@ __global__ void add_umap_incoming_kernel(const int* direct_neighbors,
   const std::size_t direct_pos = static_cast<std::size_t>(row) * p.k + col;
   const int nb = direct_neighbors[direct_pos];
   const float w = direct_weights[direct_pos];
-  if (nb < 0 || nb >= p.n || nb == row || w <= 0.0f) return;
-  if (direct_contains(direct_neighbors, p.k, nb, row, p.k)) return;
+  if (nb < 0 || nb >= p.n || nb == row || !(w > 0.0f)) return;
+  if (incoming) {
+    if (!(incoming[gid / 32] & (1u << (gid % 32)))) return;
+  } else if (direct_contains(direct_neighbors, p.k, nb, row, p.k)) {
+    return;
+  }
 
   const int pos = atomicAdd(row_counts + nb, 1);
-  if (pos < p.width) {
-    const std::size_t out = static_cast<std::size_t>(nb) * p.width + pos;
+  if (offsets || pos < p.width) {
+    const std::size_t out = offsets ? offsets[nb] + pos :
+      static_cast<std::size_t>(nb) * p.width + pos;
     union_neighbors[out] = row;
-    union_weights[out] = w;
+    if (union_weights) union_weights[out] = w;
   }
+}
+
+// Count the same directed records that the two union kernels will emit.
+// High-degree vertices must be allowed to receive more than 2*k entries.
+__global__ void count_umap_union_rows(const int* neighbors,
+                                      const float* weights, int* counts,
+                                      unsigned* incoming, KnnPrepParams p) {
+  const int edge = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  const int total = p.n * p.k;
+  bool add_reverse = false;
+  if (edge < total) {
+    const int row = edge / p.k;
+    const int peer = neighbors[edge];
+    if (peer >= 0 && peer < p.n && peer != row && weights[edge] > 0.0f) {
+      atomicAdd(counts + row, 1);
+      // A zero reverse membership contributes no outgoing record.
+      add_reverse = !(reverse_directed_weight(neighbors, weights, p.k,
+        peer, row, p.k) > 0.0f);
+      if (add_reverse) atomicAdd(counts + peer, 1);
+    }
+  }
+  const unsigned mask = __ballot_sync(0xffffffffu, add_reverse);
+  if (edge < total && (edge % 32 == 0)) incoming[edge / 32] = mask;
+}
+
+template <typename DistanceT>
+int prepare_fused_umap_rows(const int* indices, const DistanceT* distances,
+                            int n, int k, int offset, bool binary,
+                            CudaWorkspace& graph, int* offsets,
+                            int*& neighbors, float*& weights) {
+  constexpr int threads = 256;
+  const auto directed = static_cast<std::size_t>(n) * k;
+  const int row_blocks = 1 + (n - 1) / threads;
+  const int edge_blocks = 1 + (static_cast<int>(directed) - 1) / threads;
+  const auto count_bytes = static_cast<std::size_t>(n) * sizeof(int);
+  std::size_t scan_bytes = 0;
+  int* counts = nullptr;
+  if (check_cuda(cub::DeviceScan::InclusiveSum(
+        nullptr, scan_bytes, counts, offsets + 1, n),
+        "CUB UMAP count workspace")) return 1;
+  const auto words = (directed + 31u) / 32u;
+  const auto bytes = directed * (sizeof(int) + sizeof(float)) +
+    count_bytes + scan_bytes + words * sizeof(unsigned) + 5u * 256u;
+  CudaWorkspace scratch;
+  if (check_embedding_memory_available(bytes, "CUDA UMAP directed graph") ||
+      scratch.init(bytes, "UMAP directed graph")) return 1;
+  auto* ids = scratch.alloc<int>(directed, "UMAP directed IDs");
+  auto* w = scratch.alloc<float>(directed, "UMAP memberships");
+  counts = scratch.alloc<int>(n, "UMAP row counts");
+  auto* scan = scratch.alloc<unsigned char>(scan_bytes, "UMAP offset scan");
+  auto* incoming = scratch.alloc<unsigned>(words, "UMAP incoming flags");
+  if (!ids || !w || !counts || !scan || !incoming) return 1;
+  const KnnPrepParams p{n, k, k, offset};
+  prepare_directed_knn_kernel<<<row_blocks, threads>>>(
+    indices, distances, ids, w, p, binary);
+  if (check_cuda(cudaGetLastError(), "CUDA UMAP directed graph") ||
+      check_cuda(cudaMemset(counts, 0, count_bytes), "UMAP row counts") ||
+      check_cuda(cudaMemset(offsets, 0, sizeof(int)), "UMAP first offset"))
+    return 1;
+  count_umap_union_rows<<<edge_blocks, threads>>>(ids, w, counts, incoming, p);
+  int edges = 0;
+  if (check_cuda(cudaGetLastError(), "CUDA UMAP graph count") ||
+      check_cuda(cub::DeviceScan::InclusiveSum(
+        scan, scan_bytes, counts, offsets + 1, n), "CUB UMAP offsets") ||
+      check_cuda(cudaMemcpy(&edges, offsets + n, sizeof(int),
+        cudaMemcpyDeviceToHost), "UMAP union size")) return 1;
+  if (edges < 1 || static_cast<std::size_t>(edges) > 2u * directed) {
+    set_embedding_error("Invalid CUDA UMAP union extent");
+    return 1;
+  }
+  const auto payload = static_cast<std::size_t>(edges) *
+    (binary ? sizeof(int) : sizeof(int) + sizeof(float));
+  if (check_embedding_memory_available(payload + 512u, "CUDA UMAP CSR") ||
+      graph.init(payload + 512u, "UMAP CSR")) return 1;
+  neighbors = graph.alloc<int>(edges, "UMAP union IDs");
+  weights = binary ? nullptr : graph.alloc<float>(edges, "UMAP union weights");
+  if (!neighbors || (!binary && !weights) ||
+      check_cuda(cudaMemset(counts, 0, count_bytes), "UMAP CSR cursors"))
+    return 1;
+  add_umap_outgoing_kernel<<<edge_blocks, threads>>>(
+    ids, w, neighbors, weights, counts, p, offsets);
+  if (check_cuda(cudaGetLastError(), "CUDA UMAP CSR outgoing")) return 1;
+  add_umap_incoming_kernel<<<edge_blocks, threads>>>(
+    ids, w, neighbors, weights, counts, p, offsets, incoming);
+  if (check_cuda(cudaGetLastError(), "CUDA UMAP CSR incoming")) return 1;
+  last_umap_union_edges = edges;
+  last_umap_union_bytes = payload + count_bytes + sizeof(int);
+  return 0;
 }
 
 __global__ void sort_umap_union_rows_kernel(int* neighbors,
@@ -1463,16 +1577,18 @@ __global__ void diffuse_init_kernel(const int* neighbors,
                                     const float* current,
                                     float* next,
                                     int n,
-                                    int width) {
+                                    int width, const int* offsets = nullptr) {
   const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (row >= n) return;
   float sx = 0.0f;
   float sy = 0.0f;
   float sw = 0.0f;
-  for (int j = 0; j < width; ++j) {
-    const std::size_t pos = static_cast<std::size_t>(row) * width + j;
+  const std::size_t begin = offsets ? offsets[row] :
+    static_cast<std::size_t>(row) * width;
+  const std::size_t end = offsets ? offsets[row + 1] : begin + width;
+  for (std::size_t pos = begin; pos < end; ++pos) {
     const int nb = neighbors[pos];
-    const float w = weights[pos];
+    const float w = weights ? weights[pos] : 1.0f;
     if (nb < 0 || nb >= n || nb == row || w <= 0.0f) continue;
     sx += w * current[static_cast<std::size_t>(nb) * 2u];
     sy += w * current[static_cast<std::size_t>(nb) * 2u + 1u];
@@ -2848,7 +2964,9 @@ __global__ void embed_epoch_coo_atomic_kernel(float* layout,
   }
   const int positive_samples = positive_samples_this_epoch_umap_schedule(period, epoch);
   if (positive_samples <= 0) return;
-  if constexpr (!csr) weight = weights[gid];
+  if constexpr (!csr) {
+    if (weights) weight = weights[gid];
+  }
 
   const float alpha = p.learning_rate *
     (1.0f - static_cast<float>(epoch) / fmaxf(1.0f, static_cast<float>(p.n_epochs)));
@@ -2998,7 +3116,8 @@ __global__ void embed_epoch_coo_delta_kernel(const float* layout,
   if (gid >= n_edges_capacity) return;
 
   embed_epoch_delta_edge<Dimensions>(layout, delta, heads[gid],
-    tails[gid], weights[gid], epochs_per_sample[gid], p, epoch, delta_scale);
+    tails[gid], weights ? weights[gid] : 0.0f, epochs_per_sample[gid],
+    p, epoch, delta_scale);
 }
 
 static __device__ __forceinline__ void update_umap_row_atomic(
@@ -3021,10 +3140,8 @@ static __device__ __forceinline__ void update_umap_row_atomic(
   float head_dy = 0.0f;
 
   for (int rank = lane; rank < width; rank += 32) {
-    const std::size_t edge = static_cast<std::size_t>(head) * width +
-      rank;
-    const int tail = neighbors[edge];
-    const float weight = weights[edge];
+    const int tail = neighbors[rank];
+    const float weight = weights ? weights[rank] : 1.0f;
     if (tail < 0 || tail >= p.n || tail == head || weight <= 0.0f) {
       continue;
     }
@@ -3085,7 +3202,7 @@ __global__ void embed_epoch_row_atomic_kernel(float* layout,
                                               const float* weights,
                                               EmbedParams p,
                                               unsigned int epoch,
-                                              int width) {
+                                              const int* offsets) {
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int warp_in_block = static_cast<int>(threadIdx.x) >> 5;
   const int warps_per_block = static_cast<int>(blockDim.x) >> 5;
@@ -3093,9 +3210,10 @@ __global__ void embed_epoch_row_atomic_kernel(float* layout,
     warp_in_block;
   const int row_stride = static_cast<int>(gridDim.x) * warps_per_block;
   for (int head = first_row; head < p.n; head += row_stride) {
-    update_umap_row_atomic(
-      layout, neighbors, weights, p, epoch, width, head, lane
-    );
+    const int begin = offsets[head];
+    update_umap_row_atomic(layout, neighbors + begin,
+      weights ? weights + begin : nullptr, p, epoch,
+      offsets[head + 1] - begin, head, lane);
   }
 }
 
@@ -4322,6 +4440,12 @@ extern "C" int fastembedr_cuda_last_umap_graph_capture() {
   return last_umap_cuda_graph_capture ? 1 : 0;
 }
 
+extern "C" void fastembedr_cuda_last_umap_union(
+    int* edges, double* bytes) {
+  *edges = last_umap_union_edges;
+  *bytes = static_cast<double>(last_umap_union_bytes);
+}
+
 extern "C" void fastembedr_cuda_last_umap_stage_times(
     double* graph, double* initialization, double* optimization) {
   *graph = last_umap_graph_seconds;
@@ -5355,6 +5479,12 @@ int fastembedr_cuda_umap_from_device_knn_spectral_impl(const int* d_indices_src,
     return 1;
   }
 
+  last_umap_union_bytes = 0;
+  last_umap_union_edges = 0;
+  if (static_cast<std::size_t>(n) * k > INT_MAX / 2u) {
+    set_embedding_error("CUDA UMAP requires the wide graph route");
+    return 1;
+  }
   const int objective = 0;
   const int width = std::min(256, std::max(k, 2 * k));
   const bool row_optimizer = optimizer_mode == 0;
@@ -5370,10 +5500,10 @@ int fastembedr_cuda_umap_from_device_knn_spectral_impl(const int* d_indices_src,
     graph_items * (3u * sizeof(int) + 2u * sizeof(float) +
       sizeof(unsigned char)) + sizeof(int) + cub_select_temp_bytes;
   const std::size_t required_bytes =
-    (graph_items + static_cast<std::size_t>(n) * k) *
-      (sizeof(int) + sizeof(float)) + coo_bytes +
+    (row_optimizer ? 0u : (graph_items + static_cast<std::size_t>(n) * k) *
+      (sizeof(int) + sizeof(float))) + coo_bytes +
     (optimizer_mode == 1 ? 3u : 2u) * embed_bytes +
-    static_cast<std::size_t>(n) * sizeof(int) +
+    (static_cast<std::size_t>(n) + 1u) * sizeof(int) +
     static_cast<std::size_t>(stat_blocks) * 5u * sizeof(double) +
     (n_components == 3 ? 9u : 5u) * sizeof(double) +
     32u * 256u;
@@ -5394,7 +5524,7 @@ int fastembedr_cuda_umap_from_device_knn_spectral_impl(const int* d_indices_src,
   double* d_partial = nullptr;
   double* d_stats = nullptr;
 
-  CudaWorkspace workspace;
+  CudaWorkspace workspace, compact_graph;
   auto cleanup = [&]() {};
 
   if (check_embedding_memory_available(required_bytes, "CUDA fused UMAP allocation preflight")) return 1;
@@ -5402,10 +5532,11 @@ int fastembedr_cuda_umap_from_device_knn_spectral_impl(const int* d_indices_src,
     cleanup();
     return 1;
   }
-  d_neighbors = workspace.alloc<int>(graph_items, "fused umap neighbors");
-  d_weights = workspace.alloc<float>(graph_items, "fused umap weights");
-  d_counts = workspace.alloc<int>(static_cast<std::size_t>(n), "fused umap row counts");
+  d_counts = workspace.alloc<int>(
+    static_cast<std::size_t>(n) + 1u, "fused umap row directory");
   if (!row_optimizer) {
+    d_neighbors = workspace.alloc<int>(graph_items, "fused umap neighbors");
+    d_weights = workspace.alloc<float>(graph_items, "fused umap weights");
     d_valid_flags = workspace.alloc<unsigned char>(
       graph_items, "fused umap valid flags"
     );
@@ -5444,7 +5575,7 @@ int fastembedr_cuda_umap_from_device_knn_spectral_impl(const int* d_indices_src,
      d_selected_count == nullptr || d_coo_heads == nullptr ||
      d_coo_tails == nullptr || d_coo_weights == nullptr ||
      d_coo_epochs_per_sample == nullptr);
-  if (d_neighbors == nullptr || d_weights == nullptr || d_counts == nullptr ||
+  if ((!row_optimizer && (!d_neighbors || !d_weights)) || !d_counts ||
       missing_coo || d_current == nullptr ||
       d_next == nullptr || (optimizer_mode == 1 && d_delta == nullptr) ||
       d_partial == nullptr || d_stats == nullptr) {
@@ -5452,13 +5583,18 @@ int fastembedr_cuda_umap_from_device_knn_spectral_impl(const int* d_indices_src,
     return 1;
   }
 
-  if (prepare_device_knn_graph(
+  const int* offsets = row_optimizer ? d_counts : nullptr;
+  if (row_optimizer) {
+    if (prepare_fused_umap_rows(d_indices_src, d_distances_src, n, k,
+          index_offset, binary_graph, compact_graph, d_counts,
+          d_neighbors, d_weights)) return 1;
+  } else if (prepare_device_knn_graph(
         d_indices_src, d_distances_src, d_neighbors, d_weights, d_counts,
         n, k, width, index_offset, objective, &workspace)) {
     cleanup();
     return 1;
   }
-  if (binary_graph) {
+  if (binary_graph && !row_optimizer) {
     const int total_blocks = (static_cast<int>(graph_items) + threads - 1) / threads;
     binary_graph_weights_kernel<<<total_blocks, threads>>>(d_neighbors, d_weights, n, width);
     if (check_cuda(cudaGetLastError(), "binary_graph_weights_kernel(fused umap) launch")) {
@@ -5494,11 +5630,11 @@ int fastembedr_cuda_umap_from_device_knn_spectral_impl(const int* d_indices_src,
   for (int iter = 0; iter < spectral_n_iter; ++iter) {
     if (n_components == 3) {
       umap_diffuse_init_3d<<<blocks, threads>>>(
-        d_neighbors, d_weights, d_current, d_next, n, width
+        d_neighbors, d_weights, d_current, d_next, n, width, offsets
       );
     } else {
       diffuse_init_kernel<<<blocks, threads>>>(
-        d_neighbors, d_weights, d_current, d_next, n, width
+        d_neighbors, d_weights, d_current, d_next, n, width, offsets
       );
     }
     if (check_cuda(cudaGetLastError(), "diffuse_init_kernel(fused umap) launch")) {
@@ -5626,14 +5762,14 @@ int fastembedr_cuda_umap_from_device_knn_spectral_impl(const int* d_indices_src,
           row_blocks, threads, 0, stream
         >>>(
           d_current, d_neighbors, d_weights, params,
-          static_cast<unsigned int>(epoch), width
+          static_cast<unsigned int>(epoch), offsets
         );
       } else {
         embed_epoch_row_atomic_kernel<<<
           row_blocks, threads, 0, stream
         >>>(
           d_current, d_neighbors, d_weights, params,
-          static_cast<unsigned int>(epoch), width
+          static_cast<unsigned int>(epoch), offsets
         );
       }
       if (check_launches && check_cuda(
@@ -5883,7 +6019,6 @@ extern "C" int fastembedr_cuda_umap_from_device_knn_spectral_float(const int* de
 
 extern "C" int fastembedr_cuda_umap_optimize_coo(const int* heads,
                                                   const int* tails,
-                                                  const float* weights,
                                                   const float* epochs_per_sample,
                                                   const float* init,
                                                   int n,
@@ -5899,7 +6034,7 @@ extern "C" int fastembedr_cuda_umap_optimize_coo(const int* heads,
                                                   int optimizer_mode,
                                                   float* out) {
   embedding_last_error.clear();
-  if (heads == nullptr || tails == nullptr || weights == nullptr ||
+  if (heads == nullptr || tails == nullptr ||
       epochs_per_sample == nullptr || init == nullptr || out == nullptr) {
     set_embedding_error("null host pointer");
     return 1;
@@ -5917,19 +6052,17 @@ extern "C" int fastembedr_cuda_umap_optimize_coo(const int* heads,
   const std::size_t embed_bytes =
     static_cast<std::size_t>(n) * n_components * sizeof(float);
   const std::size_t required_bytes =
-    edge_items * (2u * sizeof(int) + 2u * sizeof(float)) +
+    edge_items * kUmapCudaScheduleBytes +
     (optimizer_mode == 1 ? 2u : 1u) * embed_bytes;
 
   int* d_heads = nullptr;
   int* d_tails = nullptr;
-  float* d_weights = nullptr;
   float* d_epochs = nullptr;
   float* d_layout = nullptr;
   float* d_delta = nullptr;
   auto cleanup = [&]() {
     if (d_heads != nullptr) cudaFree(d_heads);
     if (d_tails != nullptr) cudaFree(d_tails);
-    if (d_weights != nullptr) cudaFree(d_weights);
     if (d_epochs != nullptr) cudaFree(d_epochs);
     if (d_layout != nullptr) cudaFree(d_layout);
     if (d_delta != nullptr) cudaFree(d_delta);
@@ -5938,7 +6071,6 @@ extern "C" int fastembedr_cuda_umap_optimize_coo(const int* heads,
   if (check_embedding_memory_available(required_bytes, "CUDA COO UMAP optimizer allocation preflight")) return 1;
   if (check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_heads), edge_items * sizeof(int)), "cudaMalloc(coo umap heads)") ||
       check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_tails), edge_items * sizeof(int)), "cudaMalloc(coo umap tails)") ||
-      check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_weights), edge_items * sizeof(float)), "cudaMalloc(coo umap weights)") ||
       check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_epochs), edge_items * sizeof(float)), "cudaMalloc(coo umap epochs)") ||
       check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_layout), embed_bytes), "cudaMalloc(coo umap layout)")) {
     cleanup();
@@ -5951,7 +6083,6 @@ extern "C" int fastembedr_cuda_umap_optimize_coo(const int* heads,
   }
   if (check_cuda(cudaMemcpy(d_heads, heads, edge_items * sizeof(int), cudaMemcpyHostToDevice), "cudaMemcpy(coo umap heads H2D)") ||
       check_cuda(cudaMemcpy(d_tails, tails, edge_items * sizeof(int), cudaMemcpyHostToDevice), "cudaMemcpy(coo umap tails H2D)") ||
-      check_cuda(cudaMemcpy(d_weights, weights, edge_items * sizeof(float), cudaMemcpyHostToDevice), "cudaMemcpy(coo umap weights H2D)") ||
       check_cuda(cudaMemcpy(d_epochs, epochs_per_sample, edge_items * sizeof(float), cudaMemcpyHostToDevice), "cudaMemcpy(coo umap epochs H2D)") ||
       check_cuda(cudaMemcpy(d_layout, init, embed_bytes, cudaMemcpyHostToDevice), "cudaMemcpy(coo umap init H2D)")) {
     cleanup();
@@ -5975,12 +6106,12 @@ extern "C" int fastembedr_cuda_umap_optimize_coo(const int* heads,
       }
       if (n_components == 3) {
         embed_epoch_coo_delta_kernel<3><<<edge_blocks, threads>>>(
-          d_layout, d_delta, d_heads, d_tails, d_weights, d_epochs,
+          d_layout, d_delta, d_heads, d_tails, nullptr, d_epochs,
           params, static_cast<unsigned int>(epoch), n_edges_capacity,
           1.0);
       } else {
         embed_epoch_coo_delta_kernel<2><<<edge_blocks, threads>>>(
-          d_layout, d_delta, d_heads, d_tails, d_weights, d_epochs,
+          d_layout, d_delta, d_heads, d_tails, nullptr, d_epochs,
           params, static_cast<unsigned int>(epoch), n_edges_capacity,
           1.0);
       }
@@ -6001,7 +6132,7 @@ extern "C" int fastembedr_cuda_umap_optimize_coo(const int* heads,
       }
     } else {
       embed_epoch_coo_atomic_kernel<<<edge_blocks, threads>>>(
-        d_layout, d_heads, d_tails, d_weights, d_epochs,
+        d_layout, d_heads, d_tails, nullptr, d_epochs,
         params, static_cast<unsigned int>(epoch), n_edges_capacity
       );
       if (check_cuda(cudaGetLastError(), "embed_epoch_coo_atomic_kernel(coo umap) launch")) {
@@ -6782,7 +6913,7 @@ static void* create_massive_umap_cuda(
     int epochs, int negatives,
     float learning_rate, float a, float b, float repulsion,
     float max_weight, unsigned int seed, int managed_layout,
-    float** initial_layout) {
+    float** initial_layout, bool separate_staging = false) {
   embedding_last_error.clear();
   if (vertices < 2 || (dimensions != 2 && dimensions != 3) ||
       edge_capacity < 1 || epochs < 1 ||
@@ -6813,7 +6944,7 @@ static void* create_massive_umap_cuda(
       return nullptr;
     }
   }
-  const auto device_bytes = edge_bytes +
+  const auto device_bytes = (separate_staging ? 0u : edge_bytes) +
     (managed_layout == 0 && !initial_layout ? layout_bytes : 0);
   if (check_embedding_memory_available(device_bytes,
       "massive CUDA UMAP allocation")) return nullptr;
@@ -6837,6 +6968,8 @@ static void* create_massive_umap_cuda(
   } else {
     layout_status = alloc(reinterpret_cast<void**>(&ctx->layout), layout_bytes);
   }
+  // Coordinated optimizers use their own two staging slots per rank.
+  if (separate_staging && !layout_status) return ctx;
   if (layout_status ||
       alloc(reinterpret_cast<void**>(&ctx->heads),
         static_cast<std::size_t>(edge_capacity) * sizeof(int)) ||
@@ -7415,11 +7548,6 @@ struct MassiveUmapStageSlot {
   bool submitted = false;
 };
 
-struct MassiveUmapCachedBatch {
-  std::size_t offset = 0;
-  int edges = 0;
-};
-
 struct MassiveUmapMultiCudaContext {
   int vertices = 0;
   int dimensions = 2;
@@ -7440,7 +7568,8 @@ struct MassiveUmapMultiCudaContext {
   std::vector<void*> cached_edges;
   std::vector<std::size_t> cached_capacity;
   std::vector<std::size_t> cached_used;
-  std::vector<std::vector<MassiveUmapCachedBatch>> cached_batches;
+  bool bounded_batches = false;
+  std::vector<std::vector<int>> cached_batches;
 };
 
 int massive_umap_nccl_check(ncclResult_t status, const char* where) {
@@ -7542,8 +7671,9 @@ extern "C" void* fastembedr_massive_umap_multigpu_create(
   ctx->cached_batches.resize(device_count);
   const auto layout_bytes = static_cast<std::size_t>(padded) *
     dimensions * sizeof(float);
-  const auto edge_bytes = static_cast<std::size_t>(edge_capacity) * 16u;
-  ctx->workspace_bytes = 3u * layout_bytes + 3u * edge_bytes;
+  const auto edge_bytes = static_cast<std::size_t>(edge_capacity) *
+    kUmapCudaScheduleBytes;
+  ctx->workspace_bytes = 3u * layout_bytes + 2u * edge_bytes;
   ctx->device_limit = device_limit;
   if (device_limit > 0 && ctx->workspace_bytes > device_limit) {
     fastembedr_massive_umap_multigpu_destroy(ctx);
@@ -7557,7 +7687,7 @@ extern "C" void* fastembedr_massive_umap_multigpu_create(
         check_cuda(cudaSetDevice(devices[rank]),
           "cudaSetDevice(multi-GPU UMAP)") ||
         check_embedding_memory_available((initial ? 2u : 3u) * layout_bytes +
-          3u * edge_bytes, "multi-GPU UMAP allocation")) {
+          2u * edge_bytes, "multi-GPU UMAP allocation")) {
       fastembedr_massive_umap_multigpu_destroy(ctx);
       return nullptr;
     }
@@ -7565,7 +7695,7 @@ extern "C" void* fastembedr_massive_umap_multigpu_create(
       create_massive_umap_cuda(
         static_cast<int>(padded), dimensions, edge_capacity, epochs,
         negatives, learning_rate, a, b, repulsion, max_weight,
-        seed, 0, initial));
+        seed, 0, initial, true));
     if (ctx->workers[rank] == nullptr ||
         check_cuda(cudaMalloc(
           reinterpret_cast<void**>(&ctx->deltas[rank]),
@@ -7652,7 +7782,8 @@ extern "C" int fastembedr_massive_umap_multigpu_start_epoch(
 }
 
 extern "C" int fastembedr_massive_umap_multigpu_cache_begin(
-    void* raw, const unsigned long long* rank_edges) {
+    void* raw, const unsigned long long* rank_edges,
+    const std::size_t* batch_bounds) {
   auto* ctx = static_cast<MassiveUmapMultiCudaContext*>(raw);
   if (ctx == nullptr || rank_edges == nullptr || ctx->cache_enabled) {
     set_embedding_error("invalid resident UMAP graph cache request");
@@ -7660,13 +7791,14 @@ extern "C" int fastembedr_massive_umap_multigpu_cache_begin(
   }
   constexpr std::size_t reserve = 512u * 1024u * 1024u;
   for (std::size_t rank = 0; rank < ctx->devices.size(); ++rank) {
-    if (rank_edges[rank] > SIZE_MAX / 16u) {
+    if (rank_edges[rank] > SIZE_MAX / kUmapCudaScheduleBytes) {
       set_embedding_error("resident UMAP graph cache size overflow");
       return -1;
     }
     if (check_cuda(cudaSetDevice(ctx->devices[rank]),
           "cudaSetDevice(UMAP graph cache admission)")) return -1;
-    const auto bytes = static_cast<std::size_t>(rank_edges[rank]) * 16u;
+    const auto bytes = static_cast<std::size_t>(rank_edges[rank]) *
+      kUmapCudaScheduleBytes;
     std::size_t free = 0, total = 0;
     if (check_cuda(cudaMemGetInfo(&free, &total),
           "cudaMemGetInfo(UMAP graph cache admission)")) return -1;
@@ -7678,7 +7810,10 @@ extern "C" int fastembedr_massive_umap_multigpu_cache_begin(
     }
     ctx->cached_capacity[rank] = bytes;
   }
+  ctx->bounded_batches = batch_bounds != nullptr;
   for (std::size_t rank = 0; rank < ctx->devices.size(); ++rank) {
+    if (ctx->bounded_batches)
+      ctx->cached_batches[rank].reserve(batch_bounds[rank]);
     if (ctx->cached_capacity[rank] == 0) continue;
     if (check_cuda(cudaSetDevice(ctx->devices[rank]),
           "cudaSetDevice(UMAP graph cache allocation)") ||
@@ -7697,19 +7832,18 @@ int massive_umap_multigpu_launch(MassiveUmapMultiCudaContext* ctx,
   const auto bytes = static_cast<std::size_t>(edges) * 4u;
   auto* heads = reinterpret_cast<const int*>(device);
   auto* tails = reinterpret_cast<const int*>(device + bytes);
-  auto* weights = reinterpret_cast<const float*>(device + 2u * bytes);
-  auto* periods = reinterpret_cast<const float*>(device + 3u * bytes);
+  auto* periods = reinterpret_cast<const float*>(device + 2u * bytes);
   auto* worker = ctx->workers[rank];
   if (ctx->dimensions == 3) {
     embed_epoch_coo_delta_kernel<3><<<
       (edges + 255) / 256, 256, 0, stream>>>(worker->layout,
-      ctx->deltas[rank], heads, tails, weights, periods,
+      ctx->deltas[rank], heads, tails, nullptr, periods,
       worker->params, static_cast<unsigned int>(epoch),
       edges, ctx->delta_scale);
   } else {
     embed_epoch_coo_delta_kernel<2><<<
       (edges + 255) / 256, 256, 0, stream>>>(worker->layout,
-      ctx->deltas[rank], heads, tails, weights, periods,
+      ctx->deltas[rank], heads, tails, nullptr, periods,
       worker->params, static_cast<unsigned int>(epoch),
       edges, ctx->delta_scale);
   }
@@ -7729,10 +7863,15 @@ extern "C" int fastembedr_massive_umap_multigpu_cache_replay(
   if (check_cuda(cudaSetDevice(ctx->devices[rank]),
         "cudaSetDevice(UMAP graph cache replay)")) return 1;
   const auto* base = static_cast<const char*>(ctx->cached_edges[rank]);
-  for (const auto& batch : ctx->cached_batches[rank]) {
-    if (massive_umap_multigpu_launch(ctx, rank,
-          base + batch.offset, batch.edges, epoch,
-          ctx->upload_streams[rank])) return 1;
+  std::size_t offset = 0;
+  for (int edges : ctx->cached_batches[rank]) {
+    if (massive_umap_multigpu_launch(ctx, rank, base + offset, edges,
+          epoch, ctx->upload_streams[rank])) return 1;
+    offset += kUmapCudaScheduleBytes * static_cast<std::size_t>(edges);
+  }
+  if (offset != ctx->cached_used[rank]) {
+    set_embedding_error("CUDA UMAP replay length differs from the upload");
+    return 1;
   }
   return check_cuda(cudaSetDevice(ctx->previous_device),
     "cudaSetDevice(UMAP graph cache restore)");
@@ -7782,13 +7921,13 @@ extern "C" int fastembedr_massive_umap_multigpu_step(
   auto* host = static_cast<char*>(batch.host);
   std::memcpy(host, heads, ids_bytes);
   std::memcpy(host + ids_bytes, tails, ids_bytes);
-  std::memcpy(host + 2 * ids_bytes, weights, weights_bytes);
-  std::memcpy(host + 2 * ids_bytes + weights_bytes,
-    periods, weights_bytes);
-  const auto payload_bytes = 2 * ids_bytes + 2 * weights_bytes;
+  std::memcpy(host + 2 * ids_bytes, periods, weights_bytes);
+  const auto payload_bytes = 2 * ids_bytes + weights_bytes;
   const auto offset = ctx->cached_used[rank];
   if (ctx->cache_enabled &&
-      (offset > ctx->cached_capacity[rank] ||
+      ((ctx->bounded_batches && ctx->cached_batches[rank].size() >=
+        ctx->cached_batches[rank].capacity()) ||
+       offset > ctx->cached_capacity[rank] ||
        payload_bytes > ctx->cached_capacity[rank] - offset)) {
     set_embedding_error("resident UMAP graph cache capacity exceeded");
     return 1;
@@ -7806,7 +7945,7 @@ extern "C" int fastembedr_massive_umap_multigpu_step(
       check_cuda(cudaEventRecord(batch.done, stream),
         "cudaEventRecord(UMAP batch)")) return 1;
   if (ctx->cache_enabled) {
-    ctx->cached_batches[rank].push_back({offset, edges});
+    ctx->cached_batches[rank].push_back(edges);
     ctx->cached_used[rank] += payload_bytes;
   }
   batch.submitted = true;

@@ -6,10 +6,14 @@
 #include <functional>
 #include <string>
 
+using FastembedrMetalReadPairs = std::function<void(
+  std::uint64_t, std::uint64_t, void*, void*)>;
+
 void* fastembedr_umap_spectral_metal_create(const std::string& offsets,
     const std::string& indices, const std::string& weights,
     int rows, int block, std::uint64_t edges, const double* inv_degree,
-    double device_budget);
+    double device_budget, const FastembedrMetalReadPairs& read,
+    std::uint64_t max_degree, std::uint64_t& window);
 void fastembedr_umap_spectral_metal_multiply(void* context,
     const double* input, double* result);
 std::uint64_t fastembedr_umap_spectral_metal_buffers(const void* context);
@@ -35,6 +39,7 @@ struct FastembedrUmapCompactResult {
   std::uint64_t csr_tail_edges = 0;
   std::uint64_t live_process_bytes = 0;
   std::uint64_t buffer_budget_bytes = 0;
+  bool packed_heads = false;
 };
 
 using FastembedrUmapCompactAppend = std::function<void(
@@ -47,7 +52,8 @@ using FastembedrUmapCompactTail = std::function<void(
 FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
     int n, int epochs, int negatives, double learning_rate,
     double a, double b, double repulsion, int seed, std::uint64_t edge_bound,
-    double memory_limit, double process_limit, double host_workspace,
+    bool contiguous, double memory_limit, double process_limit,
+    double host_workspace,
     const std::string& output,
     const FastembedrUmapCompactFill& fill,
     const FastembedrUmapCompactTail& replay_tail,

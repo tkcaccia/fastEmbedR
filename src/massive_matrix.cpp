@@ -1201,7 +1201,8 @@ class FixedCsrGraphSource {
                  const std::string& indices_path,
                  const std::string& weights_path,
                  double vertices, const std::string& access,
-                 bool contracted = false, double pair_budget = 0)
+                 bool contracted = false, double pair_budget = 0,
+                 const FixedCsrGraphSource* peer = nullptr)
       : vertices_(whole_number(vertices, "n_vertices")),
         index_bytes_(!pair_budget &&
           std::filesystem::path(indices_path).extension() == ".u64" ? 8 : 4),
@@ -1229,7 +1230,8 @@ class FixedCsrGraphSource {
       if (Wide || contracted || access != "stream")
         Rcpp::stop("Invalid reciprocal UMAP graph reader.");
       paired_ = std::make_unique<umap_pairs::Reader>(vertices_, edges(),
-        offsets_path, indices_, weights_, pair_budget);
+        offsets_path, indices_, weights_, pair_budget,
+        peer ? peer->paired_.get() : nullptr);
     }
   }
 
@@ -1239,6 +1241,11 @@ class FixedCsrGraphSource {
   }
   double retain_pairs(std::uint64_t first, double budget) {
     return paired_ ? paired_->retain(first, budget) : 0;
+  }
+  double retain_rows(std::uint64_t first, std::uint64_t last,
+                     double budget) {
+    if (!paired_) return 0;
+    return paired_->retain_interval(offset(first), offset(last), budget);
   }
   void read_edges(std::uint64_t pos, std::uint64_t n, void* ids,
                   void* weights) {
@@ -6775,8 +6782,7 @@ std::vector<std::uint64_t> massive_umap_worker_offsets(
 template <typename Graph>
 std::pair<std::uint64_t, std::uint64_t>
 massive_umap_synchronized_epoch(Graph& graph,
-    const std::string& offsets_path, const std::string& indices_path,
-    const std::string& weights_path, float* layout,
+    const std::vector<Graph*>& readers, float* layout,
     std::atomic<std::int64_t>* delta, std::uint64_t elements,
     int dimensions, int chunk_rows, std::uint64_t max_edges,
     int workers, int epoch, int n_epochs, int negative_rate,
@@ -6854,8 +6860,7 @@ massive_umap_synchronized_epoch(Graph& graph,
           worker_batches[worker] = local_avx_batches;
 #endif
         } else {
-          Graph source(offsets_path, indices_path, weights_path,
-                       graph.vertices(), "stream");
+          Graph& source = *readers[worker];
           auto active_edge = worker_offsets[worker];
           for (auto first = begin + 1; first <= end;) {
             const auto rows = std::min(source.bounded_rows(first,
@@ -7153,6 +7158,30 @@ List massive_umap_cpu_fit(Graph& graph, int row_bits,
   float* layout = mapped ? mapped->data() : resident.data();
   constexpr bool reciprocal =
     resident_umap::is_resident<Graph>::value;
+  std::vector<std::unique_ptr<Graph>> additional;
+  std::vector<Graph*> readers{&graph};
+  double cpu_cache = 0, cpu_reader = 0;
+  const double base = 128.0 * 1024 * 1024 + resident_bytes * 1.25 +
+    delta_bytes;
+  if constexpr (!reciprocal) {
+    if (graph.paired()) {
+      cpu_reader = graph.pair_workspace() + 1024 * 1024 +
+        8.0 * (std::min(n_vertices, static_cast<double>(chunk_rows)) + 1);
+      if (base + cpu_reader > memory_limit_bytes)
+        Rcpp::stop("UMAP pair reader and layout exceed RAM budget.");
+      n_threads = std::max(1, static_cast<int>(std::min<double>(n_threads,
+        std::floor((memory_limit_bytes - base) / cpu_reader))));
+    }
+    for (int i = 1; i < n_threads; ++i) {
+      additional.push_back(std::make_unique<Graph>(offsets_path,
+        indices_path, weights_path, n_vertices, "stream", false,
+        graph.pair_workspace(), &graph));
+      readers.push_back(additional.back().get());
+    }
+    if (graph.paired() && cpu_update == "sgd")
+      cpu_cache = graph.retain_rows(0, graph.vertices(),
+        memory_limit_bytes - base - cpu_reader);
+  }
   float max_weight = 0.0f;
   if constexpr (reciprocal) max_weight = graph.maximum();
   else massive_umap_scan(graph, chunk_rows, max_edges,
@@ -7194,8 +7223,19 @@ List massive_umap_cpu_fit(Graph& graph, int row_bits,
       Rcpp::stop("Synchronized UMAP delta exceeds the fixed-point range.");
     delta.reset(new std::atomic<std::int64_t>[
       static_cast<std::size_t>(elements)]);
-    if constexpr (!reciprocal) worker_offsets = massive_umap_worker_offsets(
-      graph, n_threads, chunk_rows, max_edges, min_sample_weight);
+    if constexpr (!reciprocal) {
+      worker_offsets = massive_umap_worker_offsets(
+        graph, n_threads, chunk_rows, max_edges, min_sample_weight);
+      if (graph.paired()) {
+        const auto room = memory_limit_bytes - base - n_threads * cpu_reader;
+        for (int i = 0; i < n_threads; ++i) {
+          cpu_cache += readers[i]->retain_rows(
+            graph.vertices() * i / n_threads,
+            graph.vertices() * (i + 1) / n_threads,
+            (room - cpu_cache) / (n_threads - i));
+        }
+      }
+    }
   }
   std::uint64_t positive_updates = initial_positive;
   std::uint64_t negative_updates = initial_negative;
@@ -7211,8 +7251,7 @@ List massive_umap_cpu_fit(Graph& graph, int row_bits,
     std::pair<std::uint64_t, std::uint64_t> counts;
     if (cpu_update == "synchronized") {
       counts = massive_umap_synchronized_epoch(graph,
-        offsets_path, indices_path, weights_path, layout,
-        delta.get(), elements, dimensions, chunk_rows,
+        readers, layout, delta.get(), elements, dimensions, chunk_rows,
         max_edges, n_threads, epoch, n_epochs,
         negative_sample_rate, learning_rate, curve.first,
         curve.second, repulsion_strength, seed, max_weight,
@@ -7270,6 +7309,14 @@ List massive_umap_cpu_fit(Graph& graph, int row_bits,
       static_cast<double>(positive_updates),
     Rcpp::Named("negative_updates") =
        static_cast<double>(negative_updates));
+  if (cpu_reader > 0) {
+    built["backend_used"] = "native_cpu_umap_reciprocal_stream";
+    built["cpu_graph_workers"] = n_threads;
+    built["cpu_graph_cache_bytes"] = cpu_cache;
+    built["estimated_peak_ram_bytes"] = base + n_threads * cpu_reader +
+      cpu_cache;
+    built["reciprocal_graph"] = true;
+  }
   if constexpr (reciprocal) {
     built["synchronized_negative_force"] = avx_batches > 0 ? "avx2" : "scalar";
     built["synchronized_avx2_negative_batches"] =
@@ -7303,11 +7350,14 @@ resident_umap::ResidentPairsT<Vertex> massive_umap_preload_resident(
     const std::string& offsets, const std::string& indices,
     const std::string& weights, double vertices, int chunk_rows,
     std::uint64_t workspace, std::uint64_t spectral_workspace,
-    double memory_limit) {
+    double memory_limit, bool reciprocal) {
   using Graph = FixedCsrGraphSource<Vertex, Wide>;
-  Graph source(offsets, indices, weights, vertices, "stream");
+  Graph source(offsets, indices, weights, vertices, "stream", false,
+               reciprocal ? memory_limit : 0);
   const auto block = static_cast<std::uint64_t>(std::min(chunk_rows, 8192));
-  const auto reader = (block + 1) * 8 + 65536 * (source.stored_index_size() + 4);
+  const auto reader = (block + 1) * 8 +
+    65536 * (source.stored_index_size() + 4) +
+    static_cast<std::uint64_t>(source.pair_workspace());
   return resident_umap::ResidentPairsT<Vertex>(
     source.vertices(), source.edges(), reader + kResidentUmapReserve,
     workspace, spectral_workspace, memory_limit, [&](auto consume) {
@@ -7321,6 +7371,42 @@ resident_umap::ResidentPairsT<Vertex> massive_umap_preload_resident(
         Rcpp::checkUserInterrupt();
       }
     });
+}
+
+// Use the actual row degrees to bound any reverse-rank overflow records.
+// The active lower neighbors of a vertex are a subset of its full row.
+// Every positive fuzzy weight through one fits in 30 bits, so this bound
+// also holds for any tighter range selected by the epoch schedule.
+bool can_cache_cpu_pairs(const std::string& path, std::uint64_t rows,
+                         std::uint64_t arcs, double limit) {
+  if (rows < 2 || rows > INT32_MAX || !arcs || arcs % 2) return false;
+  const double minimum = kResidentUmapReserve + 2.0 * 1024 * 1024 +
+    64.0 * rows + 4.0 * arcs + umap_pairs::Reader::workspace(rows, arcs);
+  if (minimum > limit) return false;
+  if (minimum + 6.0 * arcs <= limit) return true;
+  resident_umap::PairCodec<std::uint32_t> codec(rows);
+  codec.activate(0, resident_umap::float_bits(1.0f));
+  if (codec.rank_mask() >= rows - 1) return true;
+  GraphFile offsets(path, 8 * (rows + 1), "stream");
+  double used = minimum;
+  for (std::uint64_t first = 0; first < rows;) {
+    const auto count = std::min<std::uint64_t>(rows - first, 65536);
+    const auto* raw = offsets.read(8 * first, 8 * (count + 1));
+    auto previous = read_u64(raw);
+    for (std::uint64_t i = 1; i <= count; ++i) {
+      const auto end = read_u64(raw + 8 * i);
+      if (end < previous || end > arcs)
+        Rcpp::stop("Invalid reciprocal UMAP offsets.");
+      const auto degree = end - previous;
+      if (degree > codec.rank_mask())
+        used += 12.0 * (degree - codec.rank_mask());
+      previous = end;
+    }
+    if (used > limit) return false;
+    first += count;
+    Rcpp::checkUserInterrupt();
+  }
+  return true;
 }
 
 }  // namespace
@@ -7345,7 +7431,8 @@ List massive_umap_optimize_cpp(std::string offsets_path,
                                std::string layout_storage = "memory",
                                int n_threads = 1,
                                std::string cpu_update = "sgd",
-                               bool resident_graph = false) {
+                               bool resident_graph = false,
+                               bool reciprocal = false) {
   require_little_endian();
   const bool spectral = init_format == "spectral";
   if ((spectral && (!resident_graph || !init_path.empty() || start_epoch != 0)) ||
@@ -7377,7 +7464,14 @@ List massive_umap_optimize_cpp(std::string offsets_path,
   }
   if (offsets_path.empty() || indices_path.empty() || weights_path.empty())
     Rcpp::stop("UMAP requires raw CSR offsets, indices, and weights.");
-  if (resident_graph) {
+  if (reciprocal && (!std::isfinite(memory_limit_bytes) ||
+      memory_limit_bytes <= 0 || n_vertices > INT32_MAX))
+    Rcpp::stop("Reciprocal CPU UMAP requires a bounded 32-bit graph.");
+  const bool cache_pairs = reciprocal && !resident_graph &&
+    cpu_update == "synchronized" && layout_storage == "memory" &&
+    can_cache_cpu_pairs(offsets_path, whole_number(n_vertices, "n_vertices"),
+      csr_edge_bytes(indices_path, 4) / 4, memory_limit_bytes);
+  if (resident_graph || cache_pairs) {
     const auto rows = whole_number(n_vertices, "n_vertices");
     if (!std::isfinite(memory_limit_bytes))
       Rcpp::stop("Resident UMAP requires a finite RAM budget.");
@@ -7398,7 +7492,7 @@ List massive_umap_optimize_cpp(std::string offsets_path,
       using Vertex = decltype(id);
       auto graph = massive_umap_preload_resident<Vertex, decltype(wide)::value>(
         offsets_path, indices_path, weights_path, n_vertices, chunk_rows,
-        workspace, spectral_workspace, memory_limit_bytes);
+        workspace, spectral_workspace, memory_limit_bytes, reciprocal);
       const auto spectral_started = Clock::now();
       auto initial = spectral ? massive_umap_resident_spectral(
         graph, dimensions, block, seed, chunk_rows, n_threads,
@@ -7430,7 +7524,16 @@ List massive_umap_optimize_cpp(std::string offsets_path,
       built["resident_packing_peak_bytes"] = static_cast<double>(
         graph.pack_bytes());
       built["directed_csr_retained_bytes"] = 0.0;
-      built["resident_input_encoding"] = "raw_directed_csr";
+      built["resident_input_encoding"] = reciprocal ?
+        "reciprocal" : "raw_directed_csr";
+      if (reciprocal) {
+        built["reciprocal_graph"] = true;
+        built["cpu_graph_workers"] = n_threads;
+        built["cpu_graph_cache_bytes"] =
+          static_cast<double>(graph.retained_bytes());
+        if (!resident_graph)
+          built["backend_used"] = "native_cpu_umap_reciprocal_cached";
+      }
       built["resident_preparation_seconds"] = elapsed;
       built["resident_spectral_seconds"] = spectral_seconds;
       built["resident_spectral_peak_bytes"] =
@@ -7447,10 +7550,10 @@ List massive_umap_optimize_cpp(std::string offsets_path,
       }));
       return built;
     };
+    if (reciprocal) return fit(std::uint32_t{}, std::false_type{});
     return with_graph_encoding(indices_path, n_vertices, fit);
   }
-  return with_csr_source(offsets_path, indices_path, weights_path,
-    n_vertices, "stream", [&](auto& graph, auto wide) {
+  auto fit = [&](auto& graph, auto wide) {
       const int row_bits = decltype(wide)::value ? 64 : 32;
       return massive_umap_cpu_fit(graph, row_bits, offsets_path, indices_path,
         weights_path, init_path, init_format, output, dimensions, n_epochs,
@@ -7458,7 +7561,14 @@ List massive_umap_optimize_cpp(std::string offsets_path,
         seed, chunk_rows, memory_limit_bytes, start_epoch, initial_positive,
         initial_negative, checkpoint_every, checkpoint_callback,
         layout_storage, n_threads, cpu_update);
-    });
+  };
+  if (reciprocal) {
+    CsrGraphSource graph(offsets_path, indices_path, weights_path,
+      n_vertices, "stream", false, memory_limit_bytes);
+    return fit(graph, std::false_type{});
+  }
+  return with_csr_source(offsets_path, indices_path, weights_path,
+    n_vertices, "stream", fit);
 }
 
 template <typename Graph>
@@ -7497,7 +7607,8 @@ List massive_umap_metal_fit(Graph& graph, const std::string& init_path,
   const auto delta = metal_umap_delta::delta_bytes(
     graph.vertices(), edge_capacity, n_components);
   const auto labels = metal_umap_delta::label_bytes(edge_capacity);
-  const auto host_bytes = bytes + static_cast<double>(
+  const auto reader_bytes = graph.pair_workspace();
+  const auto host_bytes = bytes + reader_bytes + static_cast<double>(
     staging_bytes + offset_bytes + metal_umap_delta::workspace_bytes(
       edge_capacity, endpoint_width)) +
     edge_capacity * (2.0 * endpoint_width + 12.0) + 128.0 * 1024 * 1024;
@@ -7508,6 +7619,8 @@ List massive_umap_metal_fit(Graph& graph, const std::string& init_path,
       memory_limit_bytes <= 0 || (!cached && required > memory_limit_bytes)) {
     Rcpp::stop("Metal UMAP layout exceeds the shared-memory budget.");
   }
+  if (reader_bytes + offset_bytes + staging_bytes > memory_limit_bytes)
+    Rcpp::stop("Metal UMAP graph reader exceeds the memory budget.");
   if (layout_storage == "mmap" && init_path == output + ".part") {
     Rcpp::stop("Metal UMAP mapped input cannot be its output .part file.");
   }
@@ -7515,12 +7628,23 @@ List massive_umap_metal_fit(Graph& graph, const std::string& init_path,
   // device limit before scanning the graph for its maximum edge weight.
   if (shape.wide_coordinates)
     fastembedr_massive_umap_metal_validate_device_layout(bytes);
-  float max_weight = 0.0f;
+  float max_weight = 0.0f, row_max = 0.0f, row_floor = 1.0f;
+  std::uint64_t rows_seen = 0;
+  // Consecutive active heads are guaranteed when every row has a
+  // non-self edge above the epoch cutoff. Check during the maximum scan.
   massive_umap_scan(graph, chunk_rows, edge_capacity,
-    [&](std::uint64_t, std::uint64_t, float weight,
-        std::uint64_t) {
+    [&](std::uint64_t head, std::uint64_t tail, float weight, std::uint64_t) {
       max_weight = std::max(max_weight, weight);
+      if (!cached) return;
+      if (head == rows_seen) {
+        if (rows_seen) row_floor = std::min(row_floor, row_max);
+        row_max = 0;
+        ++rows_seen;
+      }
+      if (head != tail) row_max = std::max(row_max, weight);
     });
+  const bool contiguous = rows_seen == graph.vertices() &&
+    std::min(row_floor, row_max) >= max_weight / n_epochs;
   if (!(max_weight > 0.0f)) {
     Rcpp::stop("The full-graph Metal UMAP graph has no positive edges.");
   }
@@ -7582,7 +7706,8 @@ List massive_umap_metal_fit(Graph& graph, const std::string& init_path,
     const auto result = fastembedr_massive_umap_metal_compact(
       static_cast<int>(graph.vertices()), n_epochs,
       negative_sample_rate, learning_rate, curve.first, curve.second,
-      repulsion_strength, seed, graph.edges(), memory_limit_bytes,
+      repulsion_strength, seed, graph.edges(), contiguous,
+      memory_limit_bytes - reader_bytes,
       process_limit_bytes, host_workspace, output, fill, replay_tail,
       initialize, finish);
     if (result.bytes > 0) {
@@ -7596,6 +7721,8 @@ List massive_umap_metal_fit(Graph& graph, const std::string& init_path,
         Rcpp::Named("cpu_tail_epochs") = 0,
         Rcpp::Named("metal_seconds") = result.device_seconds,
         Rcpp::Named("cache_prepare_seconds") = result.prepare_seconds,
+        Rcpp::Named("metal_head_encoding") =
+          result.packed_heads ? "base_mask32" : "uint32",
         Rcpp::Named("cached_edges") = static_cast<double>(result.cached_edges),
         Rcpp::Named("packed_scratch_bytes") =
           static_cast<double>(result.spill_bytes),
@@ -7617,6 +7744,8 @@ List massive_umap_metal_fit(Graph& graph, const std::string& init_path,
           static_cast<double>(result.bytes));
     }
   }
+  if (required > memory_limit_bytes)
+    Rcpp::stop("Metal UMAP snapshot workspace exceeds the memory budget.");
   std::unique_ptr<MappedUmapLayout> mapped;
   if (layout_storage == "mmap")
     mapped = std::make_unique<MappedUmapLayout>(output, bytes, start_epoch > 0);
@@ -7800,7 +7929,7 @@ List massive_umap_optimize_metal_cpp(std::string offsets_path,
     double negative_done = 0, int checkpoint_every = 0,
     SEXP checkpoint_callback = R_NilValue,
     std::string layout_storage = "memory", int cpu_workers = 1,
-    double process_limit_bytes = 0) {
+    double process_limit_bytes = 0, bool reciprocal = false) {
   require_little_endian();
   if ((n_components != 2 && n_components != 3) ||
       n_epochs < 2 || negative_sample_rate < 0 ||
@@ -7817,15 +7946,26 @@ List massive_umap_optimize_metal_cpp(std::string offsets_path,
                                               "positive updates");
   const auto initial_negative = whole_number(negative_done,
                                               "negative updates");
-  return with_csr_source(offsets_path, indices_path, weights_path,
-    n_vertices, "stream", [&](auto& graph, auto) {
-      return massive_umap_metal_fit(graph, init_path, init_format,
+  const auto optimize = [&](auto& graph, auto) {
+      auto fit = massive_umap_metal_fit(graph, init_path, init_format,
         n_components, output, n_epochs, negative_sample_rate, learning_rate,
         min_dist, repulsion_strength, seed, chunk_rows, edge_capacity,
         memory_limit_bytes, start_epoch, initial_positive, initial_negative,
         checkpoint_every, checkpoint_callback, layout_storage, cpu_workers,
         process_limit_bytes);
-    });
+      fit["reciprocal_graph"] = graph.paired();
+      fit["pair_reader_bytes"] = graph.pair_workspace();
+      return fit;
+  };
+  if (reciprocal) {
+    if (!std::isfinite(memory_limit_bytes) || memory_limit_bytes <= 0)
+      Rcpp::stop("Metal UMAP requires a bounded pair reader.");
+    CsrGraphSource graph(offsets_path, indices_path, weights_path,
+      n_vertices, "stream", false, memory_limit_bytes);
+    return optimize(graph, std::false_type{});
+  }
+  return with_csr_source(offsets_path, indices_path, weights_path,
+    n_vertices, "stream", optimize);
 }
 
 #ifdef FASTEMBEDR_HAS_CUDA
@@ -8151,9 +8291,9 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   if (multi_device) Rcpp::stop(
     "Coordinated CUDA UMAP needs a build linked with NCCL.");
 #endif
-  if (reciprocal && (multi_device || wide_index_bytes ||
+  if (reciprocal && (wide_index_bytes || layout_storage != "memory" ||
       !std::isfinite(memory_limit_bytes) || memory_limit_bytes <= 0))
-    Rcpp::stop("Reciprocal UMAP requires a bounded single-GPU fit.");
+    Rcpp::stop("Reciprocal CUDA UMAP requires a bounded device layout.");
   if (multi_device && layout_storage != "memory") Rcpp::stop(
     "Coordinated CUDA UMAP needs device storage.");
   if (n_epochs < 2 || negative_sample_rate < 0 ||
@@ -8231,13 +8371,19 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
                         n_vertices, dimensions);
   const auto staged_rows = std::min(chunk_rows, 8192);
   const double staging_bytes = static_cast<double>(staged_rows) * dimensions * 4;
-  const double edge_bytes = 16.0 * edge_capacity *
-    (multi_device ? device_ids.size() : 1);
+  const auto ranks = std::max<R_xlen_t>(1, device_ids.size());
+  // Each owner keeps one host batch, plus two pinned upload buffers.
+  const double edge_bytes = (multi_device ?
+    16. + 2. * kUmapCudaScheduleBytes : 16.) * edge_capacity * ranks;
+  const double owner_workspace = reciprocal && multi_device ?
+    (ranks - 1) * (graph.pair_workspace() -
+      umap_pairs::directory_bytes(graph.vertices())) : 0;
   const double target_bytes = graph.stored_index_size() == 8 ? 16.0 : 8.0;
   const double csr_bytes = target_bytes * edge_capacity +
     12.0 * row_capacity + 8.0;
   auto host_bytes = 128.0 * 1024 * 1024 + graph.pair_workspace() +
-    (direct_csr ? std::max(edge_bytes, csr_bytes) : edge_bytes) + staging_bytes +
+    owner_workspace + staging_bytes +
+    (direct_csr ? std::max(edge_bytes, csr_bytes) : edge_bytes) +
     (layout_storage == "managed" ?
       static_cast<double>(graph.vertices()) * dimensions * 4 : 0);
   if (!std::isfinite(memory_limit_bytes) ||
@@ -8245,11 +8391,28 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     Rcpp::stop("Massive CUDA UMAP exceeds the RAM budget.");
   }
   if (direct_csr) graph.prepare_cuda_rows(row_capacity, edge_capacity);
+  const auto owner_rows = multi_device ?
+    (graph.vertices() + device_ids.size() - 1) /
+      device_ids.size() :
+    graph.vertices();
+  // Count visits independently of the worker scans. Fuzzy graphs normally
+  // reach weight one, so the validation pass also sizes the device caches.
+  const bool owners = reciprocal && multi_device;
+  std::vector<unsigned long long> eligible(owners ? ranks : 0);
   float max_weight = 0.0f;
-  massive_umap_scan(graph, std::min(staged_rows, edge_capacity), edge_capacity,
-    [&](std::uint64_t, std::uint64_t, float weight, std::uint64_t) {
-      max_weight = std::max(max_weight, weight);
-    });
+  auto scan = [&](float cutoff) {
+    massive_umap_scan(graph, std::min(staged_rows, edge_capacity),
+      edge_capacity, [&](std::uint64_t source, std::uint64_t, float weight,
+                        std::uint64_t) {
+        max_weight = std::max(max_weight, weight);
+        if (owners && weight >= cutoff) ++eligible[source / owner_rows];
+      });
+  };
+  scan(1.0f / n_epochs);
+  if (owners && max_weight != 1.0f) {
+    std::fill(eligible.begin(), eligible.end(), 0);
+    scan(max_weight / n_epochs);
+  }
   if (!(max_weight > 0.0f)) {
     Rcpp::stop("Massive CUDA UMAP graph has no positive edges.");
   }
@@ -8269,6 +8432,8 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   }
   const auto curve = fastembedr_umap_curve(min_dist);
   void* raw = nullptr;
+  const double device_limit = device_memory_limit == 0 ?
+    memory_limit_bytes : device_memory_limit;
   auto destroy = &fastembedr_massive_umap_cuda_destroy;
 #ifdef FASTEMBEDR_HAS_NCCL
   if (multi_device) {
@@ -8279,7 +8444,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       static_cast<float>(curve.first), static_cast<float>(curve.second),
       static_cast<float>(repulsion_strength), max_weight,
       static_cast<unsigned int>(seed), INTEGER(device_ids),
-      device_ids.size(), delta_scale);
+      device_ids.size(), delta_scale, nullptr, device_limit);
     destroy = &fastembedr_massive_umap_multigpu_destroy;
   } else
 #endif
@@ -8293,8 +8458,6 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       layout_storage == "managed" ? 1 : 0);
   if (raw == nullptr) massive_umap_cuda_check(1);
   std::unique_ptr<void, decltype(destroy)> context(raw, destroy);
-  const double device_limit = device_memory_limit == 0 ?
-    memory_limit_bytes : device_memory_limit;
   std::uint64_t csr_prefix = 0;
   const int cache = ((cache_graph || want_csr_cache) && !multi_device &&
       n_epochs - start_epoch > 1) ?
@@ -8302,10 +8465,11 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       device_limit, want_csr_cache ? &csr_prefix : nullptr) : 0;
   if (cache == 0) csr_prefix = 0;
   if (cache < 0) massive_umap_cuda_check(1);
-  const auto pair_cache = graph.retain_pairs(
+  double pair_cache = multi_device ? 0 : graph.retain_pairs(
     cache && !csr_prefix ? graph.edges() : csr_prefix,
     memory_limit_bytes - host_bytes);
   host_bytes += pair_cache;
+  double owner_device_bytes = 0;
   {
     std::vector<float> init_buffer(
       static_cast<std::size_t>(staged_rows) * dimensions);
@@ -8371,18 +8535,47 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   double cached_edge_visits = 0;
   double device_step_seconds = 0;
   double owner_wall_seconds = 0;
-  const auto owner_rows = multi_device ?
-    (graph.vertices() + device_ids.size() - 1) /
-      device_ids.size() :
-    graph.vertices();
 #ifdef FASTEMBEDR_HAS_NCCL
   std::vector<std::unique_ptr<CsrGraphSource>> rank_graphs;
+  // A full row block consumes chunk_rows rows. Two adjacent blocks
+  // separated by the edge cap contain more than edge_capacity edges.
+  // Oversized individual rows add at most one batch per full edge cap.
+  // Account for one final partial block per owner.
+  std::vector<std::size_t> batch_bounds(eligible.size());
+  double batch_bytes = 0;
+  for (std::size_t r = 0; r < eligible.size(); ++r) {
+    const auto bound = 3 + owner_rows / chunk_rows +
+      3 * (graph.edges() / edge_capacity);
+    batch_bounds[r] = std::min<std::uint64_t>(eligible[r], bound);
+    batch_bytes += sizeof(int) * batch_bounds[r];
+  }
+  const int replay = owners && cache_graph && !start_epoch &&
+    batch_bytes <= memory_limit_bytes - host_bytes ?
+    fastembedr_massive_umap_multigpu_cache_begin(context.get(),
+      eligible.data(), batch_bounds.data()) : 0;
+  if (replay < 0) massive_umap_cuda_check(1);
+  if (replay) host_bytes += batch_bytes;
   if (multi_device) {
+    const auto spare = memory_limit_bytes - host_bytes;
+    const double room = std::max(0., spare - std::max(256. * (1 << 20),
+                                                       spare * 0.1));
+    const bool packed = owners && !replay && 4. * graph.edges() <= room &&
+      8. * graph.edges() > room;
+    if (packed) pair_cache = graph.retain_pairs(0, spare);
     for (int rank = 0; rank < device_ids.size(); ++rank) {
-      rank_graphs.emplace_back(std::make_unique<CsrGraphSource>(
-        offsets_path, indices_path, weights_path, n_vertices,
-        "stream"));
+      if (rank) rank_graphs.emplace_back(std::make_unique<CsrGraphSource>(
+        offsets_path, indices_path, weights_path, n_vertices, "stream",
+        false, owners ? memory_limit_bytes : 0, &graph));
+      if (!owners) continue;
+      if (replay)
+        owner_device_bytes += kUmapCudaScheduleBytes * eligible[rank];
+      if (packed || replay) continue;
+      auto& reader = rank ? *rank_graphs.back() : graph;
+      const auto first = rank * owner_rows;
+      pair_cache += reader.retain_rows(first,
+        std::min(graph.vertices(), first + owner_rows), room / ranks);
     }
+    host_bytes += pair_cache;
   }
 #endif
   int next_percent = (start_epoch * 100 / n_epochs / 10 + 1) * 10;
@@ -8396,7 +8589,22 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       for (int rank = 0; rank < device_ids.size(); ++rank) {
         pending.emplace_back(std::async(std::launch::async,
           [&, rank]() {
-            return massive_umap_rank_epoch(*rank_graphs[rank],
+            if (replay && epoch) {
+              const auto began = std::chrono::steady_clock::now();
+              if (fastembedr_massive_umap_multigpu_cache_replay(
+                    context.get(), rank, epoch))
+                throw std::runtime_error(
+                  fastembedr_cuda_embedding_last_error());
+              UmapRankProgress progress;
+              progress.visits = eligible[rank];
+              progress.rows = std::min(owner_rows,
+                graph.vertices() - rank * owner_rows);
+              progress.step_seconds = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - began).count();
+              return progress;
+            }
+            auto& reader = rank ? *rank_graphs[rank - 1] : graph;
+            return massive_umap_rank_epoch(reader,
               context.get(), rank, owner_rows, chunk_rows,
               edge_capacity, min_weight, max_weight, epoch);
           }));
@@ -8405,6 +8613,12 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       double step_peak = 0;
       for (int rank = 0; rank < device_ids.size(); ++rank) {
         const auto progress = pending[rank].get();
+        if (owners && progress.visits != eligible[rank])
+          Rcpp::stop("CUDA UMAP owner visited an unexpected edge count.");
+        if (owners && (!replay || epoch == 0)) {
+          uploaded_edges += progress.visits;
+          uploaded_bytes += kUmapCudaScheduleBytes * progress.visits;
+        }
         graph_peak = std::max(graph_peak,
           progress.graph_seconds);
         step_peak = std::max(step_peak,
@@ -8575,8 +8789,10 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       context.get());
 #endif
   List stream_resources;
-  if (!row_ends.empty()) stream_resources = List::create(
+  if (!row_ends.empty() || owners) stream_resources = List::create(
     Rcpp::Named("reciprocal_graph") = reciprocal,
+    Rcpp::Named("owner_active_edges") =
+      Rcpp::NumericVector(eligible.begin(), eligible.end()),
     Rcpp::Named("host_graph_cache_bytes") = pair_cache,
     Rcpp::Named("uploaded_graph_edges_this_call") = uploaded_edges,
     Rcpp::Named("graph_upload_payload_bytes") = uploaded_bytes,
@@ -8590,7 +8806,8 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     Rcpp::Named("optimizer_row_bits") = 32,
     Rcpp::Named("endpoint_index_bits") = 32,
     Rcpp::Named("device_graph_cache_bytes") =
-      csr_prefix ? 8.0 * csr_prefix : cache ? 16.0 * graph.edges() : 0.0,
+      csr_prefix ? 8.0 * csr_prefix :
+        cache ? 16.0 * graph.edges() : owner_device_bytes,
     Rcpp::Named("stream_resources") = stream_resources,
     Rcpp::Named("graph_feeder") = csr_prefix ? "cached_csr_device" :
       (cache ? "cached_device" : multi_device ? "concurrent_owner" :
@@ -10406,14 +10623,19 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
   const auto cpu_bytes = (use_cuda ? checked_product(basis_tile, 8) :
     checked_product(values, 16)) + checked_product(n, 8) +
     checked_product(chunk_rows, n_components * 4) + 16 * 1024 * 1024;
-  const double metal_bytes = use_metal ? 8.0 * graph.edges() +
+  const double metal_bytes = use_metal ? (paired ? 0.0 : 8.0 * graph.edges()) +
     8.0 * (n + 1) + 4.0 * n + 8.0 * values + 6.0 * 65536 : 0.0;
   const double transfer_bytes =
     4.0 * std::min<std::uint64_t>(values, kSpectralTransferValues);
   const double cuda_host_bytes = use_cuda ?
     transfer_bytes + (Ordered || paired ? 2 * upload_tile : upload_tile) : 0.0;
   double cuda_device_bytes = 0.0;
-  double estimated = cpu_bytes + metal_bytes + cuda_host_bytes + source_bytes;
+  // Reserve the same host headroom as CPU optimization before filling the
+  // spectral cache. The basis estimate already includes 16 MiB of slack.
+  const double runtime = paired && !use_metal && !use_cuda ?
+    kResidentUmapReserve - 16. * 1024 * 1024 : 0;
+  double estimated = cpu_bytes + metal_bytes + cuda_host_bytes + source_bytes +
+    runtime;
   const double device_limit = device_memory_limit == 0 ?
     memory_limit : device_memory_limit;
   // An automatic CUDA limit is bounded by live free device memory below.
@@ -10453,8 +10675,20 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
     for (int rank = 1; rank < workers; ++rank) {
       additional.push_back(std::make_unique<Graph>(offsets_path,
         indices_path, weights_path, n_vertices, "stream", false,
-        paired ? reader_bytes : 0));
+        paired ? reader_bytes : 0, &graph));
       readers.push_back(additional.back().get());
+    }
+  }
+  double cpu_cache = 0;
+  if constexpr (!Ordered) {
+    if (paired && !use_cuda && !use_metal) {
+      const auto room = memory_limit - estimated - (workers - 1) * reader_bytes;
+      for (int rank = 0; rank < workers; ++rank) {
+        cpu_cache += readers[rank]->retain_rows(
+          n * rank / workers, n * (rank + 1) / workers,
+          (room - cpu_cache) / (workers - rank));
+      }
+      estimated += cpu_cache;
     }
   }
   std::vector<double> inv_degree(n, 0.0);
@@ -10472,7 +10706,7 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
     degree = degree > 0.0 ? 1.0 / std::sqrt(degree) : 0.0;
   }
   const double scan_peak = estimated + (workers - 1) * reader_bytes;
-  if (paired) {
+  if (paired && use_cuda) {
     additional.clear();
     readers.resize(1);
   }
@@ -10495,16 +10729,30 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
   if (!use_cuda) orthogonalize(q);
   double multiply_seconds = 0.0;
   double metal_owned_bytes = 0.0;
+  std::uint64_t metal_window = 0;
   double metal_prepare_seconds = 0.0;
 #ifdef HAVE_METAL
   std::unique_ptr<void, decltype(&fastembedr_umap_spectral_metal_destroy)>
     device(nullptr, fastembedr_umap_spectral_metal_destroy);
   if (use_metal) {
     const auto started = Clock::now();
+    FastembedrMetalReadPairs decode;
+    if constexpr (!Ordered) {
+      if (paired) decode = [&](auto first, auto count, void* ids, void* bits) {
+        graph.read_edges(first, count, ids, bits);
+      };
+    }
     device.reset(fastembedr_umap_spectral_metal_create(
       offsets_path, indices_path, weights_path, static_cast<int>(n), block,
-      graph.edges(), inv_degree.data(), memory_limit - cpu_bytes));
+      graph.edges(), inv_degree.data(), memory_limit - cpu_bytes - source_bytes,
+      decode, max_degree, metal_window));
     metal_owned_bytes = fastembedr_umap_spectral_metal_buffers(device.get());
+    if (paired) {
+      estimated = cpu_bytes + source_bytes + metal_owned_bytes +
+        8.0 * (n + 1) + 65536;
+      if (estimated > memory_limit)
+        Rcpp::stop("Metal shared buffers exceed the memory budget.");
+    }
     metal_prepare_seconds = seconds_since(started);
   }
 #endif
@@ -10820,6 +11068,7 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
       streamed_edges ? 1 : use_cuda ? 2 : graph_passes,
     Rcpp::Named("reciprocal_graph") = paired,
     Rcpp::Named("cpu_graph_workers") = workers,
+    Rcpp::Named("cpu_graph_cache_bytes") = cpu_cache,
     Rcpp::Named("graph_access") = use_metal ? "read_only_mmap" :
       streamed_edges ? "device_cached_and_streamed" :
       use_cuda ? "device_cached" : "stream",
@@ -10836,6 +11085,14 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
       std::max(scan_peak, estimated + (readers.size() - 1) * reader_bytes),
     Rcpp::Named("stage_seconds") = stage_seconds,
     Rcpp::Named("output") = output);
+  if (use_metal && paired) {
+    const bool cached = metal_window == graph.edges();
+    result["backend_used"] = "native_metal_paired_spectral";
+    result["graph_access"] = cached ? "decoded_shared" : "paired_stream";
+    result["metal_window_edges"] = static_cast<double>(metal_window);
+    result["metal_edge_slots"] = cached ? 1 : 2;
+    result["cpu_graph_passes"] = cached ? 2 : graph_passes;
+  }
   if constexpr (Ordered) {
     result["backend_used"] = use_cuda ? "native_cuda_ordered_spectral" :
       "native_cpu_ordered_spectral";
@@ -10921,13 +11178,13 @@ List massive_spectral_init_stream_cpp(std::string offsets_path,
     Rcpp::stop("Spectral checkpoints require CUDA.");
   }
   if (reciprocal) {
-    if (!use_cuda || !std::isfinite(memory_limit) || memory_limit <= 0)
-      Rcpp::stop("Reciprocal spectral UMAP requires bounded CUDA.");
+    if (!std::isfinite(memory_limit) || memory_limit <= 0)
+      Rcpp::stop("Reciprocal spectral UMAP requires a bounded reader.");
     CsrGraphSource graph(offsets_path, indices_path, weights_path,
                          n_vertices, "stream", false, memory_limit);
     return massive_spectral_stream(graph, std::false_type{}, offsets_path,
       indices_path, weights_path, n_vertices, output, n_components,
-      spectral_n_iter, seed, chunk_rows, memory_limit, false, true,
+      spectral_n_iter, seed, chunk_rows, memory_limit, use_metal, use_cuda,
       device_memory_limit, cpu_workers, stream_cuda, checkpoint_signature);
   }
   return with_csr_source(offsets_path, indices_path, weights_path,

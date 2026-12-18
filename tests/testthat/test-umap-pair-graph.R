@@ -65,8 +65,11 @@ test_that("paired storage is automatic only on qualified UMAP routes", {
         umap_use_pairs(graph, backend, dimensions, mode, init, devices, layout)
     }
     expect_true(use())
-    expect_false(use(backend = "cpu"))
-    expect_false(use(backend = "metal"))
+    expect_true(use(backend = "cpu"))
+    expect_true(use(backend = "cpu", dimensions = 3L))
+    expect_true(use(backend = "metal"))
+    expect_true(use(backend = "metal", dimensions = 3L))
+    expect_true(use(devices = 0L))
     expect_false(use(mode = "binary"))
     expect_false(use(dimensions = 3L))
     expect_false(use(devices = 0:1))

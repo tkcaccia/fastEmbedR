@@ -3929,6 +3929,11 @@ test_that("coordinated UMAP budgets padded device layouts", {
     bytes <- fastEmbedR:::massive_umap_cuda_layout_bytes
     expect_equal(bytes(13L, 3L, NULL), 156)
     expect_equal(bytes(13L, 3L, 0:1), 168)
+    # Each explicit device has two upload slots. A scheduled edge stores
+    # two 32-bit endpoints and one float32 period. The CPU also keeps
+    # a full four-field staging record for every edge of the batch.
+    slots <- 2L * (4L + 4L + 4L)
+    host <- 16L + slots
     plan <- list(edge_capacity = 5L, devices = 0:1,
         layout_bytes = 156)
     built <- list(graph_visit_seconds = 1,
@@ -3944,7 +3949,8 @@ test_that("coordinated UMAP budgets padded device layouts", {
         list(nrow = 13L, ncol = 3L, resources = list()),
         plan, built, "memory")
     expect_equal(result$resources$device_buffer_bytes,
-        5L * 48L + 3L * 168L)
+        5L * slots + 3L * 168L)
+    expect_equal(result$resources$pinned_batch_bytes, 5L * slots)
     expect_equal(result$resources$delta_scale, 65536)
     expect_equal(result$resources$synchronization_seconds, 3)
     expect_equal(result$resources$finalization_block_seconds, 5)
@@ -3966,7 +3972,8 @@ test_that("coordinated UMAP budgets padded device layouts", {
         plan, built, "memory")
     expect_identical(single$resources$graph_feeder,
         "concurrent_owner")
-    expect_equal(single$resources$device_buffer_bytes, 548)
+    expect_equal(single$resources$device_buffer_bytes, 3L * 156L + 5L * slots)
+    expect_equal(single$resources$pinned_batch_bytes, 5L * slots)
     plan$devices <- NULL
     built$graph_feeder <- "serial"
     with_mocked_bindings(
@@ -3998,7 +4005,7 @@ test_that("coordinated UMAP budgets padded device layouts", {
         list(n_vertices = 13L, n_edges = 8L), list(ncol = 3L),
         built, list(every = 0L, epoch = 0L, sidecar = NULL),
         FALSE, "memory")$resources$layout_ram_bytes,
-        3L * 3L * 4L + 5L * 48L * 2L)
+        3L * 3L * 4L + 5L * host * 2L)
     graph <- list(n_vertices = 13L, n_edges = 8L,
         max_degree = 2L)
     free <- 64 * 1024^2 + 336 + 16
@@ -4015,14 +4022,50 @@ test_that("coordinated UMAP budgets padded device layouts", {
         {
             capacity <- fastEmbedR:::massive_umap_cuda_capacity
             expect_equal(capacity(graph, 156, 3L, limit,
-                3L, "memory", 0L), 20L)
+                3L, "memory", 0L), 8L)
             expect_equal(capacity(graph, 156, 3L, limit,
-                3L, "memory", 0:1), 3L)
+                3L, "memory", 0:1), 4L)
+            expect_equal(capacity(graph, 156, 3L, limit,
+                3L, "memory", NULL), 20L)
             graph$max_degree <- 100L
             expect_equal(capacity(graph, 156, 3L, limit,
-                3L, "memory", 0L), 20L)
+                3L, "memory", 0L), 8L)
         },
         massive_auto_cuda_free = function(...) 1e12,
+        massive_cuda_memory_cpp = function() list(free_bytes = 1e12),
+        .package = "fastEmbedR"
+    )
+})
+
+test_that("CUDA UMAP reserves compressed readers before sizing batches", {
+    graph <- list(storage = "reciprocal", n_vertices = 1e6, n_edges = 5e7,
+        index_dtype = "uint32")
+    mib <- 1024^2
+    # 16 tiles, 136 cells. Each owner needs 64 MiB plus 4 MiB of scratch.
+    fixed <- 128 * mib + 8192 * 2 * 4 + 137 * 8
+    owner <- 68 * mib
+    capacity <- fastEmbedR:::massive_umap_cuda_capacity
+    batch <- function(ram, devices)
+        capacity(graph, 8e6, 8192L, ram, 2L, "memory", devices,
+            csr = is.null(devices))
+    with_mocked_bindings(
+        {
+            expect_equal(batch(200 * mib, 0L),
+                floor((200 * mib - fixed - owner) / 40))
+            expect_equal(batch(fixed + 2 * owner + 80 * 100, 0:1), 100L)
+            expect_error(batch(fixed + 2 * owner + 79, 0:1), "budget")
+            expect_equal(batch(fixed + owner + 20 * 100 + 8, NULL), 100L)
+            expect_equal(batch(512 * mib, 0:1), 1000000L)
+            expect_equal(batch(512 * mib, NULL), 1000000L)
+            # A sparse tile directory also requires per-owner read-ahead.
+            graph$n_edges <- 1e6
+            sparse <- 8e6 + 4 * mib + 16 * 8 * (8192 + 2)
+            expect_equal(batch(fixed + 2 * sparse + 80, 0:1), 1L)
+            graph$storage <- "csr"
+            expect_equal(batch(200 * mib, 0L), 1000000L)
+        },
+        massive_auto_cuda_free = function(...) 1e12,
+        massive_cuda_memory_cpp = function() list(free_bytes = 1e12),
         .package = "fastEmbedR"
     )
 })

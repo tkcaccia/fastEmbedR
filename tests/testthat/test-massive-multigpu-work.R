@@ -171,3 +171,28 @@ test_that("coordinated UMAP accounts for each device's work", {
     expect_error(validate(plan, graph, built, saved),
         "Graph weights cannot verify")
 })
+
+test_that("paired GPU owners count directed visits across a restart", {
+    path <- tempfile(fileext = ".offsets.u64")
+    on.exit(unlink(path))
+    write_owner_offsets(path, c(0, 2, 4, 4, 5, 7, 8))
+    plan <- list(devices = 0:1, n_epochs = 5L)
+    graph <- list(n_vertices = 6, n_edges = 8, offsets_path = path,
+        storage = "reciprocal")
+    saved <- list(edge_visits = 18, epoch = 3L)
+    built <- list(backend_used = "native_cuda_umap_coordinated_nccl",
+        devices = 0:1, n_vertices = 6, n_edges = 8, edge_visits = 30,
+        per_device_row_visits = c(6, 6), per_device_edge_visits = c(8, 4),
+        stream_resources = list(reciprocal_graph = TRUE,
+            owner_active_edges = c(4, 2)), graph_visit_seconds = 1,
+        device_step_seconds = 2, synchronization_seconds = 3,
+        finalization_block_seconds = 4)
+    validate <- fastEmbedR:::massive_umap_validate_cuda_fit
+    expect_silent(validate(plan, graph, built, saved))
+    for (bad in list(c(5, 1), c(-1, 1), 4, c(3.5, 2.5), c(0, 0), NULL)) {
+        built$stream_resources$owner_active_edges <- bad
+        expect_error(validate(plan, graph, built, saved), "owner counts")
+    }
+    built$stream_resources$owner_active_edges <- c(3, 3)
+    expect_error(validate(plan, graph, built, saved), "work accounting")
+})

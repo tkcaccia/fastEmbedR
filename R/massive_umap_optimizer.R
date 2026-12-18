@@ -22,7 +22,9 @@
 #' @param init A file-backed [massive_matrix()] of initial coordinates.
 #' @param output New `.f32` file for the resulting coordinates.
 #' @param n_epochs Number of optimization epochs, at least two because
-#'   the first epoch initializes the edge-sampling schedule.
+#'   the first epoch initializes the edge-sampling schedule. When this
+#'   argument is omitted, graphs with a recorded neighbor count use 500
+#'   epochs below 10,000 rows and 200 otherwise. Other graphs use 200.
 #' @param negative_sample_rate Negative samples per positive edge.
 #' @param learning_rate Initial learning rate.
 #' @param min_dist UMAP minimum-distance curve parameter.
@@ -74,7 +76,8 @@ massive_umap_optimize <- function(graph, init, output,
         checkpoint_every = 10L, layout_storage = "memory",
         devices = NULL, cpu_update = "sgd", resident_graph = FALSE,
         resident_dimensions = NULL) {
-    if (missing(n_epochs) && identical(graph$storage, "reciprocal"))
+    # Graph storage and index width must not change the fit schedule.
+    if (missing(n_epochs) && !is.null(graph$source_k))
         n_epochs <- umap_size_defaults(graph$n_vertices,
             graph$source_k)$n_epochs
     if (resident_graph) massive_umap_validate_resident(graph, backend,
@@ -117,8 +120,10 @@ massive_umap_validate_route <- function(plan, graph, built, saved) {
             "native_cuda_umap_cached")) stop(
         "CUDA UMAP used an unexpected native route.", call. = FALSE)
     if (identical(graph$storage, "reciprocal") &&
-        !isTRUE(built$stream_resources$reciprocal_graph)) stop(
-        "CUDA optimization did not use the paired graph.", call. = FALSE)
+        !isTRUE(if (plan$backend == "cuda")
+            built$stream_resources$reciprocal_graph else
+            built$reciprocal_graph)) stop(
+        "Optimization did not use the paired graph.", call. = FALSE)
     if (!is.null(plan$parameters$wide_index_bytes))
         massive_umap_validate_wide_cuda_fit(plan, graph, built)
     if (plan$backend == "metal") validate_massive_metal_umap_fit(built)
@@ -162,8 +167,10 @@ massive_umap_validate_cuda_fit <- function(plan, graph, built, saved) {
     work <- built$per_device_edge_visits
     rows <- built$per_device_row_visits
     previous <- saved$edge_visits
-    active_edges <- massive_graph_owner_active_counts(graph,
-        plan$devices, built$max_weight, plan$n_epochs)
+    active_edges <- if (identical(graph$storage, "reciprocal"))
+        umap_pair_active_counts(graph, plan$devices, built$stream_resources)
+    else massive_graph_owner_active_counts(graph, plan$devices,
+        built$max_weight, plan$n_epochs)
     expected_work <- active_edges * (plan$n_epochs - saved$epoch)
     block <- ceiling(graph$n_vertices / length(plan$devices))
     owned <- pmin(block, pmax(0, graph$n_vertices -
@@ -224,7 +231,8 @@ massive_umap_native_fit <- function(graph, init, plan, saved,
             plan$chunk_rows, plan$edge_capacity, plan$limit,
             saved$epoch, saved$positive, saved$negative,
             saved$every, saved$progress, layout_storage, plan$n.cores,
-            process_limit_bytes = plan$metal_process_limit)
+            process_limit_bytes = plan$metal_process_limit,
+            reciprocal = identical(graph$storage, "reciprocal"))
     } else massive_umap_optimize_cpp(graph$offsets_path,
         graph$indices_path, graph$weights_path, graph$n_vertices,
         saved$start_path, saved$format, init$ncol, plan$output,
@@ -234,7 +242,8 @@ massive_umap_native_fit <- function(graph, init, plan, saved,
         saved$positive, saved$negative, saved$every,
         saved$progress, layout_storage, plan$n.cores,
         plan$cpu_update,
-        identical(plan$parameters$graph_storage, "resident_reciprocal"))
+        identical(plan$parameters$graph_storage, "resident_reciprocal"),
+        identical(graph$storage, "reciprocal"))
     built
 }
 
@@ -245,7 +254,7 @@ massive_umap_layout_ram <- function(plan, init, layout_storage) {
         min(plan$chunk_rows, 8192L) * init$ncol * 4 +
         plan$edge_capacity * (if (!is.null(plan$parameters$wide_index_bytes))
             plan$parameters$wide_index_bytes + 16 else
-            if (length(plan$devices) > 1L) 48 * length(plan$devices) else 16))
+            if (!is.null(plan$devices)) 40 * length(plan$devices) else 16))
     if (plan$backend == "metal") return(
         plan$layout_bytes + min(plan$chunk_rows, 8192L) * init$ncol * 4)
     if (layout_storage == "memory") return(plan$layout_bytes)
@@ -289,17 +298,29 @@ massive_umap_result <- function(plan, graph, init, built, saved,
         delta_ram_bytes = plan$delta_bytes,
         checkpoint_disk_bytes = plan$layout_bytes *
             (2 + (layout_storage == "mmap")) * checkpoint)
+    result <- massive_umap_backend_result(result, plan, built, layout_storage)
+    result$updates <- built[c("positive_updates", "negative_updates")]
+    if (plan$backend == "cuda") result$updates$edge_visits <- built$edge_visits
+    result$source_identity <- plan$source_identity
+    if (!is.null(saved$sidecar)) massive_umap_checkpoint_cleanup(
+        plan$output, saved$sidecar)
+    result
+}
+
+massive_umap_backend_result <- function(result, plan, built, layout_storage) {
+    if (plan$backend == "cpu" && isTRUE(built$reciprocal_graph)) {
+        result$native_backend_used <- built$backend_used
+        result$resources$effective_cpu_workers <- built$cpu_graph_workers
+        result$resources$cpu_graph_cache_bytes <- built$cpu_graph_cache_bytes
+        result$resources$estimated_peak_ram_bytes <-
+            built$estimated_peak_ram_bytes
+    }
     if (plan$backend == "cuda") result <-
         massive_umap_cuda_result(result, plan, built, layout_storage)
     if (plan$backend == "metal")
         result <- massive_umap_metal_result(result, plan, built)
     if (identical(plan$parameters$graph_storage, "resident_reciprocal"))
         result <- massive_umap_resident_result(result, built)
-    result$updates <- built[c("positive_updates", "negative_updates")]
-    if (plan$backend == "cuda") result$updates$edge_visits <- built$edge_visits
-    result$source_identity <- plan$source_identity
-    if (!is.null(saved$sidecar)) massive_umap_checkpoint_cleanup(
-        plan$output, saved$sidecar)
     result
 }
 
@@ -332,6 +353,8 @@ massive_umap_metal_result <- function(result, plan, built) {
         metal = built$metal_seconds,
         cpu_tail = built$cpu_tail_seconds)
     result$parameters$snapshot_edge_reader <- built$snapshot_edge_reader
+    result$resources$reciprocal_graph <- built$reciprocal_graph
+    result$resources$pair_reader_bytes <- built$pair_reader_bytes
     if (!is.null(built$cache_prepare_seconds)) {
         result$optimizer_stage_seconds <- c(result$optimizer_stage_seconds,
             cache_prepare = built$cache_prepare_seconds)
@@ -339,6 +362,7 @@ massive_umap_metal_result <- function(result, plan, built) {
             "epochs_dispatched", "cached_edges", "packed_scratch_bytes",
             "csr_tail_edges_per_epoch")]
     }
+    result$parameters$metal_head_encoding <- built$metal_head_encoding
     result$parameters$metal_epochs <- built$metal_epochs
     result$parameters$cpu_tail_epochs <- built$cpu_tail_epochs
     result$parameters$cpu_tail_execution <- built$cpu_tail_execution
@@ -430,14 +454,14 @@ massive_umap_cuda_stream_resources <- function(resources, stream, workspace) {
 
 massive_umap_cuda_resource_memory <- function(resources, plan,
         layout_storage, device_layout) {
-    multi <- length(plan$devices) > 1L
+    multi <- !is.null(plan$devices)
     wide <- plan$parameters$wide_index_bytes
     resources$device_buffer_bytes <- plan$edge_capacity *
-        (if (!is.null(wide)) 2 * wide + 8 else if (multi) 48 else 16) +
+        (if (!is.null(wide)) 2 * wide + 8 else if (multi) 24 else 16) +
         if (!is.null(plan$devices)) 3 * device_layout else
         if (layout_storage == "memory") plan$layout_bytes else 0
     resources$pinned_batch_bytes <-
-        if (multi) 32 * plan$edge_capacity else 0
+        if (multi) 24 * plan$edge_capacity else 0
     resources$managed_layout_bytes <-
         if (layout_storage == "managed") plan$layout_bytes else 0
     resources
@@ -720,12 +744,11 @@ massive_umap_validate_wide_cuda_storage <- function(rows, backend, devices,
 
 massive_umap_plan_storage <- function(devices, backend, graph,
         init, layout_storage) {
-    if (identical(graph$storage, "reciprocal") &&
-        (backend != "cuda" || !is.null(devices) ||
-        layout_storage != "memory")) stop(
-        "Compressed UMAP needs a single CUDA device and device layout.",
-        call. = FALSE)
-    if (identical(graph$storage, "reciprocal")) umap_pair_feeder()
+    if (identical(graph$storage, "reciprocal")) {
+        if (backend != "cpu" && layout_storage != "memory") stop(
+            "Compressed GPU UMAP needs an in-memory layout.", call. = FALSE)
+        if (backend == "cuda" && is.null(devices)) umap_pair_feeder()
+    }
     massive_umap_validate_wide_cuda_storage(graph$n_vertices, backend,
         devices, layout_storage)
     devices <- massive_validate_devices(devices, backend,
@@ -762,6 +785,18 @@ massive_umap_cuda_layout_bytes <- function(vertices, dimensions,
     ceiling(vertices / count) * count * dimensions * 4
 }
 
+# Mirror umap_pairs::Reader::workspace. Owners share one tile directory
+# but each needs its own decode window and sparse-cell read-ahead.
+massive_umap_pair_reader_bytes <- function(graph, owners) {
+    if (!identical(graph$storage, "reciprocal")) return(0)
+    tiles <- ceiling(graph$n_vertices / 65536)
+    cells <- tiles * (tiles + 1) / 2
+    ahead <- if (graph$n_edges / 2 < cells * 4096)
+        8 * tiles * (8192 + 2) else 0
+    8 * (cells + 1) + owners * (8 * min(graph$n_edges, 2^23) +
+        4 * 1024^2 + ahead)
+}
+
 massive_umap_cuda_capacity <- function(graph, layout_bytes,
                                         chunk_rows, limit,
                                         dimensions, layout_storage,
@@ -785,10 +820,12 @@ massive_umap_cuda_capacity <- function(graph, layout_bytes,
         layout_bytes
     } else 0
     host_batches <- max(1L, length(devices))
-    per_edge <- if (length(devices) > 1L) 48 else 16
+    per_edge <- if (!is.null(devices)) 24 else 16
+    host_edge <- if (!is.null(devices)) 40 else 16
     host_bytes <- limit - 128 * 1024^2 - host_layout -
+        massive_umap_pair_reader_bytes(graph, host_batches) -
         min(chunk_rows, 8192L) * dimensions * 4
-    host_capacity <- host_bytes / (per_edge * host_batches)
+    host_capacity <- host_bytes / (host_edge * host_batches)
     if (csr) {
         target_bytes <- if (identical(graph$index_dtype, "uint64")) 16 else 8
         csr_bytes <- host_bytes - 8

@@ -13,7 +13,6 @@ umap_pair_input <- function(x) {
 }
 
 umap_pair_graph <- function(x, prefix, memory_limit, workers) {
-    umap_pair_feeder()
     before <- umap_pair_input(x)
     files <- paste0(prefix, c(".offsets.u64", ".pairs.u64", ".tiles.u64"))
     occupied <- c(files, paste0(prefix, ".pairwork"))
@@ -46,7 +45,10 @@ umap_pair_graph <- function(x, prefix, memory_limit, workers) {
 
 umap_pair_fit <- function(data, output, plan, checkpoint, resume) {
     input <- umap_pair_input(data)
-    if (!isTRUE(embedding_cuda_available_cpp())) stop(
+    if (plan$backend == "cuda" && is.null(plan$devices)) umap_pair_feeder()
+    if (plan$backend == "metal" && !isTRUE(embedding_metal_available_cpp()))
+        stop("Compressed UMAP requires native Metal.", call. = FALSE)
+    if (plan$backend == "cuda" && !isTRUE(embedding_cuda_available_cpp())) stop(
         "Compressed UMAP requires native CUDA.", call. = FALSE)
     size <- 4 * data$n_vertices * plan$dimensions
     output <- massive_float_output(output, 2 * size,
@@ -62,13 +64,16 @@ umap_pair_fit <- function(data, output, plan, checkpoint, resume) {
         checkpoint, resume)
     stage <- umap_pair_stage(data, prefix, plan, state)
     initial <- full_backed_init_stage(list(nrow = data$n_vertices), NULL,
-        paths, plan$dimensions, "cuda", plan$workers, plan$seed,
-        plan$memory_limit, NULL, FALSE, stage$state, stage$object)
+        paths, plan$dimensions, plan$backend, plan$workers, plan$seed,
+        plan$memory_limit, plan$devices, FALSE, stage$state, stage$object)
     fit <- massive_umap_optimize(stage$object, initial$object$layout, output,
         n_epochs = umap_size_defaults(data$n_vertices, data$k)$n_epochs,
         seed = plan$seed, chunk_rows = plan$chunk_rows,
-        memory_limit = plan$memory_limit, backend = "cuda",
-        n.cores = plan$workers, checkpoint = checkpoint,
+        memory_limit = plan$memory_limit, backend = plan$backend,
+        cpu_update = plan$update, checkpoint = checkpoint,
+        devices = plan$devices,
+        n.cores = if (plan$backend == "cpu" && plan$update == "sgd") 1L else
+            plan$workers,
         resume = resume && file.exists(paste0(output, ".checkpoint.rds")),
         checkpoint_every = 25L)
     fit$parameters$spectral_compression <- TRUE
@@ -94,9 +99,12 @@ umap_pair_stage <- function(data, prefix, plan, state, repair = 0) {
 
 umap_use_pairs <- function(x, backend, dimensions, mode, init, devices,
         layout_storage) {
-    identical(backend, "cuda") && is.null(devices) && is.null(init) &&
+    (backend %in% c("cpu", "metal") && dimensions %in% 2:3 &&
+        is.null(devices) || identical(backend, "cuda") &&
+            isTRUE(dimensions == 2L) && length(devices) <= 1L) &&
+        is.null(init) &&
         identical(layout_storage, "memory") && identical(mode, "fuzzy") &&
-        isTRUE(dimensions == 2L) && inherits(x, "fastEmbedR_massive_graph") &&
+        inherits(x, "fastEmbedR_massive_graph") &&
         identical(x$storage, "fixed_knn") && isTRUE(x$validated) &&
         identical(x$edge_value, "distance") &&
         identical(x$metric, "euclidean") &&
@@ -110,10 +118,12 @@ umap_pair_saved <- function(data, output, dimensions, backend, seed, cores,
         checkpoint, resume) {
     dimensions <- validate_n_components(dimensions)
     mode <- match.arg(mode, c("fuzzy", "binary"))
-    if (resident || !identical(update, "sgd") ||
-        !umap_use_pairs(data, resolve_embedding_backend(backend), dimensions,
-            mode, init, devices, layout)) stop(
-        "Saved KNN needs 2D file-backed fuzzy UMAP, one CUDA device, ",
+    backend <- resolve_embedding_backend(backend)
+    if (resident || !(identical(update, "sgd") ||
+        backend == "cpu" && identical(update, "synchronized")) ||
+        !umap_use_pairs(data, backend, dimensions, mode, init, devices,
+            layout)) stop(
+        "Saved KNN needs file-backed fuzzy UMAP on CPU, Metal or 2D CUDA, ",
         "a spectral start and validated 32-bit Euclidean neighbors. ",
         "Otherwise supply a prepared UMAP graph.", call. = FALSE)
     massive_checkpoint_validate_controls(checkpoint, resume)
@@ -122,7 +132,11 @@ umap_pair_saved <- function(data, output, dimensions, backend, seed, cores,
         !ordered_spectral_count(rows, 1, .Machine$integer.max)) stop(
         "Invalid UMAP seed or chunk size.", call. = FALSE)
     fastembedr_device_memory_limit(memory)
-    plan <- list(dimensions = dimensions, workers = resolve_n_cores(cores),
+    devices <- massive_validate_devices(devices, backend, data$n_vertices)
+    if (!is.null(devices) && !massive_nccl_available_cpp()) stop(
+        "Explicit CUDA devices require an NCCL build.", call. = FALSE)
+    plan <- list(backend = backend, update = update, devices = devices,
+        dimensions = dimensions, workers = resolve_n_cores(cores),
         seed = as.integer(seed), memory_limit = memory,
         chunk_rows = as.integer(rows))
     umap_pair_fit(data, output, plan, checkpoint, resume)
@@ -179,4 +193,16 @@ umap_pair_feeder <- function() {
         getOption("fastEmbedR.cuda_umap_graph_cache", TRUE)))) stop(
         "Compressed UMAP requires the CUDA row feeder. ",
         "Remove the CUDA graph cache override.", call. = FALSE)
+}
+
+# The packed directory contains offsets, not one weight per directed
+# edge. Check the native pre-scan against independent row boundaries.
+umap_pair_active_counts <- function(graph, devices, stream) {
+    active <- stream$owner_active_edges
+    totals <- massive_graph_owner_edge_counts(graph, devices)
+    if (!is.numeric(active) || length(active) != length(totals) ||
+        any(!is.finite(active)) || any(active < 0 | active > totals) ||
+        any(active != floor(active)) || !any(active > 0)) stop(
+        "Compressed CUDA UMAP has invalid owner counts.", call. = FALSE)
+    active
 }

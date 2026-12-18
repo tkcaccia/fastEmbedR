@@ -102,7 +102,8 @@ full_backed_umap_init <- function(data, paths, dimensions, backend,
     identity <- massive_checkpoint_input_files_identity(source)
     limit <- massive_memory_bytes(memory_limit)
     device_limit <- fastembedr_device_memory_limit(memory_limit)
-    initializer <- full_backed_umap_spectral_backend(backend)
+    initializer <- if (identical(graph$storage, "reciprocal")) backend else
+        full_backed_umap_spectral_backend(backend)
     signature <- if (checkpoint && initializer == "cuda") {
         massive_checkpoint_signature(list(
             implementation = massive_checkpoint_implementation_identity(),
@@ -126,7 +127,7 @@ full_backed_umap_init <- function(data, paths, dimensions, backend,
         reciprocal = identical(graph$storage, "reciprocal"))
     if (identical(graph$storage, "reciprocal") &&
         !isTRUE(built$reciprocal_graph)) stop(
-        "CUDA spectral initialization missed the compressed graph.",
+        "Spectral initialization missed the compressed graph.",
         call. = FALSE)
     if (!identical(identity,
             massive_checkpoint_input_files_identity(source))) stop(
@@ -135,7 +136,8 @@ full_backed_umap_init <- function(data, paths, dimensions, backend,
     return(list(layout = massive_matrix(paths$spectral,
         data$nrow, dimensions), fit = NULL,
         backend = initializer, method = switch(initializer,
-            metal = "mapped_graph_spectral",
+            metal = if (isTRUE(built$reciprocal_graph))
+                "reciprocal_graph_spectral" else "mapped_graph_spectral",
             cuda = if (built$cuda_streamed_edges_per_multiply > 0)
                 "partially_cached_graph_spectral" else
                 "cached_graph_spectral",
@@ -210,7 +212,9 @@ full_backed_pipeline_record <- function(fit, data, neighbors, graph,
             init = prepared$resources, optimize = fit$resources),
         graph_stage_cpu_workers = graph_workers,
         optimizer_cpu_workers = if (optimize_backend == "metal+cpu")
-            1L else fit_workers,
+            1L else if (optimize_backend == "cpu")
+                fit$resources$effective_cpu_workers %||% fit_workers else
+                    fit_workers,
         optimizer_stage_seconds = fit$optimizer_stage_seconds,
         stage_seconds = c(knn = knn_seconds, graph = graph_seconds,
             init = init_seconds, optimize = fit_seconds))

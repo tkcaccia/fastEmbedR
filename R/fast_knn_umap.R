@@ -308,7 +308,7 @@ gpu_resident_umap_metadata <- function(cfg, info, graph_mode, verbose) {
     cfg$graph_prep_backend <- paste0(
         "cuda_", graph_mode, "_union_device"
     )
-    cfg$graph_storage <- "native_cuda_device_row_major"
+    cfg$graph_storage <- "native_cuda_device_csr"
     cfg$sgd_loop <- "cuda_graph_row_warp_fused"
     cfg$gpu_transfer_policy <-
         "gpu_knn_device_pointers_no_knn_host_copy"
@@ -382,6 +382,8 @@ run_gpu_resident_umap <- function(gpu_knn, info, cfg, seed,
         identical(graph_mode, "binary"),
         as.integer(cfg$n_components)
     )
+    cfg$graph_nnz <- attr(layout, "cuda_union_edges")
+    cfg$cuda_graph_bytes <- attr(layout, "cuda_union_bytes")
     cfg$cuda_allocator <- attr(layout, "cuda_allocator")
     cfg$cuda_graph_capture <- attr(layout, "cuda_graph_capture")
     cfg$cuda_graph_scope <- attr(layout, "cuda_graph_scope")
@@ -901,6 +903,9 @@ finalize_prepared_umap <- function(layout, graph, init, cfg,
     cfg$initialization_reuse_hit <- init$reused
     cfg$init_backend <- init$backend
     cfg$native_optimizer_workers <- attr(layout, "native_optimizer_workers")
+    if (cfg$backend == "cuda") {
+        cfg$cuda_schedule_bytes <- attr(layout, "cuda_schedule_bytes")
+    }
     if (!is.null(init$resources)) cfg$init_resources <- init$resources
     wide <- identical(graph$offset_dtype, "uint64")
     tiled <- identical(attr(layout, "metal_optimizer_pipeline"),
@@ -912,6 +917,8 @@ finalize_prepared_umap <- function(layout, graph, init, cfg,
         paste0("epochs_per_sample_", cfg$graph_mode, "_csr")
     if (cfg$backend == "metal") {
         cfg$metal_graph_input <- attr(layout, "metal_graph_input")
+        cfg$metal_head_encoding <- attr(layout, "metal_head_encoding")
+        cfg$metal_active_edge_bytes <- attr(layout, "metal_active_edge_bytes")
         cfg$metal_csr_width <- attr(layout, "metal_csr_width")
         cfg$metal_truncated_edges <- attr(layout, "metal_truncated_edges")
         cfg$metal_cpu_warm_epochs <- attr(
@@ -1064,17 +1071,14 @@ umap_admit_wide_graph <- function(
     }
 }
 
-umap_build_csr_graph <- function(indices,
-                                    distances,
-                                    col_start,
-                                    n_cols,
-                                    edge_budget,
-                                    n_threads,
+umap_build_csr_graph <- function(indices, distances, col_start, n_cols,
+                                    edge_budget, n_threads,
                                     graph_mode = c("fuzzy", "binary"),
                                     allow_wide = FALSE,
                                     force_wide = FALSE,
                                     compact_cpu = FALSE,
-                                    compact_metal = FALSE) {
+                                    compact_metal = FALSE,
+                                    pair_cpu = FALSE) {
     graph_mode <- match.arg(graph_mode)
     rows <- nrow(indices)
     width <- if (identical(graph_mode, "binary")) n_cols else
@@ -1107,7 +1111,8 @@ umap_build_csr_graph <- function(indices,
         distances,
         as.integer(col_start), as.integer(n_cols), as.integer(edge_budget),
         as.integer(n_threads),
-        force_wide = force_wide
+        force_wide = force_wide,
+        pairs = pair_cpu && !force_wide && !umap_csr_needs_wide(rows, width)
     )
     graph$graph_mode <- "fuzzy"
     graph$metal_compact_resident <- metal_compact
@@ -1188,7 +1193,7 @@ umap_init_from_csr_graph <- function(graph,
         as.integer(cfg$n_threads),
         cfg$init_scale,
         as.integer(seed),
-        isTRUE(verbose)
+        isTRUE(verbose), pairs = isTRUE(graph$reciprocal)
     )
     graph_mode <- graph$graph_mode %||% cfg$graph_mode %||% "fuzzy"
     attr(init, "backend") <- paste0("cpu_", graph_mode, "_csr")

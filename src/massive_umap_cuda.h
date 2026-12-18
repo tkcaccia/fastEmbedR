@@ -3,6 +3,12 @@
 
 #include <cstddef>
 #include <cstdint>
+
+// A UMAP optimizer edge contains two IDs and the exact sampling period.
+// Fuzzy weights are needed to derive this schedule and to initialize the
+// layout, but objective zero never multiplies a gradient by the weight.
+constexpr std::size_t kUmapCudaScheduleBytes =
+  2u * sizeof(int) + sizeof(float);
 #ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
 #include <vector>
 #endif
@@ -107,7 +113,8 @@ extern "C" int fastembedr_massive_umap_multigpu_upload(
 extern "C" int fastembedr_massive_umap_multigpu_start_epoch(
     void* context);
 extern "C" int fastembedr_massive_umap_multigpu_cache_begin(
-    void* context, const unsigned long long* rank_edges);
+    void* context, const unsigned long long* rank_edges,
+    const std::size_t* batch_bounds);
 extern "C" int fastembedr_massive_umap_multigpu_cache_replay(
     void* context, int rank, int epoch);
 extern "C" int fastembedr_massive_umap_multigpu_step(

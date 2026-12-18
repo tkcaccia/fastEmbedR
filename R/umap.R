@@ -461,9 +461,10 @@ umap_input_storage <- function(data, landmarks, massive, automatic,
 #'   UMAP. Zero uses the faissR preset. A positive value requires CPU HNSW
 #'   and does not guarantee recall; audit the resulting graph separately.
 #' @param ... Reserved. Graph storage is selected automatically.
-#' @details For 2D file-backed fuzzy UMAP on one CUDA GPU with the default
-#'   spectral start and device layout, the graph builder stores each pair
-#'   once. This applies to fixed-width Euclidean KNN with 32-bit IDs, from
+#' @details With a spectral start and an in-memory layout, file-backed
+#'   fuzzy UMAP stores each pair once for 2D or 3D on CPU and Metal and
+#'   for 2D on one CUDA GPU. This applies to Euclidean KNN with a fixed
+#'   number of neighbors and 32-bit IDs, from
 #'   the matrix workflow or from [massive_knn_graph()]. A single float32
 #'   weight represents both directions. The reader restores the original
 #'   neighbor order for both stages. Available RAM and VRAM bound the
@@ -472,6 +473,11 @@ umap_input_storage <- function(data, landmarks, massive, automatic,
 #'   must finish before reuse. The saved-KNN route saves optimizer
 #'   checkpoints every 25 epochs. Other routes retain their existing
 #'   representation. No backend or storage mode is changed.
+#' @details Resident fuzzy UMAP can share a weight between reciprocal
+#'   edges on CPU. CUDA uses a compact edge schedule or a sparse graph
+#'   built on the device. Metal marks the head of each group of edges
+#'   to avoid repeating the source ID. The memory savings depend on the
+#'   backend and on which stage accounts for the peak allocation.
 #' @details Landmark mode fits the requested fuzzy or binary UMAP graph on the
 #' landmark rows, projects the remaining rows with query-to-reference KNN, and
 #' optionally refines only projected rows while landmark coordinates remain

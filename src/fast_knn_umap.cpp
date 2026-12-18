@@ -1598,7 +1598,8 @@ auto build_graph_csr_native_direct_values_typed(
                                                     const int n_cols,
                                                     const bool schedule = true,
                                                     const bool binary = false,
-                                                    const bool float_input = true) {
+                                                    const bool float_input = true,
+                                                    bool pairs = false) {
   const int n = indices.nrow();
   const int k = n_cols;
   const int kept_k = std::min(k, std::max(1, edge_budget));
@@ -1784,7 +1785,7 @@ auto build_graph_csr_native_direct_values_typed(
         ++in_pos;
       }
 
-      if (neighbor == i) continue;
+      if (neighbor == i || (pairs && neighbor < i)) continue;
       const float weight = forward + reverse - forward * reverse;
       if (!std::isfinite(weight) || weight <= 1.0e-6f) continue;
       write_edge(output_pos++, neighbor, weight);
@@ -3300,43 +3301,20 @@ NumericMatrix optimize_layout_csr(const int n,
           spectral_rows.push_back(row);
           spectral_pos.push_back(static_cast<int>(pos));
         }
-        if (weights[pos] >= min_sample_weight) {
+        if ((n_epochs > 0 || spectral_pos.empty()) &&
+            weights[pos] >= min_sample_weight) {
           active_rows.push_back(row);
           active_pos.push_back(static_cast<EdgePosition>(pos));
         }
       }
     });
-  if (active_pos.empty()) Rcpp::stop("The CSR graph has no edges sampled by n_epochs.");
+  if (active_pos.empty() && (n_epochs > 0 || spectral_pos.empty()))
+    Rcpp::stop("The CSR graph has no edges sampled by n_epochs.");
   if (!use_init_embedding && spectral_pos.empty()) {
     spectral_rows = active_rows;
     spectral_pos.reserve(active_pos.size());
     for (const auto pos : active_pos) {
       spectral_pos.push_back(static_cast<int>(pos));
-    }
-  }
-
-  std::vector<int> active_tails(active_pos.size());
-  std::vector<float> epochs_per_sample(active_pos.size());
-  std::vector<float> epoch_of_next_sample(active_pos.size());
-  std::vector<float> epochs_per_negative_sample(active_pos.size());
-  std::vector<float> epoch_of_next_negative_sample(active_pos.size());
-
-  for (std::size_t i = 0; i < active_pos.size(); ++i) {
-    active_tails[i] = neighbors[active_pos[i]] - index_offset;
-    if (has_precomputed_schedule) {
-      epochs_per_sample[i] =
-        (*precomputed_epochs_per_sample)[static_cast<std::size_t>(active_pos[i])];
-    } else {
-      const double w = std::max(static_cast<double>(weights[active_pos[i]]), 1e-6);
-      epochs_per_sample[i] = static_cast<float>(max_weight / w);
-    }
-    epoch_of_next_sample[i] = epochs_per_sample[i];
-    if (negative_sample_rate > 0) {
-      epochs_per_negative_sample[i] = epochs_per_sample[i] / negative_sample_rate;
-      epoch_of_next_negative_sample[i] = epochs_per_negative_sample[i];
-    } else {
-      epochs_per_negative_sample[i] = std::numeric_limits<float>::infinity();
-      epoch_of_next_negative_sample[i] = std::numeric_limits<float>::infinity();
     }
   }
 
@@ -3356,12 +3334,43 @@ NumericMatrix optimize_layout_csr(const int n,
       scale_embedding_sdev(embedding, init_scale);
     }
   }
-  const std::size_t active_edge_count = active_pos.size();
-  release_vector(active_pos);
+  // Initialization and mutable optimizer state never need to coexist.
   release_vector(spectral_rows);
   release_vector(spectral_pos);
-  if (n_epochs == 0) {
-    return embedding;
+  if (n_epochs == 0) return embedding;
+
+  // Position indices are dead after conversion to update periods.
+  // Reuse their storage for targets when both use 32-bit integers.
+  const auto active_edge_count = active_pos.size();
+  std::vector<float> epochs_per_sample(active_edge_count);
+  std::vector<int> active_tails;
+  if constexpr (std::is_same_v<EdgePosition, int>)
+    active_tails.swap(active_pos);
+  else
+    active_tails.resize(active_edge_count);
+  for (std::size_t i = 0; i < active_edge_count; ++i) {
+    const auto pos = static_cast<std::size_t>(
+      std::is_same_v<EdgePosition, int> ? active_tails[i] : active_pos[i]);
+    active_tails[i] = neighbors[pos] - index_offset;
+    if (has_precomputed_schedule) {
+      epochs_per_sample[i] = (*precomputed_epochs_per_sample)[pos];
+    } else {
+      const double w = std::max(static_cast<double>(weights[pos]), 1e-6);
+      epochs_per_sample[i] = static_cast<float>(max_weight / w);
+    }
+  }
+  release_vector(active_pos);
+  std::vector<float> epoch_of_next_sample(epochs_per_sample);
+  std::vector<float> epochs_per_negative_sample(active_edge_count);
+  std::vector<float> epoch_of_next_negative_sample(active_edge_count);
+  for (std::size_t i = 0; i < active_edge_count; ++i) {
+    if (negative_sample_rate > 0) {
+      epochs_per_negative_sample[i] = epochs_per_sample[i] / negative_sample_rate;
+      epoch_of_next_negative_sample[i] = epochs_per_negative_sample[i];
+    } else {
+      epochs_per_negative_sample[i] = std::numeric_limits<float>::infinity();
+      epoch_of_next_negative_sample[i] = std::numeric_limits<float>::infinity();
+    }
   }
 
   const double spread = 1.0;
@@ -4187,7 +4196,8 @@ Rcpp::List umap_graph_csr_float_cpp(IntegerMatrix indices,
                                     int n_cols,
                                     int edge_budget,
                                     int n_threads,
-                                    bool force_wide = false) {
+                                    bool force_wide = false,
+                                    bool pairs = false) {
   const auto dims = distance_sexp_dims(distances);
   if (indices.nrow() != dims.first || indices.ncol() != dims.second) {
     Rcpp::stop("indices and distances must have the same dimensions");
@@ -4226,15 +4236,18 @@ Rcpp::List umap_graph_csr_float_cpp(IntegerMatrix indices,
   const auto offset_plan = fastembedr_csr_offset_plan(n, kept_k);
   if (force_wide || offset_plan.kind ==
       FastembedrCsrOffsetKind::Uint64) {
+    if (pairs) Rcpp::stop("Resident pairs require narrow CSR offsets.");
     return build_graph_csr_native_direct_values_typed<std::uint64_t, true>(
       indices, std::move(distance_values), edge_budget, n_threads,
       index_offset, col_start, n_cols, false, false,
       is_float32_s4(distances));
   }
-  CsrGraphNative graph = build_graph_csr_native_direct_values(
+  CsrGraphNative graph = build_graph_csr_native_direct_values_typed<int>(
     indices, std::move(distance_values), edge_budget, n_threads,
-    index_offset, col_start, n_cols
+    index_offset, col_start, n_cols, !pairs, false, true, pairs
   );
+  if (pairs && graph.neighbors.size() > INT_MAX / 2)
+    Rcpp::stop("Resident pair expansion exceeds narrow CSR offsets.");
 
   return Rcpp::List::create(
     Rcpp::Named("offsets") = Rcpp::wrap(graph.offsets),
@@ -4243,7 +4256,9 @@ Rcpp::List umap_graph_csr_float_cpp(IntegerMatrix indices,
     Rcpp::Named("epochs_per_sample") = Rcpp::wrap(graph.epochs_per_sample),
     Rcpp::Named("max_weight") = graph.max_weight,
     Rcpp::Named("n") = indices.nrow(),
-    Rcpp::Named("nnz") = static_cast<int>(graph.neighbors.size()),
+    Rcpp::Named("nnz") = static_cast<int>(graph.neighbors.size()) *
+      (pairs ? 2 : 1),
+    Rcpp::Named("reciprocal") = pairs,
     Rcpp::Named("offset_dtype") = "int32",
     Rcpp::Named("distance_type") = is_float32_s4(distances) ? "float32" : "double"
   );
@@ -4532,6 +4547,53 @@ NumericMatrix umap_cuda_diffusion_init_csr_cpp(IntegerVector offsets,
   );
 }
 
+// Recover sorted directed rows from the zero-based upper triangle. Rows
+// receive smaller neighbors in ascending source order, then larger ones.
+// This preserves both spectral sums and the directed RNG/update schedule.
+static CsrGraphNative expand_cpu_pairs(
+    const IntegerVector& offsets, const IntegerVector& targets,
+    const std::vector<float>& weights) {
+  if (offsets.size() < 3 || offsets.size() > INT_MAX || offsets[0] ||
+      targets.size() > INT_MAX / 2 || !targets.size() ||
+      static_cast<std::size_t>(targets.size()) != weights.size())
+    Rcpp::stop("Invalid resident UMAP pair dimensions.");
+  const int n = offsets.size() - 1;
+  if (offsets[n] != targets.size())
+    Rcpp::stop("Incomplete resident UMAP pair offsets.");
+  CsrGraphNative graph;
+  graph.offsets.resize(n + 1);
+  for (int i = 0; i < n; ++i) {
+    if (offsets[i] > offsets[i + 1] || offsets[i + 1] > targets.size())
+      Rcpp::stop("Invalid resident UMAP pair offsets.");
+    int last = i;
+    graph.offsets[i + 1] += offsets[i + 1] - offsets[i];
+    for (int j = offsets[i]; j < offsets[i + 1]; ++j) {
+      const int y = targets[j];
+      if (y <= last || y >= n || !(weights[j] > 0) ||
+          !std::isfinite(weights[j]))
+        Rcpp::stop("Invalid resident UMAP pair endpoints or weights.");
+      last = y;
+      ++graph.offsets[y + 1];
+    }
+  }
+  std::partial_sum(graph.offsets.begin(), graph.offsets.end(),
+                   graph.offsets.begin());
+  graph.neighbors.resize(graph.offsets[n]);
+  graph.weights.resize(graph.offsets[n]);
+  auto cursor = graph.offsets;
+  for (int i = 0; i < n; ++i) {
+    if ((i & 65535) == 0) Rcpp::checkUserInterrupt();
+    for (int j = offsets[i]; j < offsets[i + 1]; ++j) {
+      const int y = targets[j];
+      const int a = cursor[i]++, b = cursor[y]++;
+      graph.neighbors[a] = y;
+      graph.neighbors[b] = i;
+      graph.weights[a] = graph.weights[b] = weights[j];
+    }
+  }
+  return graph;
+}
+
 // [[Rcpp::export]]
 NumericMatrix fast_knn_umap_csr_init_cpp(IntegerVector offsets,
                                          IntegerVector neighbors,
@@ -4544,7 +4606,8 @@ NumericMatrix fast_knn_umap_csr_init_cpp(IntegerVector offsets,
                                          double repulsion_strength,
                                          int n_threads,
                                          int seed,
-                                         bool verbose) {
+                                         bool verbose,
+                                    bool pairs = false) {
   if (offsets.size() < 2) Rcpp::stop("CSR offsets must have length at least two");
   std::vector<float> weights_f = copy_float_vector_sexp(weights, "CSR weights");
   if (static_cast<std::size_t>(neighbors.size()) != weights_f.size()) {
@@ -4561,6 +4624,15 @@ NumericMatrix fast_knn_umap_csr_init_cpp(IntegerVector offsets,
   const int n = offsets.size() - 1;
   if (init_embedding.nrow() != n) {
     Rcpp::stop("init_embedding row count must match CSR graph");
+  }
+  if (pairs) {
+    auto graph = expand_cpu_pairs(offsets, neighbors, weights_f);
+    release_vector(weights_f);
+    return optimize_layout_csr(
+      n, init_embedding.ncol(), graph.offsets, graph.neighbors,
+      graph.weights, 0, n_epochs, min_dist, negative_sample_rate,
+      learning_rate, repulsion_strength, 1, n_threads, R_NaReal, seed,
+      verbose, init_embedding, true);
   }
   const int index_offset = validate_csr_inputs(offsets, neighbors, weights_f);
   return optimize_layout_csr(
@@ -5061,7 +5133,8 @@ NumericMatrix fast_knn_umap_csr_cpp(IntegerVector offsets,
                                     int n_threads,
                                     double init_scale,
                                     int seed,
-                                    bool verbose) {
+                                    bool verbose,
+                                    bool pairs = false) {
   if (offsets.size() < 2) Rcpp::stop("CSR offsets must have length at least two");
   std::vector<float> weights_f = copy_float_vector_sexp(weights, "CSR weights");
   if (static_cast<std::size_t>(neighbors.size()) != weights_f.size()) {
@@ -5077,6 +5150,15 @@ NumericMatrix fast_knn_umap_csr_cpp(IntegerVector offsets,
   if (n_threads < 1) Rcpp::stop("n_threads must be positive");
 
   const int n = offsets.size() - 1;
+  if (pairs) {
+    auto graph = expand_cpu_pairs(offsets, neighbors, weights_f);
+    release_vector(weights_f);
+    return optimize_layout_csr(
+      n, n_components, graph.offsets, graph.neighbors, graph.weights, 0,
+      n_epochs, min_dist, negative_sample_rate, learning_rate,
+      repulsion_strength, spectral_n_iter, n_threads, init_scale, seed,
+      verbose);
+  }
   const int index_offset = validate_csr_inputs(offsets, neighbors, weights_f);
   return optimize_layout_csr(
     n, n_components, offsets, neighbors, weights_f, index_offset, n_epochs, min_dist,

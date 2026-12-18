@@ -137,7 +137,7 @@ raw_csr_umap_init <- function(graph, output, n_components, backend,
         seed, n.cores, graph_mode, memory_limit) {
     mode <- massive_umap_graph_mode(graph)
     if (!isTRUE(graph$validated) || !isTRUE(graph$symmetrized) ||
-        !isTRUE(graph$storage %in% c("csr", "wide_csr")) ||
+        !isTRUE(graph$storage %in% c("csr", "wide_csr", "reciprocal")) ||
         !isTRUE(mode %in% c("fuzzy", "binary"))) stop(
         "Raw UMAP initialization needs a validated symmetric UMAP CSR graph.",
         call. = FALSE)
@@ -157,17 +157,21 @@ raw_csr_umap_init <- function(graph, output, n_components, backend,
     started <- proc.time()[[3L]]
     built <- massive_spectral_init_stream_cpp(paths[[1L]], paths[[2L]],
         paths[[3L]], graph$n_vertices, output, dimensions, 50L, seed,
-        8192L, limit, cpu_workers = resolve_n_cores(n.cores))
+        8192L, limit, cpu_workers = resolve_n_cores(n.cores),
+        reciprocal = identical(graph$storage, "reciprocal"))
     if (!identical(identity, massive_checkpoint_input_files_identity(paths)))
         stop("UMAP graph changed during spectral initialization.",
             call. = FALSE)
     if (!identical(built$backend_used, "native_cpu_streamed_spectral") ||
-        !identical(built$index_dtype, graph$index_dtype)) stop(
+        !identical(built$index_dtype, graph$index_dtype) ||
+        !identical(built$reciprocal_graph,
+            identical(graph$storage, "reciprocal"))) stop(
         "Native UMAP initialization changed its backend or graph ID width.",
         call. = FALSE)
     list(layout = massive_matrix(output, graph$n_vertices, dimensions),
-        method = "streamed_csr_spectral", backend = "cpu",
-        graph_mode = mode, spectral_compression = FALSE, resources = built,
+        method = if (built$reciprocal_graph) "streamed_pair_spectral" else
+            "streamed_csr_spectral", backend = "cpu", graph_mode = mode,
+        spectral_compression = built$reciprocal_graph, resources = built,
         seconds = proc.time()[[3L]] - started)
 }
 
