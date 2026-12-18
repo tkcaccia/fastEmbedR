@@ -40,7 +40,8 @@ full_backed_pipeline_paths <- function(data, output, dimensions,
         paste0(paths$knn, ".weights.f32"))
     graph_files <- c(full_backed_artifact_paths(paths$graph,
         c(".fuzzy.rds", ".affinity.rds")),
-        paste0(paths$graph, c(".work", ".sort-checkpoint.rds")))
+        paste0(paths$graph, c(".work", ".sort-checkpoint.rds",
+            ".pairs.u64", ".tiles.u64", ".pairwork")))
     pca_files <- if (is.null(init)) c(paths$pca,
         paste0(paths$pca, ".manifest.rds"),
         paste0(paths$pca, ".checkpoint.rds"),
@@ -121,7 +122,12 @@ full_backed_umap_init <- function(data, paths, dimensions, backend,
         device_memory_limit = device_limit,
         cpu_workers = resolve_n_cores(n.cores),
         stream_cuda = initializer == "cuda",
-        checkpoint_signature = signature)
+        checkpoint_signature = signature,
+        reciprocal = identical(graph$storage, "reciprocal"))
+    if (identical(graph$storage, "reciprocal") &&
+        !isTRUE(built$reciprocal_graph)) stop(
+        "CUDA spectral initialization missed the compressed graph.",
+        call. = FALSE)
     if (!identical(identity,
             massive_checkpoint_input_files_identity(source))) stop(
         "UMAP graph changed during spectral initialization.",
@@ -289,8 +295,7 @@ run_full_backed_umap <- function(data, landmarks, n_neighbors,
     workers <- resolve_n_cores(n.cores)
     full_backed_umap_layout_controls(data$nrow, backend, layout_storage,
         devices, cpu_update, init)
-    fit_workers <- if (backend == "cpu" &&
-        cpu_update == "synchronized") workers else 1L
+    fit_workers <- if (cpu_update == "synchronized") workers else 1L
     k <- n_neighbors %||% auto_embedding_k(data$nrow, "umap")
     k <- validate_precompute_k(k, data$nrow - 1L, "nrow(data) - 1")
     full_backed_validate_init(data, init, n_components)
@@ -303,18 +308,19 @@ run_full_backed_umap <- function(data, landmarks, n_neighbors,
     knn <- full_backed_knn_stage(data, k, backend, workers,
         paths, memory_limit, devices, request$state, target_recall)
     graph_stage <- full_backed_prepare_umap_graph(data, knn, paths,
-        memory_limit, keep_knn, workers, graph_mode)
+        memory_limit, keep_knn, workers, graph_mode, umap_use_pairs(knn$object,
+            backend, n_components, graph_mode, init, devices, layout_storage))
     prepared_stage <- full_backed_init_stage(data, init, paths,
         n_components, backend, workers, seed, memory_limit,
         devices, FALSE, graph_stage$state, graph = graph_stage$object)
-    graph <- graph_stage$object
-    prepared <- prepared_stage$object
-    optimized <- full_backed_umap_fit(graph, prepared$layout,
+    optimized <- full_backed_umap_fit(graph_stage$object,
+        prepared_stage$object$layout,
         paths, n_components, seed, backend, fit_workers,
         chunk_rows, memory_limit, devices, layout_storage,
         cpu_update, checkpoint)
     fit <- full_backed_pipeline_record(optimized$fit, data,
-        knn$object, graph, prepared, knn$seconds, graph_stage$seconds,
+        knn$object, graph_stage$object, prepared_stage$object,
+        knn$seconds, graph_stage$seconds,
         prepared_stage$seconds, optimized$seconds,
         workers, fit_workers, backend, keep_knn, memory_limit)
     full_backed_checkpoint_finalize(prepared_stage$state, fit,

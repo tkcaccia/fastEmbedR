@@ -8,10 +8,8 @@
 #' @param manifest Path to its small RDS manifest from the graph producer.
 #' @param manifest_sha256 Expected SHA-256 of the manifest from the
 #'   producer's trusted record, as 64 lowercase hexadecimal characters.
-#' @param raw_graph Optional validated raw fuzzy CSR graph for a one-call
-#'   [umap()] fit. Use [massive_umap_fuzzy_graph()] or [massive_fuzzy_graph()]
-#'   to obtain the descriptor. The optimizer requires the exact raw graph
-#'   represented in the archive. Omit this for initialization alone.
+#' @param raw_graph Reserved for backward compatibility. Leave this `NULL`.
+#'   For a complete compressed CUDA fit, pass the saved KNN to [umap()].
 #' @param direct_io Use checked Linux direct reads instead of buffered reads.
 #' @param prefetch Prepare up to eight consecutive archive frames together
 #'   while queued GPU work can continue. Requires `direct_io = TRUE`,
@@ -34,13 +32,15 @@
 #' source with `FASTEMBEDR_USE_ORDERED_SPECTRAL=1`, CUDA enabled, and the
 #' development libraries for LZ4, libcrypto and zlib.
 #'
-#' @return A `fastEmbedR_umap_spectral_archive` descriptor for [umap_init()]
-#'   or [umap()] with `spectral_compression = TRUE`.
+#' @return A `fastEmbedR_umap_spectral_archive` descriptor for [umap_init()].
 #' @seealso [umap_init()], [umap()]
 #' @export
 open_umap_spectral_archive <- function(path, manifest, manifest_sha256,
         raw_graph = NULL, direct_io = FALSE, prefetch = FALSE,
         tail_cache_bytes = 0) {
+    if (!is.null(raw_graph)) stop(
+        "For a full compressed fit, pass the saved KNN directly to umap().",
+        call. = FALSE)
     archive <- structure(list(path = ordered_spectral_file(path),
         manifest = ordered_spectral_file(manifest),
         manifest_sha256 = manifest_sha256, raw_graph = raw_graph,
@@ -216,53 +216,6 @@ ordered_spectral_solve <- function(x, spec, output, plan) {
         seconds = seconds, verification_seconds = proc.time()[[3L]] - started)
 }
 
-ordered_spectral_raw_graph <- function(graph, spec) {
-    if (!inherits(graph, "fastEmbedR_massive_graph") ||
-        !isTRUE(graph$validated) ||
-        !identical(graph$storage, "csr") ||
-        !identical(graph$index_dtype, "uint32") ||
-        !identical(graph$offset_dtype, "uint64") ||
-        !isTRUE(graph$symmetrized) ||
-        !identical(massive_umap_graph_mode(graph), "fuzzy") ||
-        !isTRUE(graph$n_vertices == spec$rows) ||
-        !isTRUE(graph$n_edges == spec$edges)) stop(
-        "One-call compressed UMAP needs the matching prepared raw fuzzy CSR.",
-        call. = FALSE)
-    paths <- c(graph$offsets_path, graph$indices_path, graph$weights_path)
-    identity <- massive_checkpoint_validated_graph_identity(graph, paths)
-    hashes <- unname(tools::sha256sum(paths))
-    if (!identical(hashes, unname(spec$csr_sha256)) ||
-        !identical(identity, massive_checkpoint_input_files_identity(paths)))
-        stop("Raw UMAP optimizer graph does not match the exact A2 graph.",
-            call. = FALSE)
-    list(paths = paths, identity = identity)
-}
-
-ordered_spectral_fit <- function(data, output, plan) {
-    spec <- ordered_spectral_manifest(data)
-    size <- 4 * spec$rows * plan$dimensions
-    output <- massive_float_output(output, 2 * size)
-    spectral <- sub("[.][fF]32$", ".spectral.f32", output)
-    if (file.exists(paste0(output, ".checkpoint.rds")) ||
-        length(Sys.glob(paste0(output, ".epoch_*.f32*")))) stop(
-        "Existing optimizer checkpoint is incompatible with this request.",
-        call. = FALSE)
-    started <- proc.time()[[3L]]
-    raw <- ordered_spectral_raw_graph(data$raw_graph, spec)
-    custody <- proc.time()[[3L]] - started
-    start <- ordered_spectral_solve(data, spec, spectral, plan)
-    if (!identical(raw$identity, massive_checkpoint_input_files_identity(
-        raw$paths))) stop("Raw optimizer graph changed during initialization.",
-            call. = FALSE)
-    fit <- massive_umap_optimize(data$raw_graph, start$layout, output,
-        seed = plan$seed, chunk_rows = plan$chunk_rows,
-        memory_limit = plan$memory_limit, backend = "cuda")
-    fit$parameters$spectral_compression <- TRUE
-    fit$initialization <- start
-    fit$initialization$raw_graph_verification_seconds <- custody
-    fit
-}
-
 ordered_spectral_validate_io <- function(built, io, plan) {
     direct <- built$ordered_graph_direct_io
     packed <- built$ordered_stream_packed_cuda
@@ -291,27 +244,4 @@ ordered_spectral_validate_io <- function(built, io, plan) {
             !isTRUE(packed$unique_wire_reads == packed$frame_windows))))) stop(
         "Ordered UMAP did not use the requested packed frame-window policy.",
         call. = FALSE)
-}
-
-ordered_spectral_public_fit <- function(data, output, plan, call, init,
-        checkpoint, resume, landmarks, storage, massive) {
-    allowed <- c("data", "output", "n_components", "seed", "backend",
-        "n.cores", "graph_mode", "memory_limit", "chunk_rows", "storage",
-        "massive", "init", "checkpoint", "resume", "landmarks",
-        "spectral_compression")
-    extra <- setdiff(names(as.list(call)[-1L]), allowed)
-    if (length(extra)) stop("Unsupported compressed UMAP arguments: ",
-        paste(extra, collapse = ", "), ".", call. = FALSE)
-    if (!is.null(init) || !identical(landmarks, FALSE)) stop(
-        "Compressed UMAP cannot use supplied coordinates or landmarks.",
-        call. = FALSE)
-    if (!identical(checkpoint, FALSE) || !identical(resume, FALSE)) stop(
-        "Compressed UMAP checkpointing is not qualified.", call. = FALSE)
-    if ((!is.null(storage) &&
-        !isTRUE(storage %in% c("auto", "file_backed"))) ||
-        !isTRUE(massive %in% c("off", "full", "out_of_core_graph"))) stop(
-        "Compressed UMAP requires file-backed full-graph storage.",
-        call. = FALSE)
-    force(plan)
-    ordered_spectral_fit(data, output, plan)
 }

@@ -442,6 +442,10 @@ run_massive_umap_graph <- function(data, init, output, n_components,
         stop("Full-graph UMAP accepts a prepared fuzzy graph or binary ",
             "graph, not preprocessing or landmark controls.", call. = FALSE)
     }
+    if (identical(data$storage, "fixed_knn")) return(umap_pair_saved(
+        data, output, n_components, backend, seed, n.cores, graph_mode,
+        memory_limit, chunk_rows, init, devices, layout_storage, cpu_update,
+        resident_graph, checkpoint, resume))
     if (!identical(graph_mode, c("fuzzy", "binary")) &&
         !identical(massive_umap_graph_mode(data), match.arg(graph_mode,
             c("fuzzy", "binary")))) stop(

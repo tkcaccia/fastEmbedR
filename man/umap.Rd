@@ -38,16 +38,14 @@ umap(
   ef_search = 0L,
   storage = NULL,
   target_recall = NULL,
-  ...,
-  spectral_compression = FALSE
+  ...
 )
 }
 \arguments{
 \item{data}{Numeric matrix/data frame, \code{float::float32} matrix,
 \code{\link[=massive_matrix]{massive_matrix()}} descriptor, prepared file-backed fuzzy or binary graph,
-a list containing KNN \code{indices} and \code{distances}, or a descriptor from
-
-\code{\link{open_umap_spectral_archive}} with a matching raw fuzzy CSR.}
+a list containing KNN \code{indices} and \code{distances}, or a validated
+\code{\link[=massive_knn_graph]{massive_knn_graph()}} for the compressed CUDA fit.}
 
 \item{n_neighbors}{Number of non-self neighbors. \code{NULL} chooses the package
 default for the data size.}
@@ -131,7 +129,8 @@ to \code{n_neighbors}.}
 \item{massive}{\code{"off"} (default), experimental \code{"landmark"},
 or \code{"out_of_core_graph"}. When omitted, a prepared file-backed graph
 selects full-graph mode; a file-backed matrix selects a full fit unless
-landmarks are supplied. A file-backed graph fit needs file-backed \code{init}.
+landmarks are supplied. A prepared weighted graph needs file-backed
+\code{init}. Eligible saved KNN inputs compute their own spectral start.
 Build the graph with \code{\link[=massive_umap_fuzzy_graph]{massive_umap_fuzzy_graph()}}. CUDA full-graph fits
 keep the 2D or 3D coordinate layout on the selected devices.
 Above the signed 32-bit row limit, file-backed CUDA uses the active
@@ -196,7 +195,8 @@ Resident matrix fits cannot checkpoint or resume. Resident saved-graph
 fits can save completed optimizer epochs. A one-call
 file-backed fit records source-identified stages and uses the
 restartable global graph sort, which needs more SSD space than the
-default bucketed sort.}
+default bucketed sort. The paired CUDA graph uses temporary
+buckets and checkpoints the completed graph instead.}
 
 \item{resume}{Continue a matching interrupted file-backed workflow.
 Changed input, backend, or fit controls fail without recomputation.
@@ -231,18 +231,7 @@ to a file. This route accepts exact row counts through \code{2^32 - 1}.}
 Non-default tiers require resident or full file-backed input without
 landmarks or supplied KNN. An exact KNN route remains exact.}
 
-\item{...}{Unused. Supply \code{spectral_compression} by its full name.}
-
-\item{spectral_compression}{Logical scalar. Defaults to \code{FALSE}.
-\code{TRUE} uses an authenticated A2 archive for CUDA fuzzy spectral
-initialization and then the matching verified raw CSR for optimization.
-This route requires an ordered Linux CUDA build, explicit
-\code{backend = "cuda"}, two or three components, and a new output.
-It rejects checkpointing, supplied initialization and landmarks.
-Both graph formats, the spectral start and the final output must
-fit on disk. The call creates no archive and retains the input
-graphs. Use \code{\link[=umap_init]{umap_init()}} followed by ordinary file-backed
-\code{\link[=umap]{umap()}} on the matching raw graph when disk cannot hold both.}
+\item{...}{Reserved. Graph storage is selected automatically.}
 }
 \value{
 Resident matrix fits return a \code{fastEmbedR_embedding}; landmark fits
@@ -288,6 +277,18 @@ Arbitrary \code{min_dist}, \code{spread}, epoch, learning-rate, negative-samplin
 optimizer-mode sweeps should use a
 general-purpose UMAP implementation; fastEmbedR does not claim API or
 parameter interchangeability with those packages.
+
+For 2D file-backed fuzzy UMAP on one CUDA GPU with the default
+spectral start and device layout, the graph builder stores each pair
+once. This applies to fixed-width Euclidean KNN with 32-bit IDs, from
+the matrix workflow or from \code{\link[=massive_knn_graph]{massive_knn_graph()}}. A single float32
+weight represents both directions. The reader restores the original
+neighbor order for both stages. Available RAM and VRAM bound the
+graph cache. The output records the representation and cache use.
+A supplied KNN is preserved. With checkpointing, graph construction
+must finish before reuse. The saved-KNN route saves optimizer
+checkpoints every 25 epochs. Other routes retain their existing
+representation. No backend or storage mode is changed.
 
 Landmark mode fits the requested fuzzy or binary UMAP graph on the
 landmark rows, projects the remaining rows with query-to-reference KNN, and

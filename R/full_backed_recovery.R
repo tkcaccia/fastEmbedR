@@ -5,7 +5,9 @@ full_backed_checkpoint_open <- function(data, paths, controls,
     signature <- massive_checkpoint_signature(list(
         version = 1L,
         implementation = massive_checkpoint_implementation_identity(),
-        input = massive_checkpoint_source_identity(data),
+        input = if (identical(data$storage, "fixed_knn"))
+            massive_graph_preparation_identity(data) else
+            massive_checkpoint_source_identity(data),
         paths = paths, controls = controls))
     if (!resume) {
         if (file.exists(paths$checkpoint)) stop(
@@ -105,13 +107,15 @@ full_backed_knn_stage <- function(data, k, backend, workers,
 }
 
 full_backed_prepare_umap_graph <- function(data, knn, paths,
-        memory_limit, keep_knn, workers, graph_mode) {
+        memory_limit, keep_knn, workers, graph_mode, paired = FALSE) {
     started <- proc.time()[[3L]]
     stages <- knn$state$stages
     neighbors <- knn$object
     if (is.null(stages$graph) && is.null(stages$membership))
         neighbors <- repair_embedding_neighbors_if_available(data, neighbors,
             1L, memory_limit, workers)
+    if (paired) return(umap_pair_matrix_stage(neighbors, paths, workers,
+        memory_limit, keep_knn, knn$state, proc.time()[[3L]] - started))
     full_backed_umap_graph_stage(neighbors, paths, memory_limit, keep_knn,
         workers, knn$state, graph_mode, proc.time()[[3L]] - started)
 }

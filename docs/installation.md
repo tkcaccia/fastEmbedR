@@ -104,45 +104,39 @@ route uses one CUDA device, a verified packed rank-30 graph, a file-backed
 The benchmark recipe and graph preparation tools are in the
 [fastEmbedR companion repository](https://github.com/tkcaccia/fastEmbedR-extra).
 
-### Compressed UMAP spectral initialization
+### One compressed graph for CUDA UMAP
 
-Add `FASTEMBEDR_USE_ORDERED_SPECTRAL=1` to the strict CUDA installation
-above on Linux. Install the development libraries for LZ4, libcrypto
-and zlib. This build option is off by default. The R argument
-`spectral_compression` also defaults to `FALSE`.
-
-A verified graph producer supplies a local ordered A2 fuzzy graph, its
-RDS manifest and the trusted SHA-256 of that manifest. The R call opens
-the existing archive and verifies the full compressed content and the
-decoded CSR digests before initializing a layout on one CUDA device.
+The standard CUDA build accepts a validated, file-backed Euclidean KNN
+graph with 32-bit IDs. For 2D fuzzy UMAP with spectral initialization
+and a device layout on one CUDA GPU, the package stores each pair once.
+It also selects this representation for eligible file-backed matrix fits.
+The builder can merge tiles for up to 2,048 neighbors per row, subject
+to available memory. Supply a new output and keep the input files unchanged.
 
 ```r
-archive <- fastEmbedR::open_umap_spectral_archive(
-    archive_path, manifest_path, expected_manifest_sha256
-)
-start <- fastEmbedR::umap_init(
-    archive, backend = "cuda", spectral_compression = TRUE,
-    output = start_path, memory_limit = limits
+knn <- fastEmbedR::massive_knn_graph("knn", n_vertices = n, k = 30L)
+fit <- fastEmbedR::umap(
+    knn, backend = "cuda", n.cores = 8L, seed = 42L,
+    storage = "file_backed", output = "layout.f32",
+    checkpoint = TRUE,
+    memory_limit = list(ram = 16 * 1024^3, vram = 12 * 1024^3)
 )
 ```
 
-The compact-only initializer requires the A2 archive and a new FP32 output
-path. For a split workflow, save the start and its verification receipt.
-On the optimizer worker, check the start SHA-256, reopen it with
-`massive_matrix()` if its path changed, and stage the exact raw fuzzy CSR.
-Verify its offsets, IDs and weights against
-`start$resources$ordered_graph_csr_sha256`. Then use
-`umap(raw_graph, init = start$layout, backend = "cuda",
-storage = "file_backed", output = final_path)` with the intended seed,
-dimensions and memory limits.
+The graph contains the original float32 fuzzy weights. It stores each
+unordered pair once, with 16-bit coordinates within blocks of 65,536
+vertices, a 64-bit block directory and 64-bit row offsets. Both CUDA
+stages reconstruct the original row order in bounded buffers. Temporary
+construction files and the KNN input also require storage. The function
+preserves the KNN, the compressed graph and the spectral start. When
+checkpointing is on, repeat the call with `resume = TRUE` to reuse a
+completed graph, a saved spectral basis or a 25-epoch optimizer snapshot.
+The initial construction step must complete before it can be reused.
 
-When both input formats, the start and the final output fit on disk, open
-the archive with `raw_graph = raw_graph` and call
-`umap(archive, backend = "cuda", spectral_compression = TRUE,
-output = final_path)`. This call verifies the raw graph, initializes from
-A2, and optimizes against raw CSR. It keeps both inputs and the start.
-One-call checkpointing is unavailable. Compressed spectral initialization
-supports 2D and 3D fuzzy graphs.
+The older A2 archive reader remains available for initialization alone
+with `umap_init()`. It requires the ordered spectral build flag
+`FASTEMBEDR_USE_ORDERED_SPECTRAL=1`, LZ4, libcrypto and zlib on Linux.
+Full compressed fits now take KNN input directly.
 
 ### Optional RAFT TSVD for CUDA PCA
 

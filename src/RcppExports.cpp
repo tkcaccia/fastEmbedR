@@ -2587,6 +2587,24 @@ BEGIN_RCPP
     return R_NilValue;
 END_RCPP
 }
+// massive_umap_pair_build_cpp
+double massive_umap_pair_build_cpp(std::string indices, std::string distances, double n, int k, std::string prefix, double budget, int workers, SEXP corrections);
+RcppExport SEXP _fastEmbedR_massive_umap_pair_build_cpp(SEXP indicesSEXP, SEXP distancesSEXP, SEXP nSEXP, SEXP kSEXP, SEXP prefixSEXP, SEXP budgetSEXP, SEXP workersSEXP, SEXP correctionsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< std::string >::type indices(indicesSEXP);
+    Rcpp::traits::input_parameter< std::string >::type distances(distancesSEXP);
+    Rcpp::traits::input_parameter< double >::type n(nSEXP);
+    Rcpp::traits::input_parameter< int >::type k(kSEXP);
+    Rcpp::traits::input_parameter< std::string >::type prefix(prefixSEXP);
+    Rcpp::traits::input_parameter< double >::type budget(budgetSEXP);
+    Rcpp::traits::input_parameter< int >::type workers(workersSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type corrections(correctionsSEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_umap_pair_build_cpp(indices, distances, n, k, prefix, budget, workers, corrections));
+    return rcpp_result_gen;
+END_RCPP
+}
 // massive_symmetrize_graph_cpp
 List massive_symmetrize_graph_cpp(std::string indices_path, std::string values_path, double n_vertices, int k, std::string output_prefix, double memory_limit_bytes, std::string method, double perplexity, int n_threads, bool resume, double completed_rows, Rcpp::CharacterVector resume_runs, std::string resume_phase, double resume_mass, int checkpoint_every, SEXP progress, SEXP release_input, bool defer_publication, SEXP corrections);
 RcppExport SEXP _fastEmbedR_massive_symmetrize_graph_cpp(SEXP indices_pathSEXP, SEXP values_pathSEXP, SEXP n_verticesSEXP, SEXP kSEXP, SEXP output_prefixSEXP, SEXP memory_limit_bytesSEXP, SEXP methodSEXP, SEXP perplexitySEXP, SEXP n_threadsSEXP, SEXP resumeSEXP, SEXP completed_rowsSEXP, SEXP resume_runsSEXP, SEXP resume_phaseSEXP, SEXP resume_massSEXP, SEXP checkpoint_everySEXP, SEXP progressSEXP, SEXP release_inputSEXP, SEXP defer_publicationSEXP, SEXP correctionsSEXP) {
@@ -2770,8 +2788,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // massive_umap_optimize_cuda_cpp
-List massive_umap_optimize_cuda_cpp(std::string offsets_path, std::string indices_path, std::string weights_path, double n_vertices, std::string init_path, std::string init_format, std::string output, int n_epochs, int negative_sample_rate, double learning_rate, double min_dist, double repulsion_strength, int seed, int chunk_rows, int edge_capacity, double memory_limit_bytes, int start_epoch, int checkpoint_every, SEXP checkpoint_callback, double visits_done, int dimensions, std::string layout_storage, SEXP devices, bool cache_graph, double device_memory_limit, int wide_index_bytes);
-RcppExport SEXP _fastEmbedR_massive_umap_optimize_cuda_cpp(SEXP offsets_pathSEXP, SEXP indices_pathSEXP, SEXP weights_pathSEXP, SEXP n_verticesSEXP, SEXP init_pathSEXP, SEXP init_formatSEXP, SEXP outputSEXP, SEXP n_epochsSEXP, SEXP negative_sample_rateSEXP, SEXP learning_rateSEXP, SEXP min_distSEXP, SEXP repulsion_strengthSEXP, SEXP seedSEXP, SEXP chunk_rowsSEXP, SEXP edge_capacitySEXP, SEXP memory_limit_bytesSEXP, SEXP start_epochSEXP, SEXP checkpoint_everySEXP, SEXP checkpoint_callbackSEXP, SEXP visits_doneSEXP, SEXP dimensionsSEXP, SEXP layout_storageSEXP, SEXP devicesSEXP, SEXP cache_graphSEXP, SEXP device_memory_limitSEXP, SEXP wide_index_bytesSEXP) {
+List massive_umap_optimize_cuda_cpp(std::string offsets_path, std::string indices_path, std::string weights_path, double n_vertices, std::string init_path, std::string init_format, std::string output, int n_epochs, int negative_sample_rate, double learning_rate, double min_dist, double repulsion_strength, int seed, int chunk_rows, int edge_capacity, double memory_limit_bytes, int start_epoch, int checkpoint_every, SEXP checkpoint_callback, double visits_done, int dimensions, std::string layout_storage, SEXP devices, bool cache_graph, double device_memory_limit, int wide_index_bytes, bool reciprocal);
+RcppExport SEXP _fastEmbedR_massive_umap_optimize_cuda_cpp(SEXP offsets_pathSEXP, SEXP indices_pathSEXP, SEXP weights_pathSEXP, SEXP n_verticesSEXP, SEXP init_pathSEXP, SEXP init_formatSEXP, SEXP outputSEXP, SEXP n_epochsSEXP, SEXP negative_sample_rateSEXP, SEXP learning_rateSEXP, SEXP min_distSEXP, SEXP repulsion_strengthSEXP, SEXP seedSEXP, SEXP chunk_rowsSEXP, SEXP edge_capacitySEXP, SEXP memory_limit_bytesSEXP, SEXP start_epochSEXP, SEXP checkpoint_everySEXP, SEXP checkpoint_callbackSEXP, SEXP visits_doneSEXP, SEXP dimensionsSEXP, SEXP layout_storageSEXP, SEXP devicesSEXP, SEXP cache_graphSEXP, SEXP device_memory_limitSEXP, SEXP wide_index_bytesSEXP, SEXP reciprocalSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -2801,7 +2819,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< bool >::type cache_graph(cache_graphSEXP);
     Rcpp::traits::input_parameter< double >::type device_memory_limit(device_memory_limitSEXP);
     Rcpp::traits::input_parameter< int >::type wide_index_bytes(wide_index_bytesSEXP);
-    rcpp_result_gen = Rcpp::wrap(massive_umap_optimize_cuda_cpp(offsets_path, indices_path, weights_path, n_vertices, init_path, init_format, output, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, chunk_rows, edge_capacity, memory_limit_bytes, start_epoch, checkpoint_every, checkpoint_callback, visits_done, dimensions, layout_storage, devices, cache_graph, device_memory_limit, wide_index_bytes));
+    Rcpp::traits::input_parameter< bool >::type reciprocal(reciprocalSEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_umap_optimize_cuda_cpp(offsets_path, indices_path, weights_path, n_vertices, init_path, init_format, output, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, chunk_rows, edge_capacity, memory_limit_bytes, start_epoch, checkpoint_every, checkpoint_callback, visits_done, dimensions, layout_storage, devices, cache_graph, device_memory_limit, wide_index_bytes, reciprocal));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -2943,8 +2962,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // massive_spectral_init_stream_cpp
-List massive_spectral_init_stream_cpp(std::string offsets_path, std::string indices_path, std::string weights_path, double n_vertices, std::string output, int n_components, int spectral_n_iter, int seed, int chunk_rows, double memory_limit, bool use_metal, bool use_cuda, double device_memory_limit, int cpu_workers, bool stream_cuda, std::string checkpoint_signature);
-RcppExport SEXP _fastEmbedR_massive_spectral_init_stream_cpp(SEXP offsets_pathSEXP, SEXP indices_pathSEXP, SEXP weights_pathSEXP, SEXP n_verticesSEXP, SEXP outputSEXP, SEXP n_componentsSEXP, SEXP spectral_n_iterSEXP, SEXP seedSEXP, SEXP chunk_rowsSEXP, SEXP memory_limitSEXP, SEXP use_metalSEXP, SEXP use_cudaSEXP, SEXP device_memory_limitSEXP, SEXP cpu_workersSEXP, SEXP stream_cudaSEXP, SEXP checkpoint_signatureSEXP) {
+List massive_spectral_init_stream_cpp(std::string offsets_path, std::string indices_path, std::string weights_path, double n_vertices, std::string output, int n_components, int spectral_n_iter, int seed, int chunk_rows, double memory_limit, bool use_metal, bool use_cuda, double device_memory_limit, int cpu_workers, bool stream_cuda, std::string checkpoint_signature, bool reciprocal);
+RcppExport SEXP _fastEmbedR_massive_spectral_init_stream_cpp(SEXP offsets_pathSEXP, SEXP indices_pathSEXP, SEXP weights_pathSEXP, SEXP n_verticesSEXP, SEXP outputSEXP, SEXP n_componentsSEXP, SEXP spectral_n_iterSEXP, SEXP seedSEXP, SEXP chunk_rowsSEXP, SEXP memory_limitSEXP, SEXP use_metalSEXP, SEXP use_cudaSEXP, SEXP device_memory_limitSEXP, SEXP cpu_workersSEXP, SEXP stream_cudaSEXP, SEXP checkpoint_signatureSEXP, SEXP reciprocalSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -2964,7 +2983,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< int >::type cpu_workers(cpu_workersSEXP);
     Rcpp::traits::input_parameter< bool >::type stream_cuda(stream_cudaSEXP);
     Rcpp::traits::input_parameter< std::string >::type checkpoint_signature(checkpoint_signatureSEXP);
-    rcpp_result_gen = Rcpp::wrap(massive_spectral_init_stream_cpp(offsets_path, indices_path, weights_path, n_vertices, output, n_components, spectral_n_iter, seed, chunk_rows, memory_limit, use_metal, use_cuda, device_memory_limit, cpu_workers, stream_cuda, checkpoint_signature));
+    Rcpp::traits::input_parameter< bool >::type reciprocal(reciprocalSEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_spectral_init_stream_cpp(offsets_path, indices_path, weights_path, n_vertices, output, n_components, spectral_n_iter, seed, chunk_rows, memory_limit, use_metal, use_cuda, device_memory_limit, cpu_workers, stream_cuda, checkpoint_signature, reciprocal));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -3585,6 +3605,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_massive_umap_global_mean_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_global_mean_cpp, 5},
     {"_fastEmbedR_massive_umap_global_mean_resume_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_global_mean_resume_cpp, 9},
     {"_fastEmbedR_massive_umap_memberships_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_memberships_cpp, 12},
+    {"_fastEmbedR_massive_umap_pair_build_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_pair_build_cpp, 8},
     {"_fastEmbedR_massive_symmetrize_graph_cpp", (DL_FUNC) &_fastEmbedR_massive_symmetrize_graph_cpp, 19},
     {"_fastEmbedR_massive_graph_publication_identity_cpp", (DL_FUNC) &_fastEmbedR_massive_graph_publication_identity_cpp, 1},
     {"_fastEmbedR_massive_contract_louvain_cpp", (DL_FUNC) &_fastEmbedR_massive_contract_louvain_cpp, 11},
@@ -3594,7 +3615,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_massive_umap_optimize_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_optimize_cpp, 25},
     {"_fastEmbedR_massive_umap_optimize_metal_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_optimize_metal_cpp, 25},
     {"_fastEmbedR_massive_nccl_available_cpp", (DL_FUNC) &_fastEmbedR_massive_nccl_available_cpp, 0},
-    {"_fastEmbedR_massive_umap_optimize_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_optimize_cuda_cpp, 26},
+    {"_fastEmbedR_massive_umap_optimize_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_optimize_cuda_cpp, 27},
     {"_fastEmbedR_massive_tsne_packed_cuda_available_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_packed_cuda_available_cpp, 0},
     {"_fastEmbedR_massive_tsne_pack_corrected_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_pack_corrected_cpp, 7},
     {"_fastEmbedR_massive_tsne_optimize_cuda_packed_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_optimize_cuda_packed_cpp, 3},
@@ -3602,7 +3623,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_massive_read_compact_tsne_edges_cpp", (DL_FUNC) &_fastEmbedR_massive_read_compact_tsne_edges_cpp, 6},
     {"_fastEmbedR_massive_read_graph_edges_cpp", (DL_FUNC) &_fastEmbedR_massive_read_graph_edges_cpp, 10},
     {"_fastEmbedR_massive_spectral_init_ordered_cpp", (DL_FUNC) &_fastEmbedR_massive_spectral_init_ordered_cpp, 13},
-    {"_fastEmbedR_massive_spectral_init_stream_cpp", (DL_FUNC) &_fastEmbedR_massive_spectral_init_stream_cpp, 16},
+    {"_fastEmbedR_massive_spectral_init_stream_cpp", (DL_FUNC) &_fastEmbedR_massive_spectral_init_stream_cpp, 17},
     {"_fastEmbedR_massive_validate_csr_graph_cpp", (DL_FUNC) &_fastEmbedR_massive_validate_csr_graph_cpp, 4},
     {"_fastEmbedR_massive_read_csr_graph_edges_cpp", (DL_FUNC) &_fastEmbedR_massive_read_csr_graph_edges_cpp, 8},
     {"_fastEmbedR_massive_vote_landmarks_cpp", (DL_FUNC) &_fastEmbedR_massive_vote_landmarks_cpp, 4},

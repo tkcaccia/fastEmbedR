@@ -16,15 +16,14 @@ umap_init(
   graph_mode = c("fuzzy", "binary"),
   ...,
   output = NULL,
-  memory_limit = "available",
-  spectral_compression = FALSE
+  memory_limit = "available"
 )
 }
 \arguments{
 \item{x}{Numeric data, a KNN object, an object returned by
 \code{\link[=prepare_umap_knn]{prepare_umap_knn()}}, or an
 \code{\link{open_umap_spectral_archive}} descriptor
-when \code{spectral_compression = TRUE}. For raw file-backed initialization,
+for CUDA initialization. For raw file-backed initialization,
 use a validated symmetric CSR graph returned by
 \code{\link[=massive_umap_fuzzy_graph]{massive_umap_fuzzy_graph()}} or reopened with \code{\link[=massive_fuzzy_graph]{massive_fuzzy_graph()}}.}
 
@@ -55,12 +54,6 @@ uses one to sixteen decoder workers and defaults to one.}
 \item{memory_limit}{RAM budget for file-backed initialization. A separate
 VRAM budget can be used for compressed CUDA initialization. Leave at
 its default for resident initialization.}
-
-\item{spectral_compression}{Logical scalar. Defaults to \code{FALSE}.
-\code{TRUE} uses an authenticated A2 archive for CUDA fuzzy spectral
-initialization in two or three dimensions. Use \code{backend = "cuda"} and
-supply a new \code{output} path. This route reads only the archive. Supply
-no KNN or metric controls.}
 }
 \value{
 For a resident fit, a \code{fastEmbedR_umap_initialization} with
@@ -77,6 +70,9 @@ passed directly to \code{\link[=umap_knn]{umap_knn()}} so repeated or cross-back
 same KNN graph and initial coordinates.
 }
 \details{
+A verified A2 archive selects the archive reader automatically.
+Supply a new file-backed output, CUDA and no metric or KNN controls.
+
 For the fuzzy graph, CPU initialization is computed from the prepared CSR
 graph, while native Metal or CUDA spectral kernels are used when requested
 and available. Binary initialization is computed from the same unit-weight

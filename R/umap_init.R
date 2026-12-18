@@ -8,7 +8,7 @@
 #' @param x Numeric data, a KNN object, an object returned by
 #'   [prepare_umap_knn()], or an
 #'   \code{\link{open_umap_spectral_archive}} descriptor
-#'   when `spectral_compression = TRUE`. For raw file-backed initialization,
+#'   for CUDA initialization. For raw file-backed initialization,
 #'   use a validated symmetric CSR graph returned by
 #'   [massive_umap_fuzzy_graph()] or reopened with [massive_fuzzy_graph()].
 #' @param distances Optional KNN distance matrix when `x` is an index matrix.
@@ -28,13 +28,10 @@
 #' @param memory_limit RAM budget for file-backed initialization. A separate
 #'   VRAM budget can be used for compressed CUDA initialization. Leave at
 #'   its default for resident initialization.
-#' @param spectral_compression Logical scalar. Defaults to `FALSE`.
-#'   `TRUE` uses an authenticated A2 archive for CUDA fuzzy spectral
-#'   initialization in two or three dimensions. Use `backend = "cuda"` and
-#'   supply a new `output` path. This route reads only the archive. Supply
-#'   no KNN or metric controls.
 #'
-#' @details
+#' @details A verified A2 archive selects the archive reader automatically.
+#'   Supply a new file-backed output, CUDA and no metric or KNN controls.
+#'
 #' For the fuzzy graph, CPU initialization is computed from the prepared CSR
 #' graph, while native Metal or CUDA spectral kernels are used when requested
 #' and available. Binary initialization is computed from the same unit-weight
@@ -92,9 +89,9 @@ umap_init <- function(x, distances = NULL, n_neighbors = NULL,
                         metric = c("euclidean", "cosine", "correlation"),
                         backend = NULL, seed = 4L, n.cores = NULL,
                         graph_mode = c("fuzzy", "binary"), ...,
-                        output = NULL, memory_limit = "available",
-                        spectral_compression = FALSE) {
-    if (validate_umap_spectral_compression(spectral_compression, ...length())) {
+                        output = NULL, memory_limit = "available") {
+    if (...length()) umap_unused_controls(...names())
+    if (inherits(x, "fastEmbedR_umap_spectral_archive")) {
         if (!is.null(distances) || !is.null(n_neighbors) || !missing(metric))
             stop("A spectral archive takes no KNN or metric arguments.",
                 call. = FALSE)
@@ -174,14 +171,12 @@ raw_csr_umap_init <- function(graph, output, n_components, backend,
         seconds = proc.time()[[3L]] - started)
 }
 
-validate_umap_spectral_compression <- function(value, unused) {
-    if (unused) stop("Unused arguments. Use full option names.",
+umap_unused_controls <- function(keys) {
+    if ("spectral_compression" %in% keys) stop(
+        "Remove `spectral_compression`. UMAP now selects graph storage ",
+        "automatically. Use umap_init() for an existing spectral archive.",
         call. = FALSE)
-    if (!is.logical(value) || length(value) != 1L ||
-        !is.null(dim(value)) || is.na(value)) stop(
-        "`spectral_compression` must be a single TRUE or FALSE.",
-        call. = FALSE)
-    value
+    stop("Unused arguments. Use full option names.", call. = FALSE)
 }
 
 validate_umap_init_request <- function(x, backend, n_components,

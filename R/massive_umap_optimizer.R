@@ -74,6 +74,9 @@ massive_umap_optimize <- function(graph, init, output,
         checkpoint_every = 10L, layout_storage = "memory",
         devices = NULL, cpu_update = "sgd", resident_graph = FALSE,
         resident_dimensions = NULL) {
+    if (missing(n_epochs) && identical(graph$storage, "reciprocal"))
+        n_epochs <- umap_size_defaults(graph$n_vertices,
+            graph$source_k)$n_epochs
     if (resident_graph) massive_umap_validate_resident(graph, backend,
         cpu_update, layout_storage)
     if (resident_graph && is.null(init)) init <-
@@ -84,6 +87,8 @@ massive_umap_optimize <- function(graph, init, output,
         repulsion_strength, seed, chunk_rows, memory_limit,
         backend, n.cores, layout_storage, resume, devices,
         cpu_update, resident_graph)
+    if (identical(graph$storage, "reciprocal"))
+        plan$parameters$graph_storage <- "reciprocal"
     if (resident_graph) plan$parameters$graph_storage <- "resident_reciprocal"
     if (identical(init$format, "spectral"))
         plan$parameters$initialization <- "resident_spectral"
@@ -100,18 +105,26 @@ massive_umap_optimize <- function(graph, init, output,
         stop("UMAP graph or initialization changed during fitting.",
             call. = FALSE)
     }
+    massive_umap_validate_route(plan, graph, built, saved)
+    massive_umap_result(plan, graph, init, built, saved, checkpoint,
+        layout_storage)
+}
+
+massive_umap_validate_route <- function(plan, graph, built, saved) {
     if (plan$backend == "cuda" && is.null(plan$devices) &&
         is.null(plan$parameters$wide_index_bytes) &&
         !built$backend_used %in% c("native_cuda_umap_stream",
             "native_cuda_umap_cached")) stop(
         "CUDA UMAP used an unexpected native route.", call. = FALSE)
+    if (identical(graph$storage, "reciprocal") &&
+        !isTRUE(built$stream_resources$reciprocal_graph)) stop(
+        "CUDA optimization did not use the paired graph.", call. = FALSE)
     if (!is.null(plan$parameters$wide_index_bytes))
         massive_umap_validate_wide_cuda_fit(plan, graph, built)
     if (plan$backend == "metal") validate_massive_metal_umap_fit(built)
     if (!is.null(plan$devices))
         massive_umap_validate_cuda_fit(plan, graph, built, saved)
-    massive_umap_result(plan, graph, init, built, saved, checkpoint,
-        layout_storage)
+    invisible(NULL)
 }
 
 massive_umap_validate_resident <- function(graph, backend, cpu_update,
@@ -200,7 +213,8 @@ massive_umap_native_fit <- function(graph, init, plan, saved,
             saved$edge_visits, init$ncol, layout_storage,
             plan$devices %||% integer(),
             isTRUE(getOption("fastEmbedR.cuda_umap_graph_cache", TRUE)),
-            plan$device_limit, plan$parameters$wide_index_bytes %||% 0L)
+            plan$device_limit, plan$parameters$wide_index_bytes %||% 0L,
+            identical(graph$storage, "reciprocal"))
     } else if (backend == "metal") {
         massive_umap_optimize_metal_cpp(graph$offsets_path,
             graph$indices_path, graph$weights_path, graph$n_vertices,
@@ -246,8 +260,7 @@ massive_umap_result <- function(plan, graph, init, built, saved,
     result$implementation_identity <-
         massive_checkpoint_implementation_identity()
     result$backend <- plan$backend
-    result$graph_index <- list(
-        offset_dtype = graph$offset_dtype,
+    result$graph_index <- list(offset_dtype = graph$offset_dtype,
         row_id_dtype = graph$index_dtype,
         edge_positions = as.double(graph$n_edges))
     result$optimizer <- if (plan$cpu_update == "synchronized")
@@ -266,7 +279,9 @@ massive_umap_result <- function(plan, graph, init, built, saved,
     result$resources <- list(layout_ram_bytes = layout_ram,
         estimated_peak_ram_bytes = plan$peak_ram_estimate,
         layout_mmap_bytes = plan$layout_bytes * (layout_storage == "mmap"),
-        graph_bytes = graph$n_edges * edge_bytes + (graph$n_vertices + 1) * 8,
+        graph_bytes = if (identical(graph$storage, "reciprocal"))
+            sum(graph$validated_input_identity$bytes) else
+            graph$n_edges * edge_bytes + (graph$n_vertices + 1) * 8,
         optimizer_row_bits = built$optimizer_row_bits,
         effective_cpu_workers = if (plan$backend == "cpu") plan$n.cores
             else if (plan$backend == "metal") built$cpu_tail_workers %||% 0L
@@ -705,6 +720,12 @@ massive_umap_validate_wide_cuda_storage <- function(rows, backend, devices,
 
 massive_umap_plan_storage <- function(devices, backend, graph,
         init, layout_storage) {
+    if (identical(graph$storage, "reciprocal") &&
+        (backend != "cuda" || !is.null(devices) ||
+        layout_storage != "memory")) stop(
+        "Compressed UMAP needs a single CUDA device and device layout.",
+        call. = FALSE)
+    if (identical(graph$storage, "reciprocal")) umap_pair_feeder()
     massive_umap_validate_wide_cuda_storage(graph$n_vertices, backend,
         devices, layout_storage)
     devices <- massive_validate_devices(devices, backend,
@@ -816,7 +837,7 @@ massive_umap_validate_inputs <- function(graph, init, backend,
         "cpu_update='synchronized'; no fallback was used.",
         call. = FALSE)
     if (!inherits(graph, "fastEmbedR_massive_graph") ||
-        !isTRUE(graph$storage %in% c("csr", "wide_csr")) ||
+        !isTRUE(graph$storage %in% c("csr", "wide_csr", "reciprocal")) ||
         !isTRUE(graph$symmetrized) ||
         !isTRUE(graph$weight_method %in% umap_graph_weight_methods())) {
         stop("`graph` must be a symmetric massive UMAP CSR graph.",

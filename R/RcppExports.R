@@ -605,6 +605,10 @@ massive_umap_memberships_cpp <- function(indices_path, distances_path, n_vertice
     invisible(.Call(`_fastEmbedR_massive_umap_memberships_cpp`, indices_path, distances_path, n_vertices, k, output_path, global_mean, start_row, progress, resume, checkpoint_every, n_threads, corrections))
 }
 
+massive_umap_pair_build_cpp <- function(indices, distances, n, k, prefix, budget, workers, corrections = NULL) {
+    .Call(`_fastEmbedR_massive_umap_pair_build_cpp`, indices, distances, n, k, prefix, budget, workers, corrections)
+}
+
 massive_symmetrize_graph_cpp <- function(indices_path, values_path, n_vertices, k, output_prefix, memory_limit_bytes, method, perplexity, n_threads, resume, completed_rows, resume_runs, resume_phase, resume_mass, checkpoint_every, progress, release_input = NULL, defer_publication = FALSE, corrections = NULL) {
     .Call(`_fastEmbedR_massive_symmetrize_graph_cpp`, indices_path, values_path, n_vertices, k, output_prefix, memory_limit_bytes, method, perplexity, n_threads, resume, completed_rows, resume_runs, resume_phase, resume_mass, checkpoint_every, progress, release_input, defer_publication, corrections)
 }
@@ -641,8 +645,8 @@ massive_nccl_available_cpp <- function() {
     .Call(`_fastEmbedR_massive_nccl_available_cpp`)
 }
 
-massive_umap_optimize_cuda_cpp <- function(offsets_path, indices_path, weights_path, n_vertices, init_path, init_format, output, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, chunk_rows, edge_capacity, memory_limit_bytes, start_epoch = 0L, checkpoint_every = 0L, checkpoint_callback = NULL, visits_done = 0, dimensions = 2L, layout_storage = "memory", devices = NULL, cache_graph = TRUE, device_memory_limit = 0, wide_index_bytes = 0L) {
-    .Call(`_fastEmbedR_massive_umap_optimize_cuda_cpp`, offsets_path, indices_path, weights_path, n_vertices, init_path, init_format, output, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, chunk_rows, edge_capacity, memory_limit_bytes, start_epoch, checkpoint_every, checkpoint_callback, visits_done, dimensions, layout_storage, devices, cache_graph, device_memory_limit, wide_index_bytes)
+massive_umap_optimize_cuda_cpp <- function(offsets_path, indices_path, weights_path, n_vertices, init_path, init_format, output, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, chunk_rows, edge_capacity, memory_limit_bytes, start_epoch = 0L, checkpoint_every = 0L, checkpoint_callback = NULL, visits_done = 0, dimensions = 2L, layout_storage = "memory", devices = NULL, cache_graph = TRUE, device_memory_limit = 0, wide_index_bytes = 0L, reciprocal = FALSE) {
+    .Call(`_fastEmbedR_massive_umap_optimize_cuda_cpp`, offsets_path, indices_path, weights_path, n_vertices, init_path, init_format, output, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, chunk_rows, edge_capacity, memory_limit_bytes, start_epoch, checkpoint_every, checkpoint_callback, visits_done, dimensions, layout_storage, devices, cache_graph, device_memory_limit, wide_index_bytes, reciprocal)
 }
 
 massive_tsne_packed_cuda_available_cpp <- function() {
@@ -673,8 +677,8 @@ massive_spectral_init_ordered_cpp <- function(path, descriptor, output, n_compon
     .Call(`_fastEmbedR_massive_spectral_init_ordered_cpp`, path, descriptor, output, n_components, spectral_n_iter, seed, chunk_rows, memory_limit, device_memory_limit, decode_workers, tail_cache_bytes, direct_io, prefetch)
 }
 
-massive_spectral_init_stream_cpp <- function(offsets_path, indices_path, weights_path, n_vertices, output, n_components, spectral_n_iter, seed, chunk_rows, memory_limit, use_metal = FALSE, use_cuda = FALSE, device_memory_limit = 0, cpu_workers = 1L, stream_cuda = FALSE, checkpoint_signature = "") {
-    .Call(`_fastEmbedR_massive_spectral_init_stream_cpp`, offsets_path, indices_path, weights_path, n_vertices, output, n_components, spectral_n_iter, seed, chunk_rows, memory_limit, use_metal, use_cuda, device_memory_limit, cpu_workers, stream_cuda, checkpoint_signature)
+massive_spectral_init_stream_cpp <- function(offsets_path, indices_path, weights_path, n_vertices, output, n_components, spectral_n_iter, seed, chunk_rows, memory_limit, use_metal = FALSE, use_cuda = FALSE, device_memory_limit = 0, cpu_workers = 1L, stream_cuda = FALSE, checkpoint_signature = "", reciprocal = FALSE) {
+    .Call(`_fastEmbedR_massive_spectral_init_stream_cpp`, offsets_path, indices_path, weights_path, n_vertices, output, n_components, spectral_n_iter, seed, chunk_rows, memory_limit, use_metal, use_cuda, device_memory_limit, cpu_workers, stream_cuda, checkpoint_signature, reciprocal)
 }
 
 massive_validate_csr_graph_cpp <- function(offsets_path, indices_path, weights_path, n_vertices) {

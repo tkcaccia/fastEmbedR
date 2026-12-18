@@ -7,9 +7,8 @@
 #'
 #' @param data Numeric matrix/data frame, `float::float32` matrix,
 #'   [massive_matrix()] descriptor, prepared file-backed fuzzy or binary graph,
-#'   a list containing KNN `indices` and `distances`, or a descriptor from
-#'
-#'   \code{\link{open_umap_spectral_archive}} with a matching raw fuzzy CSR.
+#'   a list containing KNN `indices` and `distances`, or a validated
+#'   [massive_knn_graph()] for the compressed CUDA fit.
 #' @param n_neighbors Number of non-self neighbors. `NULL` chooses the package
 #'   default for the data size.
 #' @param n_components Output dimensionality. The CPU backend supports positive
@@ -377,7 +376,8 @@ umap_input_storage <- function(data, landmarks, massive, automatic,
 #' @param massive `"off"` (default), experimental `"landmark"`,
 #'   or `"out_of_core_graph"`. When omitted, a prepared file-backed graph
 #'   selects full-graph mode; a file-backed matrix selects a full fit unless
-#'   landmarks are supplied. A file-backed graph fit needs file-backed `init`.
+#'   landmarks are supplied. A prepared weighted graph needs file-backed
+#'   `init`. Eligible saved KNN inputs compute their own spectral start.
 #'   Build the graph with [massive_umap_fuzzy_graph()]. CUDA full-graph fits
 #'   keep the 2D or 3D coordinate layout on the selected devices.
 #'   Above the signed 32-bit row limit, file-backed CUDA uses the active
@@ -422,7 +422,8 @@ umap_input_storage <- function(data, landmarks, massive, automatic,
 #'   fits can save completed optimizer epochs. A one-call
 #'   file-backed fit records source-identified stages and uses the
 #'   restartable global graph sort, which needs more SSD space than the
-#'   default bucketed sort.
+#'   default bucketed sort. The paired CUDA graph uses temporary
+#'   buckets and checkpoints the completed graph instead.
 #' @param resume Continue a matching interrupted file-backed workflow.
 #'   Changed input, backend, or fit controls fail without recomputation.
 #'   One-call recovery requires a committed stage or native checkpoint;
@@ -459,17 +460,18 @@ umap_input_storage <- function(data, landmarks, massive, automatic,
 #' @param ef_search CPU HNSW search effort for experimental massive landmark
 #'   UMAP. Zero uses the faissR preset. A positive value requires CPU HNSW
 #'   and does not guarantee recall; audit the resulting graph separately.
-#' @param ... Unused. Supply `spectral_compression` by its full name.
-#' @param spectral_compression Logical scalar. Defaults to `FALSE`.
-#'   `TRUE` uses an authenticated A2 archive for CUDA fuzzy spectral
-#'   initialization and then the matching verified raw CSR for optimization.
-#'   This route requires an ordered Linux CUDA build, explicit
-#'   `backend = "cuda"`, two or three components, and a new output.
-#'   It rejects checkpointing, supplied initialization and landmarks.
-#'   Both graph formats, the spectral start and the final output must
-#'   fit on disk. The call creates no archive and retains the input
-#'   graphs. Use [umap_init()] followed by ordinary file-backed
-#'   [umap()] on the matching raw graph when disk cannot hold both.
+#' @param ... Reserved. Graph storage is selected automatically.
+#' @details For 2D file-backed fuzzy UMAP on one CUDA GPU with the default
+#'   spectral start and device layout, the graph builder stores each pair
+#'   once. This applies to fixed-width Euclidean KNN with 32-bit IDs, from
+#'   the matrix workflow or from [massive_knn_graph()]. A single float32
+#'   weight represents both directions. The reader restores the original
+#'   neighbor order for both stages. Available RAM and VRAM bound the
+#'   graph cache. The output records the representation and cache use.
+#'   A supplied KNN is preserved. With checkpointing, graph construction
+#'   must finish before reuse. The saved-KNN route saves optimizer
+#'   checkpoints every 25 epochs. Other routes retain their existing
+#'   representation. No backend or storage mode is changed.
 #' @details Landmark mode fits the requested fuzzy or binary UMAP graph on the
 #' landmark rows, projects the remaining rows with query-to-reference KNN, and
 #' optionally refines only projected rows while landmark coordinates remain
@@ -490,12 +492,11 @@ umap <- function(data, n_neighbors = NULL, n_components = 2L,
     local_neighbors = 15L, overlap_rows = 500L, devices = NULL,
     landmark_method = "reservoir", init = NULL, layout_storage = "memory",
     checkpoint = FALSE, resume = FALSE, cpu_update = "sgd", ef_search = 0L,
-    storage = NULL, target_recall = NULL, ..., spectral_compression = FALSE) {
-    if (validate_umap_spectral_compression(spectral_compression, ...length()))
-        return(ordered_spectral_public_fit(data, output, ordered_spectral_plan(
-            n_components, backend, seed, n.cores, graph_mode, memory_limit,
-            chunk_rows %||% 8192L), match.call(), init, checkpoint, resume,
-            landmarks, storage, massive))
+    storage = NULL, target_recall = NULL, ...) {
+    if (...length()) umap_unused_controls(...names())
+    if (inherits(data, "fastEmbedR_umap_spectral_archive")) stop(
+        "Use umap_init() for a spectral archive or supply saved KNN ",
+        "to umap() for a full fit.", call. = FALSE)
     fit_epochs <- if (missing(refinement_epochs)) NULL else refinement_epochs
     storage <- umap_input_storage(data, landmarks, massive, missing(massive),
         memory_limit, missing(memory_limit), storage,

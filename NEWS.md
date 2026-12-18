@@ -1,5 +1,15 @@
 # fastEmbedR 0.1
 
+* File-backed 2D fuzzy UMAP on one CUDA GPU automatically shares one
+  lossless paired graph between spectral initialization and optimization
+  for eligible Euclidean KNN inputs. Existing matrix fits and saved KNN
+  inputs use the same builder. The host and device caches respect the
+  requested workspace budgets. The result reports graph storage.
+* Remove the `spectral_compression` argument from UMAP calls. Pass a
+  saved KNN directly to `umap()` for a full fit. Use `umap_init()` with
+  an existing A2 archive to initialize a layout. Existing prepared CSR
+  graphs still work with supplied coordinates.
+
 * Support row counts beyond the signed 32-bit limit on selected
   file-backed routes. Keep 32-bit graph IDs where they fit, with
   independent checked counts and offsets. Use faissR for sharded CUDA

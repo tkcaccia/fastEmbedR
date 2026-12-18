@@ -1,0 +1,130 @@
+umap_pair_fixture <- function(prefix, n) {
+    i <- rep(seq_len(n) - 1L, each = 3L)
+    ids <- as.integer((i + c(1L, -1L, 3L)) %% n + 1L)
+    writeBin(ids, paste0(prefix, ".indices.u32"), size = 4L, endian = "little")
+    writeBin(rep(c(.1, .5, 1), n), paste0(prefix, ".distances.f32"),
+        size = 4L, endian = "little")
+    massive_knn_graph(prefix, n, 3L)
+}
+
+test_that("one reciprocal weight describes two directed fuzzy edges", {
+    root <- tempfile("pair-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    prefix <- file.path(root, "pairs")
+    x <- umap_pair_fixture(file.path(root, "source"), 31L)
+    graph <- umap_pair_graph(x, prefix, "256MB", 2L)
+    raw <- massive_umap_fuzzy_graph(x, file.path(root, "control"),
+        sort_method = "bucketed", memory_limit = "256MB", n.cores = 1L)
+    expect_equal(graph$n_edges, raw$n_edges)
+    expect_identical(readBin(graph$offsets_path, "raw", 256L),
+        readBin(raw$offsets_path, "raw", 256L))
+    expect_equal(file.size(graph$indices_path), 4 * raw$n_edges)
+    bytes <- matrix(readBin(graph$indices_path, "raw", 4 * raw$n_edges), 8)
+    a <- as.integer(bytes[1L, ]) + 1L
+    b <- as.integer(bytes[3L, ]) + 1L
+    w <- readBin(as.vector(bytes[5:8, ]), "numeric", length(a),
+        size = 4L, endian = "little")
+    idx <- order(c(a, b), c(b, a))
+    expect_identical(c(b, a)[idx], readBin(raw$indices_path, "integer",
+        raw$n_edges, size = 4L, endian = "little"))
+    expect_identical(c(w, w)[idx], readBin(raw$weights_path, "numeric",
+        raw$n_edges, size = 4L, endian = "little"))
+    expect_false(file.exists(paste0(prefix, ".pairwork")))
+    expect_error(umap_pair_graph(x, prefix, "256MB", 1L), "already exists")
+    expect_error(umap(x, spectral_compression = TRUE, backend = "cpu"),
+        "Remove")
+    writeBin(1L, x$indices_path)
+    expect_error(umap_pair_input(x), "changed since validation")
+})
+
+test_that("pair checkpoint checks KNN and graph identities", {
+    root <- tempfile("pair-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    x <- umap_pair_fixture(file.path(root, "source"), 47L)
+    file <- file.path(root, "graph")
+    paths <- list(checkpoint = file.path(root, "state.rds"))
+    plan <- list(workers = 1L, memory_limit = "256MB")
+    open <- function(resume)
+        full_backed_checkpoint_open(x, paths, plan, TRUE, resume)
+    a <- umap_pair_stage(x, file, plan, open(FALSE))
+    b <- umap_pair_stage(x, file, plan, open(TRUE))
+    expect_identical(a, b)
+    writeBin(0L, a$object$indices_path)
+    expect_error(umap_pair_stage(x, file, plan, open(TRUE)), "changed")
+})
+
+test_that("paired storage is automatic only on qualified UMAP routes", {
+    root <- tempfile("pair-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    x <- umap_pair_fixture(file.path(root, "source"), 47L)
+    use <- function(backend = "cuda", dimensions = 2L, mode = "fuzzy",
+        init = NULL, devices = NULL, layout = "memory", graph = x) {
+        umap_use_pairs(graph, backend, dimensions, mode, init, devices, layout)
+    }
+    expect_true(use())
+    expect_false(use(backend = "cpu"))
+    expect_false(use(backend = "metal"))
+    expect_false(use(mode = "binary"))
+    expect_false(use(dimensions = 3L))
+    expect_false(use(devices = 0:1))
+    expect_false(use(layout = "managed"))
+    expect_false(use(init = matrix(0, 47L, 2L)))
+    dense <- x
+    dense$k <- 2049L
+    expect_false(use(graph = dense))
+    wide <- x
+    wide$index_dtype <- "uint64"
+    expect_false(use(graph = wide))
+    for (fn in list(umap, umap_init, umap_knn)) {
+        expect_false("spectral_compression" %in% names(formals(fn)))
+    }
+    memory <- list(ram = 16 * 2^30, vram = 12 * 2^30)
+    old <- options(backend = "cuda", n.cores = 8L, memory_limit = memory)
+    on.exit(options(old), add = TRUE)
+    local_mocked_bindings(umap_pair_fit =
+        function(data, output, plan, checkpoint, resume) {
+            list(plan = plan, checkpoint = checkpoint, resume = resume)
+        }, .package = "fastEmbedR")
+    fit <- umap(x, output = file.path(root, "layout.f32"), checkpoint = TRUE)
+    expect_identical(fit$plan$workers, 8L)
+    expect_equal(fit$plan$memory_limit, memory)
+    expect_true(fit$checkpoint)
+    expect_false(fit$resume)
+})
+
+test_that("saved graph fitting protects unrelated intermediate files", {
+    root <- tempfile("pair-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    prefix <- file.path(root, "layout.fuzzy")
+    paths <- list(checkpoint = paste0(prefix, ".pipeline.rds"),
+        spectral = paste0(prefix, ".spectral.f32"),
+        output = file.path(root, "layout.f32"))
+    expect_silent(umap_pair_preflight(paths, prefix, FALSE))
+    other <- paste0(paths$spectral, ".part")
+    writeLines("untouched", other)
+    expect_error(umap_pair_preflight(paths, prefix, FALSE), "already exists")
+    expect_identical(readLines(other), "untouched")
+    if (.Platform$OS.type != "windows") {
+        expect_true(file.symlink(other, paths$checkpoint))
+        expect_error(umap_pair_preflight(paths, prefix, TRUE), "symbolic link")
+    }
+})
+
+test_that("unsupported CUDA feeder overrides fail before building pairs", {
+    old <- options(fastEmbedR.cuda_umap_csr_device_cache = FALSE)
+    on.exit(options(old))
+    expect_error(umap_pair_feeder(), "CUDA row feeder")
+})
+
+test_that("multi-device validation receives its checkpoint state", {
+    local_mocked_bindings(massive_umap_validate_cuda_fit =
+        function(plan, graph, built, saved) {
+            expect_identical(saved$epoch, 25L)
+        }, .package = "fastEmbedR")
+    plan <- list(backend = "cuda", devices = 0:1)
+    massive_umap_validate_route(plan, list(), list(), list(epoch = 25L))
+})

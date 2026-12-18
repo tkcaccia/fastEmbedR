@@ -1863,12 +1863,7 @@ spectral_knn_init <- function(
 #' plot(layout, pch = 21, bg = iris$Species)
 #' @export
 #' @keywords internal
-#' @param ... Unused. Supply `spectral_compression` by its full name.
-#' @param spectral_compression Logical scalar. Defaults to `FALSE`.
-#'   `TRUE` is unavailable for the resident KNN initializer. Use
-#'   [umap_init()] with an
-#'   \code{\link{open_umap_spectral_archive}} descriptor for
-#'   compressed file-backed initialization.
+#' @param ... Reserved. Graph storage is selected automatically.
 umap_knn <- function(indices,
                         distances = NULL,
                         n_components = 2L,
@@ -1877,10 +1872,8 @@ umap_knn <- function(indices,
                         backend = NULL,
                         n.cores = NULL,
                         graph_mode = c("fuzzy", "binary"),
-                        devices = NULL, ..., spectral_compression = FALSE) {
-    if (validate_umap_spectral_compression(spectral_compression, ...length()))
-        stop("Compressed spectral initialization is unavailable in umap_knn().",
-            call. = FALSE)
+                        devices = NULL, ...) {
+    if (...length()) umap_unused_controls(...names())
     fast_knn_umap(
         indices,
         distances,

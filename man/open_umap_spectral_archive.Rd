@@ -22,10 +22,8 @@ open_umap_spectral_archive(
 \item{manifest_sha256}{Expected SHA-256 of the manifest from the
 producer's trusted record, as 64 lowercase hexadecimal characters.}
 
-\item{raw_graph}{Optional validated raw fuzzy CSR graph for a one-call
-\code{\link[=umap]{umap()}} fit. Use \code{\link[=massive_umap_fuzzy_graph]{massive_umap_fuzzy_graph()}} or \code{\link[=massive_fuzzy_graph]{massive_fuzzy_graph()}}
-to obtain the descriptor. The optimizer requires the exact raw graph
-represented in the archive. Omit this for initialization alone.}
+\item{raw_graph}{Reserved for backward compatibility. Leave this \code{NULL}.
+For a complete compressed CUDA fit, pass the saved KNN to \code{\link[=umap]{umap()}}.}
 
 \item{direct_io}{Use checked Linux direct reads instead of buffered reads.}
 
@@ -37,8 +35,7 @@ at least two decoder workers and a streamed graph tail.}
 positive ceiling requires \code{direct_io = TRUE}.}
 }
 \value{
-A \code{fastEmbedR_umap_spectral_archive} descriptor for \code{\link[=umap_init]{umap_init()}}
-or \code{\link[=umap]{umap()}} with \code{spectral_compression = TRUE}.
+A \code{fastEmbedR_umap_spectral_archive} descriptor for \code{\link[=umap_init]{umap_init()}}.
 }
 \description{
 Open a saved ordered fuzzy graph for explicit single-device CUDA
