@@ -673,6 +673,10 @@ massive_read_graph_edges_cpp <- function(indices_path, distances_path, n_vertice
     .Call(`_fastEmbedR_massive_read_graph_edges_cpp`, indices_path, distances_path, n_vertices, k, access, first_row, count, max_bytes, kind, corrections)
 }
 
+resident_cuda_spectral_cpp <- function(offsets, neighbors, weights, n_components, spectral_n_iter, seed, chunk_rows, memory_limit, device_memory_limit) {
+    .Call(`_fastEmbedR_resident_cuda_spectral_cpp`, offsets, neighbors, weights, n_components, spectral_n_iter, seed, chunk_rows, memory_limit, device_memory_limit)
+}
+
 massive_spectral_init_ordered_cpp <- function(path, descriptor, output, n_components, spectral_n_iter, seed, chunk_rows, memory_limit, device_memory_limit, decode_workers, tail_cache_bytes, direct_io, prefetch) {
     .Call(`_fastEmbedR_massive_spectral_init_ordered_cpp`, path, descriptor, output, n_components, spectral_n_iter, seed, chunk_rows, memory_limit, device_memory_limit, decode_workers, tail_cache_bytes, direct_io, prefetch)
 }

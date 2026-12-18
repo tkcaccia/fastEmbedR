@@ -308,10 +308,9 @@ native_umap_initialization <- function(prepared, cfg, seed, n_components) {
 
 compute_umap_initialization <- function(prepared, cfg, seed) {
     timed <- system.time({
-        native <- cfg$backend %in% c("cuda", "metal") &&
+        native <- cfg$backend == "metal" &&
             identical(cfg$graph_mode, "fuzzy") &&
-            !(cfg$backend == "metal" &&
-                isTRUE(prepared$graph$metal_compact_resident))
+            !isTRUE(prepared$graph$metal_compact_resident)
         layout <- if (native) {
             native_umap_initialization(
                 prepared, cfg, seed, cfg$initialization_n_components %||% 2L
@@ -346,6 +345,7 @@ assemble_umap_initialization <- function(graph, initialized, cfg,
                                             seed, n_components) {
     cfg$initialization_n_components <- as.integer(n_components)
     cfg$init_backend <- attr(initialized$layout, "backend") %||% "cpu"
+    cfg <- record_cuda_spectral(cfg, attr(initialized$layout, "cuda_spectral"))
     cfg$initialization_reusable <- TRUE
     cfg$initialization_seed <- as.integer(seed)
     attr(initialized$layout, "fastEmbedR_config") <- public_core_config(cfg)

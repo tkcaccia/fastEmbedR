@@ -1,3 +1,31 @@
+check_resident_spectral <- function(offsets, ids, weights, dims, cap,
+                                    reference) {
+    resident <- fastEmbedR:::resident_cuda_spectral_cpp
+    bytes <- readBin(reference, "raw", (length(offsets) - 1L) * dims * 4L)
+    check <- function(out, backend) {
+        expect_identical(out$backend_used, backend)
+        expect_identical(out$basis_residency, "cuda")
+        expect_equal(out$iterations, 3L)
+        expect_identical(dim(out$layout), c(length(offsets) - 1L, dims))
+        buf <- writeBin(as.numeric(t(out$layout)), raw(), size = 4L,
+            endian = "little")
+        expect_identical(buf, bytes)
+    }
+    full <- resident(offsets, ids, weights, dims, 3L, 42L, 31L,
+        64 * 1024^2, Inf)
+    check(full, "native_cuda_cached_spectral")
+    expect_equal(full$cuda_cached_edges, length(ids))
+    if (requireNamespace("float", quietly = TRUE)) weights <- float::fl(weights)
+    tail <- resident(as.double(offsets), ids, weights, dims,
+        3L, 42L, 31L, 64 * 1024^2, cap)
+    check(tail, "native_cuda_partially_cached_spectral")
+    expect_gt(tail$cuda_cached_edges, 0)
+    expect_gt(tail$cuda_streamed_edges_per_multiply, 0)
+    expect_equal(tail$cuda_cached_edges +
+        tail$cuda_streamed_edges_per_multiply, length(ids))
+    expect_lte(tail$cuda_workspace_estimate_bytes, cap)
+}
+
 test_that("CUDA spectral initialization streams a bounded CSR tail", {
     skip_if_not(fastEmbedR:::embedding_cuda_available_cpp())
     work <- tempfile("cuda-spectral-tail-")
@@ -43,6 +71,8 @@ test_that("CUDA spectral initialization streams a bounded CSR tail", {
                 stream_cuda = streamed)
         }
         full <- fit(layout[[1L]], FALSE, Inf)
+        check_resident_spectral(offsets, as.integer(unlist(neighbors)) - 1L,
+            values, dimensions, limit, layout[[1L]])
         tail <- fit(layout[[2L]], TRUE)
         available <- fit(layout[[3L]], TRUE, Inf)
         expect_identical(available$backend_used, full$backend_used)

@@ -194,12 +194,12 @@ materialize_umap_gpu_knn <- function(indices, distances, knn, cfg) {
     )
 }
 
-initialize_umap_gpu_host_knn <- function(indices,
-                                            distances,
-                                            cfg,
-                                            graph_mode,
-                                            seed,
-                                            n_components) {
+initialize_umap_gpu_host_knn <- function(indices, distances, cfg,
+        graph_mode, seed, n_components) {
+    if (cfg$backend == "cuda") {
+        cfg$init_backend_reason <- "CUDA uses the optimizer's resident CSR."
+        return(list(init = NULL, cfg = cfg))
+    }
     if (identical(graph_mode, "binary")) {
         cfg$init_backend <- "pending_binary_csr"
         cfg$init_backend_reason <- paste(
@@ -280,6 +280,7 @@ build_umap_csr_state <- function(indices,
         )
         cfg$initialization_elapsed_sec <- proc.time()[[3L]] - started
         cfg$init_backend <- attr(init, "backend")
+        cfg <- record_cuda_spectral(cfg, attr(init, "cuda_spectral"))
         cfg$metal_initialization_allocated_bytes <-
             attr(init, "metal_spectral_buffer_bytes")
     }
@@ -339,7 +340,9 @@ configure_gpu_host_umap <- function(
     cfg$graph_prep_backend <- paste0("cpu_", graph_mode, "_csr")
     cfg$graph_storage <- if (backend == "cuda")
         "cpu_csr_uploaded_to_cuda" else "cpu_csr_packed_to_metal"
-    cfg$gpu_transfer_policy <- "single_upload_optimizer"
+    cfg$gpu_transfer_policy <- if (backend == "cuda" && is.null(init)) {
+        "cuda_spectral_cache_then_optimizer_upload"
+    } else "single_upload_optimizer"
     staged <- backend == "metal" && n_components == 2L
     cfg$gpu_optimizer_mode <- if (staged) {
         "ordered_cpu_warm_metal_atomic"
@@ -383,6 +386,7 @@ configure_gpu_host_umap <- function(
 }
 
 finish_gpu_host_umap <- function(state, backend, seed, distances) {
+    started <- proc.time()[[3L]]
     optimized <- optimize_umap_gpu_csr(
         state$graph,
         state$init,
@@ -390,6 +394,9 @@ finish_gpu_host_umap <- function(state, backend, seed, distances) {
         backend,
         seed
     )
+    if (backend == "cuda") {
+        optimized$cfg$optimization_elapsed_sec <- proc.time()[[3L]] - started
+    }
     layout <- finalize_embedding_layout(
         optimized$layout,
         "UMAP",

@@ -148,7 +148,8 @@ test_that("CUDA computes a native 3D UMAP initialization", {
         as.numeric(first$layout), as.numeric(second$layout),
         tolerance = 1e-6
     )
-    expect_identical(first$parameters$init_backend, "cuda")
+    expect_identical(first$parameters$init_backend,
+        "native_cuda_cached_spectral")
 
     layout <- umap_knn(
         first, backend = "cuda", n_components = 3L, seed = 705L

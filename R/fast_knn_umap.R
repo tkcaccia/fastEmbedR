@@ -661,10 +661,7 @@ validate_reusable_umap_init <- function(init, n, n_components) {
 
 compute_prepared_umap_init <- function(prepared, cfg, seed) {
     knn <- prepared$knn
-    # Wide CUDA graphs already contain the complete fuzzy affinities.
-    spectral <- cfg$backend %in% c("cuda", "metal") &&
-        cfg$graph_mode == "fuzzy" && !(cfg$backend == "cuda" &&
-            identical(prepared$graph$offset_dtype, "uint64")) &&
+    spectral <- cfg$backend == "metal" && cfg$graph_mode == "fuzzy" &&
         !isTRUE(prepared$graph$metal_compact_resident)
     init <- if (spectral) {
         distances <- if (is_float32_matrix(knn$distances)) {
@@ -696,7 +693,8 @@ compute_prepared_umap_init <- function(prepared, cfg, seed) {
     if (spectral) {
         init <- scale_embedding_sdev_r(init, cfg$init_scale)
     }
-    list(value = init, backend = attr(init, "backend") %||% "cpu")
+    list(value = init, backend = attr(init, "backend") %||% "cpu",
+        resources = attr(init, "cuda_spectral"))
 }
 
 prepare_reusable_umap_init <- function(prepared, cfg, n_components, seed,
@@ -730,6 +728,7 @@ prepare_reusable_umap_init <- function(prepared, cfg, n_components, seed,
             backend = "cuda_wide_csr_diffusion", reused = FALSE,
             resources = native[c("device_rows", "device_edges", "resources")]))
     }
+    if (length(devices)) cfg$spectral_device <- devices[[1L]]
     result <- compute_prepared_umap_init(prepared, cfg, seed)
     result$reused <- FALSE
     result
@@ -907,6 +906,7 @@ finalize_prepared_umap <- function(layout, graph, init, cfg,
         cfg$cuda_schedule_bytes <- attr(layout, "cuda_schedule_bytes")
     }
     if (!is.null(init$resources)) cfg$init_resources <- init$resources
+    cfg <- record_cuda_spectral(cfg, init$resources)
     wide <- identical(graph$offset_dtype, "uint64")
     tiled <- identical(attr(layout, "metal_optimizer_pipeline"),
         "metal_wide_edge_tiles")
@@ -1158,11 +1158,44 @@ initialize_umap_metal_csr <- function(graph, n_components, cfg, seed) {
     scaled
 }
 
+initialize_umap_cuda_csr <- function(graph, n_components, cfg, seed) {
+    if (!is.null(cfg$spectral_device)) {
+        previous <- massive_cuda_memory_cpp()$device
+        on.exit(massive_cuda_select_cpp(previous), add = TRUE)
+        massive_cuda_select_cpp(cfg$spectral_device)
+    }
+    budget <- fastembedr_memory_option()
+    steps <- if (isTRUE(cfg$spectral_rule %in% c("adaptive_large_k",
+        "connectivity_adaptive_large", "size_rule"))) 50L else
+        as.integer(cfg$spectral_n_iter)
+    built <- resident_cuda_spectral_cpp(graph$offsets, graph$neighbors,
+        graph$weights, as.integer(n_components), steps, as.integer(seed),
+        8192L, massive_auto_memory_limit(budget),
+        fastembedr_device_memory_limit(budget))
+    init <- scale_embedding_sdev_r(built$layout, cfg$init_scale)
+    built$layout <- NULL
+    attr(init, "backend") <- built$backend_used
+    attr(init, "cuda_spectral") <- built
+    init
+}
+
+record_cuda_spectral <- function(cfg, resources) {
+    if (!is.list(resources) ||
+        !identical(resources$basis_residency, "cuda")) return(cfg)
+    cfg$init_resources <- resources
+    cfg$spectral_n_iter <- resources$iterations
+    cfg$spectral_rule <- "cuda_graph_spectral"
+    cfg
+}
+
 umap_init_from_csr_graph <- function(graph,
                                         n_components,
                                         cfg,
                                         seed,
                                         verbose = FALSE) {
+    if (identical(cfg$backend, "cuda")) {
+        return(initialize_umap_cuda_csr(graph, n_components, cfg, seed))
+    }
     if (identical(cfg$backend, "metal") &&
         (isTRUE(graph$metal_compact_resident) ||
             isTRUE(getOption("fastEmbedR.metal_umap_csr_spectral")))) {

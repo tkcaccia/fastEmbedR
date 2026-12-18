@@ -29,7 +29,8 @@ test_that("resident UMAP uses coordinated CUDA for both public APIs", {
     massive_validate_devices = function(devices, ...) devices,
     massive_cuda_device_uuids = function(...)
         c("GPU-A", "GPU-B"),
-    spectral_knn_init = function(...) initial,
+    initialize_umap_cuda_csr = function(graph, n_components, cfg, seed)
+        structure(initial, backend = "native_cuda_cached_spectral"),
     umap_cuda_optimize_csr_multigpu_cpp = function(...) {
         args <- list(...)
         calls <<- calls + 1L
@@ -74,7 +75,8 @@ test_that("resident UMAP materializes native GPU KNN in host RAM", {
     massive_validate_devices = function(devices, ...) devices,
     massive_cuda_device_uuids = function(...)
         c("GPU-A", "GPU-B"),
-    spectral_knn_init = function(...) initial,
+    initialize_umap_cuda_csr = function(graph, n_components, cfg, seed)
+        structure(initial, backend = "native_cuda_cached_spectral"),
     umap_cuda_optimize_csr_multigpu_cpp = function(...) {
         args <- list(...)
         list(Y = args[[4L]],
@@ -125,6 +127,9 @@ test_that("coordinated CUDA receives wide binary 3D graph types", {
     massive_validate_devices = function(devices, ...) devices,
     massive_cuda_device_uuids = function(...)
         c("GPU-A", "GPU-B"),
+    initialize_umap_cuda_csr = function(graph, n_components, cfg, seed)
+        structure(matrix(seq_len(rows * 3L) / 10000, rows, 3L),
+            backend = "native_cuda_cached_spectral"),
     umap_cuda_optimize_csr_multigpu_cpp = function(...) {
         args <- list(...)
         observed <<- is.double(args[[1L]]) &&
@@ -169,6 +174,9 @@ test_that("wide prepared CUDA selects the current GPU automatically", {
     massive_nccl_available_cpp = function() TRUE,
     massive_validate_devices = function(devices, ...) devices,
     massive_cuda_device_uuids = function(...) "GPU-X",
+    initialize_umap_cuda_csr = function(graph, n_components, cfg, seed)
+        structure(matrix(seq_len(rows * 3L) / 10000, rows, 3L),
+            backend = "native_cuda_cached_spectral"),
     umap_cuda_optimize_csr_multigpu_cpp = function(...) {
         args <- list(...)
         called <<- is.double(args[[1L]]) &&
@@ -195,9 +203,7 @@ test_that("wide fuzzy CUDA initializes from the existing CSR graph", {
     prepared$graph <- fastEmbedR:::umap_build_csr_graph(
         indices, distances, 0L, width, width, 1L,
         allow_wide = TRUE, force_wide = TRUE)
-    cfg <- fastEmbedR:::configure_prepared_umap(prepared, "cuda", 2L, 1L, NULL)
-    expected <- fastEmbedR:::umap_init_from_csr_graph(
-        prepared$graph, 2L, cfg, 42L)
+    expected <- matrix(seq_len(2L * rows) / 10000, rows, 2L)
     native_limit <- FALSE
     run <- function() {
         previous <- options(fastEmbedR.cuda_wide_csr_build = TRUE)
@@ -345,6 +351,9 @@ test_that("CUDA wide UMAP keeps initializer CSR for the optimizer", {
     expect_equal(b$init_resources$device_edges, prepared$graph$nnz)
     expect_equal(float::dbl(retained), float::dbl(baseline), tolerance = 1e-5)
     expect_error(run(TRUE, 1), "exceeds the device budget")
+    expect_error(run(FALSE, 1, build = FALSE), "spectral.*RAM budget")
+    # Supply a layout to exercise the independent optimizer budget check.
+    prepared$initialization <- float::dbl(baseline)
     expect_error(run(FALSE, 1, build = FALSE),
         "optimizer exceeds the device budget")
 })
