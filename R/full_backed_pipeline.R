@@ -299,7 +299,7 @@ run_full_backed_umap <- function(data, landmarks, n_neighbors,
     workers <- resolve_n_cores(n.cores)
     full_backed_umap_layout_controls(data$nrow, backend, layout_storage,
         devices, cpu_update, init)
-    fit_workers <- if (cpu_update == "synchronized") workers else 1L
+    fit_workers <- if (backend == "cuda" || cpu_update != "sgd") workers else 1L
     k <- n_neighbors %||% auto_embedding_k(data$nrow, "umap")
     k <- validate_precompute_k(k, data$nrow - 1L, "nrow(data) - 1")
     full_backed_validate_init(data, init, n_components)
@@ -318,14 +318,14 @@ run_full_backed_umap <- function(data, landmarks, n_neighbors,
         n_components, backend, workers, seed, memory_limit,
         devices, FALSE, graph_stage$state, graph = graph_stage$object)
     optimized <- full_backed_umap_fit(graph_stage$object,
-        prepared_stage$object$layout,
-        paths, n_components, seed, backend, fit_workers,
-        chunk_rows, memory_limit, devices, layout_storage,
+        prepared_stage$object$layout, paths, n_components, seed,
+        backend, fit_workers, chunk_rows, memory_limit, devices, layout_storage,
         cpu_update, checkpoint)
-    fit <- full_backed_pipeline_record(optimized$fit, data,
-        knn$object, graph_stage$object, prepared_stage$object,
-        knn$seconds, graph_stage$seconds,
-        prepared_stage$seconds, optimized$seconds,
+    if (backend == "cuda") fit_workers <-
+        optimized$fit$resources$pair_decode_workers %||% 1L
+    fit <- full_backed_pipeline_record(optimized$fit, data, knn$object,
+        graph_stage$object, prepared_stage$object, knn$seconds,
+        graph_stage$seconds, prepared_stage$seconds, optimized$seconds,
         workers, fit_workers, backend, keep_knn, memory_limit)
     full_backed_checkpoint_finalize(prepared_stage$state, fit,
         paths, keep_knn)

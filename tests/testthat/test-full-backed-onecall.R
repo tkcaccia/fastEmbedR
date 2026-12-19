@@ -128,3 +128,21 @@ test_that("wide one-call CUDA UMAP checks storage before preparing KNN", {
     expect_identical(fit(3e9 + 1), "ready")
     expect_identical(reached, c("managed", "memory"))
 })
+
+test_that("both CUDA UMAP stages respect the file-backed worker limit", {
+    input <- structure(list(format = "f32", nrow = 100L, ncol = 4L),
+        class = "fastEmbedR_massive_matrix")
+    local_mocked_bindings(
+        full_backed_umap_request = function(data, output, dimensions,
+                memory_limit, init, k, backend, workers, fit_workers, ...)
+            list(completed = c(workers, fit_workers)),
+        massive_umap_optimize_cuda_cpp = function(..., cpu_workers)
+            list(received = cpu_workers), .package = "fastEmbedR")
+    out <- umap(input, backend = "cuda", n.cores = 4L,
+        storage = "file_backed", output = "umap.f32")
+    expect_identical(out, c(4L, 4L))
+    plan <- list(backend = "cuda", n.cores = out[[2L]])
+    native <- massive_umap_native_fit(list(storage = "reciprocal"), list(),
+        plan, list(), 1, 0.1, 1, "memory")
+    expect_identical(native$received, 4L)
+})

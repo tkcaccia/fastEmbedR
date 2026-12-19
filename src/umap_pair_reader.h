@@ -18,6 +18,29 @@ inline Count directory_bytes(Count rows) {
   return 8 * (tiles * (tiles + 1) / 2 + 1);
 }
 
+// The process already holds the packed graph, R and the CUDA runtime.
+// Keep the original stage budget as an upper bound, and leave headroom
+// for transfers, thread startup and output after the cache is allocated.
+inline double replay_room(double spare, double limit, double live) {
+  // Allow the same 128 MiB runtime margin as the optimizer and one
+  // 64 MiB decode window during growth of the parallel buffers.
+  constexpr double reserve = (128. + 64.) * 1024 * 1024;
+  return std::max(0., std::min(spare, limit - live - reserve));
+}
+
+inline double process_room(double spare, double limit) {
+  if (limit <= 0) return spare;
+#ifdef __linux__
+  std::ifstream statm("/proc/self/statm");
+  Count total = 0, rss = 0;
+  const auto page = sysconf(_SC_PAGESIZE);
+  if (page > 0 && (statm >> total >> rss) && rss)
+    return replay_room(spare, limit, static_cast<double>(rss) * page);
+#endif
+  // Keep the packed reader without optional expansion on unknown usage.
+  return 0;
+}
+
 class Reader {
   static constexpr Count window = 8u << 20;
   const Count n, arcs, tiles;
@@ -29,8 +52,11 @@ class Reader {
     std::vector<Count> starts, base;
   };
   std::shared_ptr<Directory> index;
-  std::vector<Count> cursor;
-  std::vector<Word> ids, weights;
+  std::vector<Count> cursors;
+  Count lanes = 1, extra_bytes = 0, hits = 0, decoded = 0;
+  // Scatter each ID and its weight together. Split sequentially only
+  // when copying to a consumer or retaining the decoded tile.
+  std::vector<Count> ordered;
   Count origin = 0, limit = 0, tail = 0, saved = 0, cache_stop = 0;
   std::unique_ptr<Word[]> cache;
   std::shared_ptr<Count[]> packed;
@@ -65,17 +91,14 @@ class Reader {
     if (!ok) throw std::runtime_error("Corrupt reciprocal UMAP graph.");
   }
 
-  void assemble(Count pos) {
-    const auto& base = index->base;
+  // Each lane writes only its own row range, even for malformed input.
+  // Workers read immutable memory. Only the caller touches streams or R.
+  void decode(Count tile, const unsigned char* raw, Count* cursor) {
     const auto& starts = index->starts;
-    const auto entry = std::upper_bound(base.begin(), base.end(), pos);
-    const Count tile = entry - base.begin() - 1;
-    check(tile < tiles);
-    const Count row = tile * width;
-    const Count count = std::min(width, n - row);
-    const auto* raw = offsets.read(8 * row, 8 * (count + 1));
-    origin = base[tile] + (pos - base[tile]) / window * window;
-    limit = std::min(base[tile + 1], origin + window);
+    const auto& base = index->base;
+    const Count count = std::min(width, n - tile * width);
+    check(read_u64(raw) == base[tile] &&
+          read_u64(raw + 8 * count) == base[tile + 1]);
     for (Count i = 0; i < count; ++i) {
       cursor[i] = read_u64(raw + 8 * i);
       check(cursor[i] <= read_u64(raw + 8 * (i + 1)));
@@ -83,9 +106,9 @@ class Reader {
     const auto scatter = [&](Count local, Count target, Word bits) {
       check(local < count && target < n);
       const Count p = cursor[local]++;
+      check(p < base[tile + 1]);
       if (p >= origin && p < limit) {
-        ids[p - origin] = static_cast<Word>(target + 1);
-        weights[p - origin] = bits;
+        ordered[p - origin] = (Count(bits) << 32) | (target + 1);
       }
     };
     for (Count other = 0; other < tiles; ++other) {
@@ -109,7 +132,63 @@ class Reader {
       check(cursor[i] == read_u64(raw + 8 * (i + 1)));
   }
 
+  void assemble(Count pos) {
+    const auto& base = index->base;
+    const auto it = std::upper_bound(base.begin(), base.end(), pos);
+    const Count tile = it - base.begin() - 1;
+    check(tile < tiles);
+    origin = base[tile] + (pos - base[tile]) / window * window;
+    limit = std::min(base[tile + 1], origin + window);
+    Count end = tile + 1;
+    while (end < tiles && end - tile < lanes && limit == base[end] &&
+           (saved == tail || limit < tail) &&
+           base[end + 1] - base[end] <= window &&
+           base[end + 1] - origin <= ordered.size()) {
+      limit = base[++end];
+    }
+    const Count rows = std::min(n, end * width) - tile * width;
+    const auto* raw = offsets.read(8 * tile * width, 8 * (rows + 1));
+    auto run = [&](Count i) {
+      const Count start = (i - tile) * width;
+      decode(i, raw + 8 * start, cursors.data() + start);
+    };
+    std::vector<std::future<void>> tasks;
+    for (Count i = tile + 1; i < end; ++i)
+      tasks.emplace_back(std::async(std::launch::async, run, i));
+    run(tile);
+    for (auto& task : tasks) task.get();
+    decoded += limit - origin;
+  }
+
+  // Retain the packed array when full expansion would exceed RAM.
+  // Spend only the remaining budget on parallel windows and on decoded
+  // whole tiles. Replaying a saved tile never walks the pair directory.
+  Count plan_replay(Count first_arc, double room, int workers) {
+    const auto per_lane = 8 * ordered.size() + 16 * width + (1u << 20);
+    const auto& base = index->base;
+    // At tight limits preserve one whole reusable tile if possible.
+    const auto last = 8. * (arcs - std::max(first_arc, base[tiles - 1]));
+    const auto parallel_room = last <= room ? room - last : room;
+    const Count extra = std::min<Count>({tiles - 1, 31,
+      static_cast<Count>(workers - 1), static_cast<Count>(parallel_room / per_lane)});
+    extra_bytes = extra * per_lane;
+    if (extra) {
+      lanes += extra;
+      cursors.resize(lanes * width);
+      ordered.resize(lanes * ordered.size());
+    }
+    const Count keep = std::min<double>(arcs - first_arc,
+      (room - extra_bytes) / 8);
+    const auto begin = std::lower_bound(base.begin(), base.end(), arcs - keep);
+    return extra_bytes + retain_interval(*begin, arcs, room - extra_bytes);
+  }
+
  public:
+  Count workers() const { return lanes; }
+  Count workspace_added() const { return extra_bytes; }
+  Count replayed() const { return hits; }
+  Count assembled() const { return decoded; }
+
   static Count workspace(Count n, Count arcs) {
     return directory_bytes(n) + 8 * std::min(arcs, window) +
       (4u << 20) + ahead_bytes(n, arcs);
@@ -129,10 +208,9 @@ class Reader {
       first.resize(tiles);
       last.resize(tiles);
     }
-    cursor.resize(std::min(n, width));
+    cursors.resize(std::min(n, width));
     if (peer) {
-      ids.resize(peer->ids.size());
-      weights.resize(ids.size());
+      ordered.resize(peer->ordered.size());
       check(peer->n == n && peer->arcs == arcs);
       index = peer->index;
       packed = peer->packed;
@@ -157,15 +235,17 @@ class Reader {
     Count largest = 0;
     for (Count t = 0; t < tiles; ++t)
       largest = std::max(largest, base[t + 1] - base[t]);
-    ids.resize(std::min(largest, window));
-    weights.resize(ids.size());
+    ordered.resize(std::min(largest, window));
   }
 
   // Cache only the graph suffix that does not fit on the GPU. If even
   // that suffix is larger than RAM, prefer the smaller pair payload when
   // it fits. Otherwise the same reader streams bounded windows.
-  Count retain(Count first, double budget) {
-    check(first <= arcs);
+  Count retain(Count first, double budget, int workers = 0,
+               double limit_bytes = 0) {
+    check(first <= arcs && workers >= 0 && !cache && !packed);
+    // Exclude the degree/validation scan and the initial prefix upload.
+    hits = decoded = 0;
     const auto room = std::max(0., budget - std::max(256. * (1 << 20),
                                                      budget * 0.1));
     if (first == arcs || room <= 0) return 0;
@@ -177,7 +257,10 @@ class Reader {
         i += k;
         Rcpp::checkUserInterrupt();
       }
-      return 4 * arcs;
+      const auto bytes = 4 * arcs;
+      if (!workers) return bytes;
+      const auto spare = process_room(room - bytes, limit_bytes);
+      return bytes + (spare > 0 ? plan_replay(first, spare, workers) : 0);
     }
     const auto keep = static_cast<Count>(
       std::min<double>(arcs - first, room / 8));
@@ -190,7 +273,7 @@ class Reader {
   // Each worker revisits the same contiguous interval. Populate its
   // private cache on the first sequential scan without a separate pass.
   Count retain_interval(Count begin, Count end, double budget) {
-    check(begin <= end && end <= arcs && !cache && !packed);
+    check(begin <= end && end <= arcs && !cache);
     if (budget < 8 || begin == end) return 0;
     const Count keep = static_cast<Count>(
       std::min<double>(end - begin, budget / 8));
@@ -213,17 +296,26 @@ class Reader {
       if (!hit && pos < cache_stop) stop = std::min(stop, cache_stop);
       const Count k = std::min(length, stop - pos);
       check(k != 0);
-      const auto* x = hit ? cache.get() + (pos - tail) :
-        ids.data() + (pos - origin);
-      const auto* w = hit ? cache.get() + (cache_stop - tail) + (pos - tail) :
-        weights.data() + (pos - origin);
-      if (!hit && cache && pos == saved && saved < cache_stop) {
-        std::memcpy(cache.get() + (pos - tail), x, 4 * k);
-        std::memcpy(cache.get() + (cache_stop - tail) + (pos - tail), w, 4 * k);
-        saved += k;
+      if (hit) hits += k;
+      if (hit) {
+        const auto* source = cache.get() + (pos - tail);
+        std::memcpy(id, source, 4 * k);
+        std::memcpy(value, source + (cache_stop - tail), 4 * k);
+      } else {
+        const auto* source = ordered.data() + (pos - origin);
+        for (Count i = 0; i < k; ++i) {
+          const Word target = static_cast<Word>(source[i]);
+          const Word bits = static_cast<Word>(source[i] >> 32);
+          std::memcpy(id + 4 * i, &target, 4);
+          std::memcpy(value + 4 * i, &bits, 4);
+        }
+        if (cache && pos == saved && saved < cache_stop) {
+          auto* dest = cache.get() + (pos - tail);
+          std::memcpy(dest, id, 4 * k);
+          std::memcpy(dest + (cache_stop - tail), value, 4 * k);
+          saved += k;
+        }
       }
-      std::memcpy(id, x, 4 * k);
-      std::memcpy(value, w, 4 * k);
       id += 4 * k;
       value += 4 * k;
       pos += k;

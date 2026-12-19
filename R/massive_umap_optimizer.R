@@ -43,8 +43,10 @@
 #'   fits cache packed edges within the budget and stream any remainder.
 #'   Snapshot fits include an ordered CPU refinement of 25 epochs in 2D
 #'   or 50 in 3D. The fit records the optimizer stages and timings.
-#' @param n.cores CPU worker limit for synchronized CPU updates or
-#'   the ordered CPU tail of a snapshot Metal fit. CPU SGD uses one worker.
+#' @param n.cores Worker limit for synchronized CPU updates, the CPU tail
+#'   of a snapshot Metal fit, or decoding compressed graph blocks for one
+#'   CUDA device. The decoder uses fewer workers if RAM is limited.
+#'   CPU SGD uses one worker.
 #' @param cpu_update `"sgd"` (default) retains ordered in-place updates;
 #'   `"synchronized"` accumulates deterministic epoch updates on CPU.
 #'   The two optimizers have different update trajectories.
@@ -225,7 +227,7 @@ massive_umap_native_fit <- function(graph, init, plan, saved,
             plan$devices %||% integer(),
             isTRUE(getOption("fastEmbedR.cuda_umap_graph_cache", TRUE)),
             plan$device_limit, plan$parameters$wide_index_bytes %||% 0L,
-            identical(graph$storage, "reciprocal"))
+            identical(graph$storage, "reciprocal"), cpu_workers = plan$n.cores)
     } else if (backend == "metal") {
         massive_umap_optimize_metal_cpp(graph$offsets_path,
             graph$indices_path, graph$weights_path, graph$n_vertices,

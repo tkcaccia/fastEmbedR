@@ -2794,8 +2794,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // massive_umap_optimize_cuda_cpp
-List massive_umap_optimize_cuda_cpp(std::string offsets_path, std::string indices_path, std::string weights_path, double n_vertices, std::string init_path, std::string init_format, std::string output, int n_epochs, int negative_sample_rate, double learning_rate, double min_dist, double repulsion_strength, int seed, int chunk_rows, int edge_capacity, double memory_limit_bytes, int start_epoch, int checkpoint_every, SEXP checkpoint_callback, double visits_done, int dimensions, std::string layout_storage, SEXP devices, bool cache_graph, double device_memory_limit, int wide_index_bytes, bool reciprocal);
-RcppExport SEXP _fastEmbedR_massive_umap_optimize_cuda_cpp(SEXP offsets_pathSEXP, SEXP indices_pathSEXP, SEXP weights_pathSEXP, SEXP n_verticesSEXP, SEXP init_pathSEXP, SEXP init_formatSEXP, SEXP outputSEXP, SEXP n_epochsSEXP, SEXP negative_sample_rateSEXP, SEXP learning_rateSEXP, SEXP min_distSEXP, SEXP repulsion_strengthSEXP, SEXP seedSEXP, SEXP chunk_rowsSEXP, SEXP edge_capacitySEXP, SEXP memory_limit_bytesSEXP, SEXP start_epochSEXP, SEXP checkpoint_everySEXP, SEXP checkpoint_callbackSEXP, SEXP visits_doneSEXP, SEXP dimensionsSEXP, SEXP layout_storageSEXP, SEXP devicesSEXP, SEXP cache_graphSEXP, SEXP device_memory_limitSEXP, SEXP wide_index_bytesSEXP, SEXP reciprocalSEXP) {
+List massive_umap_optimize_cuda_cpp(std::string offsets_path, std::string indices_path, std::string weights_path, double n_vertices, std::string init_path, std::string init_format, std::string output, int n_epochs, int negative_sample_rate, double learning_rate, double min_dist, double repulsion_strength, int seed, int chunk_rows, int edge_capacity, double memory_limit_bytes, int start_epoch, int checkpoint_every, SEXP checkpoint_callback, double visits_done, int dimensions, std::string layout_storage, SEXP devices, bool cache_graph, double device_memory_limit, int wide_index_bytes, bool reciprocal, int cpu_workers);
+RcppExport SEXP _fastEmbedR_massive_umap_optimize_cuda_cpp(SEXP offsets_pathSEXP, SEXP indices_pathSEXP, SEXP weights_pathSEXP, SEXP n_verticesSEXP, SEXP init_pathSEXP, SEXP init_formatSEXP, SEXP outputSEXP, SEXP n_epochsSEXP, SEXP negative_sample_rateSEXP, SEXP learning_rateSEXP, SEXP min_distSEXP, SEXP repulsion_strengthSEXP, SEXP seedSEXP, SEXP chunk_rowsSEXP, SEXP edge_capacitySEXP, SEXP memory_limit_bytesSEXP, SEXP start_epochSEXP, SEXP checkpoint_everySEXP, SEXP checkpoint_callbackSEXP, SEXP visits_doneSEXP, SEXP dimensionsSEXP, SEXP layout_storageSEXP, SEXP devicesSEXP, SEXP cache_graphSEXP, SEXP device_memory_limitSEXP, SEXP wide_index_bytesSEXP, SEXP reciprocalSEXP, SEXP cpu_workersSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -2826,7 +2826,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< double >::type device_memory_limit(device_memory_limitSEXP);
     Rcpp::traits::input_parameter< int >::type wide_index_bytes(wide_index_bytesSEXP);
     Rcpp::traits::input_parameter< bool >::type reciprocal(reciprocalSEXP);
-    rcpp_result_gen = Rcpp::wrap(massive_umap_optimize_cuda_cpp(offsets_path, indices_path, weights_path, n_vertices, init_path, init_format, output, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, chunk_rows, edge_capacity, memory_limit_bytes, start_epoch, checkpoint_every, checkpoint_callback, visits_done, dimensions, layout_storage, devices, cache_graph, device_memory_limit, wide_index_bytes, reciprocal));
+    Rcpp::traits::input_parameter< int >::type cpu_workers(cpu_workersSEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_umap_optimize_cuda_cpp(offsets_path, indices_path, weights_path, n_vertices, init_path, init_format, output, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, chunk_rows, edge_capacity, memory_limit_bytes, start_epoch, checkpoint_every, checkpoint_callback, visits_done, dimensions, layout_storage, devices, cache_graph, device_memory_limit, wide_index_bytes, reciprocal, cpu_workers));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -3640,7 +3641,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_massive_umap_optimize_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_optimize_cpp, 27},
     {"_fastEmbedR_massive_umap_optimize_metal_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_optimize_metal_cpp, 26},
     {"_fastEmbedR_massive_nccl_available_cpp", (DL_FUNC) &_fastEmbedR_massive_nccl_available_cpp, 0},
-    {"_fastEmbedR_massive_umap_optimize_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_optimize_cuda_cpp, 27},
+    {"_fastEmbedR_massive_umap_optimize_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_optimize_cuda_cpp, 28},
     {"_fastEmbedR_massive_tsne_packed_cuda_available_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_packed_cuda_available_cpp, 0},
     {"_fastEmbedR_massive_tsne_pack_corrected_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_pack_corrected_cpp, 7},
     {"_fastEmbedR_massive_tsne_optimize_cuda_packed_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_optimize_cuda_packed_cpp, 3},

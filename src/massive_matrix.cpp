@@ -1240,8 +1240,19 @@ class FixedCsrGraphSource {
   double pair_workspace() const {
     return paired_ ? umap_pairs::Reader::workspace(vertices_, edges()) : 0;
   }
-  double retain_pairs(std::uint64_t first, double budget) {
-    return paired_ ? paired_->retain(first, budget) : 0;
+  double retain_pairs(std::uint64_t first, double budget, int workers = 0,
+                      double limit = 0) {
+    return paired_ ? paired_->retain(first, budget, workers, limit) : 0;
+  }
+  double pair_decode_workspace() const {
+    return paired_ ? paired_->workspace_added() : 0;
+  }
+  void pair_stats(Rcpp::List& out) const {
+    if (!paired_) return;
+    out["pair_decode_workspace_bytes"] = pair_decode_workspace();
+    out["pair_decode_workers"] = static_cast<int>(paired_->workers());
+    out["pair_edges_decoded"] = static_cast<double>(paired_->assembled());
+    out["pair_edges_reused"] = static_cast<double>(paired_->replayed());
   }
   double retain_rows(std::uint64_t first, std::uint64_t last,
                      double budget) {
@@ -8307,7 +8318,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     std::string layout_storage = "memory",
     SEXP devices = R_NilValue, bool cache_graph = true,
     double device_memory_limit = 0, int wide_index_bytes = 0,
-    bool reciprocal = false) {
+    bool reciprocal = false, int cpu_workers = 1) {
 #ifndef FASTEMBEDR_HAS_CUDA
   Rcpp::stop("Native massive CUDA UMAP is unavailable; no CPU fallback.");
 #else
@@ -8320,6 +8331,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   if (multi_device) Rcpp::stop(
     "Coordinated CUDA UMAP needs a build linked with NCCL.");
 #endif
+  if (cpu_workers < 1) Rcpp::stop("Invalid CUDA UMAP worker count.");
   if (reciprocal && (wide_index_bytes || layout_storage != "memory" ||
       !std::isfinite(memory_limit_bytes) || memory_limit_bytes <= 0))
     Rcpp::stop("Reciprocal CUDA UMAP requires a bounded device layout.");
@@ -8496,7 +8508,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   if (cache < 0) massive_umap_cuda_check(1);
   double pair_cache = multi_device ? 0 : graph.retain_pairs(
     cache && !csr_prefix ? graph.edges() : csr_prefix,
-    memory_limit_bytes - host_bytes);
+    memory_limit_bytes - host_bytes, cpu_workers, memory_limit_bytes);
   host_bytes += pair_cache;
   double owner_device_bytes = 0;
   {
@@ -8822,12 +8834,14 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     Rcpp::Named("reciprocal_graph") = reciprocal,
     Rcpp::Named("owner_active_edges") =
       Rcpp::NumericVector(eligible.begin(), eligible.end()),
-    Rcpp::Named("host_graph_cache_bytes") = pair_cache,
+    Rcpp::Named("host_graph_cache_bytes") =
+      pair_cache - graph.pair_decode_workspace(),
     Rcpp::Named("uploaded_graph_edges_this_call") = uploaded_edges,
     Rcpp::Named("graph_upload_payload_bytes") = uploaded_bytes,
     Rcpp::Named("cached_csr_edges") = static_cast<double>(csr_cached_used),
     Rcpp::Named("eligibility_metadata_bytes") =
       static_cast<double>(tile_counts.capacity()) * sizeof(TileCount));
+  if (!multi_device && reciprocal) graph.pair_stats(stream_resources);
   return List::create(
     Rcpp::Named("backend_used") = multi_device ?
       "native_cuda_umap_coordinated_nccl" :
@@ -10861,10 +10875,6 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
           massive_umap_cuda_check(fastembedr_massive_spectral_cuda_upload(
             cuda.get(), field, offset, bytes, payload));
         }, [] { Rcpp::checkUserInterrupt(); });
-      if constexpr (!resident) {
-        if (streamed_edges) estimated += graph.retain_pairs(cache.edges,
-          memory_limit - estimated);
-      }
     } else {
       const std::array<std::string, 3> paths{
         offsets_path, indices_path, weights_path};
@@ -10913,6 +10923,17 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
       massive_umap_cuda_check(fastembedr_massive_spectral_cuda_orthogonalize(
         cuda.get(), false));
       project_seconds += seconds_since(normalize);
+    }
+    // CUDA has synchronized the degree upload and initialized its basis.
+    // Discard the host degrees before sizing the optional replay buffers.
+    std::vector<double>().swap(inv_degree);
+    if constexpr (!Ordered && !resident) {
+      if (paired && streamed_edges) {
+        const auto held = graph.retain_pairs(cache.edges,
+          memory_limit - estimated, cpu_workers, memory_limit);
+        estimated += held;
+        cpu_cache = held - graph.pair_decode_workspace();
+      }
     }
     cuda_prepare_seconds = seconds_since(started);
   }
@@ -11129,6 +11150,9 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
       std::max(scan_peak, estimated + (readers.size() - 1) * reader_bytes),
     Rcpp::Named("stage_seconds") = stage_seconds,
     Rcpp::Named("output") = output);
+  if constexpr (!Ordered && !resident) {
+    if (paired && use_cuda && streamed_edges) graph.pair_stats(result);
+  }
   if constexpr (resident) {
     result["layout"] = layout;
     result["output"] = R_NilValue;
