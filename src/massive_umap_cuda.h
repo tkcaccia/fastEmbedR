@@ -73,7 +73,15 @@ extern "C" int fastembedr_massive_umap_cuda_step(
 extern "C" int fastembedr_massive_umap_cuda_step_csr(
     void* context, int first, int rows, const int* row_ends,
     const void* tails, const void* weights, int edges, int epoch,
-    float min_weight, std::uint64_t first_edge = 0);
+    float min_weight, std::uint64_t first_edge = 0, bool prepared = false);
+extern "C" int fastembedr_umap_pairs_begin(
+    void* raw, int capacity, std::uint64_t edges, double memory_limit,
+    double host_room, std::size_t* bytes);
+extern "C" int fastembedr_umap_pairs_decode(
+    void* raw, int tile, int size, int records, const int* ends,
+    const std::uint64_t* words);
+extern "C" int fastembedr_umap_pairs_slice(
+    void* raw, int from, int count, int destination);
 extern "C" int fastembedr_massive_umap_cuda_cache_begin(
     void* context, std::uint64_t edges, double memory_limit,
     std::uint64_t* csr_edges = nullptr);

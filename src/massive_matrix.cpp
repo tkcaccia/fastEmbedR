@@ -1244,11 +1244,23 @@ class FixedCsrGraphSource {
                       double limit = 0) {
     return paired_ ? paired_->retain(first, budget, workers, limit) : 0;
   }
+#ifdef FASTEMBEDR_HAS_CUDA
+  umap_pairs::Reader* pair_reader() { return paired_.get(); }
+#endif
+  void report_pair_plan(int requested, double ram) const {
+    if (!paired_) return;
+    Rcpp::Rcout << "  CUDA UMAP graph reader: " << paired_->workers()
+                << " of " << requested << " workers, "
+                << paired_->packed_bytes() << " packed bytes, "
+                << static_cast<std::uint64_t>(ram) << " available bytes"
+                << std::endl;
+  }
   double pair_decode_workspace() const {
     return paired_ ? paired_->workspace_added() : 0;
   }
   void pair_stats(Rcpp::List& out) const {
     if (!paired_) return;
+    out["pair_packed_bytes"] = static_cast<double>(paired_->packed_bytes());
     out["pair_decode_workspace_bytes"] = pair_decode_workspace();
     out["pair_decode_workers"] = static_cast<int>(paired_->workers());
     out["pair_edges_decoded"] = static_cast<double>(paired_->assembled());
@@ -1384,7 +1396,8 @@ class FixedCsrGraphSource {
             typename Function>
   void visit_cuda_rows(std::uint64_t first, std::uint64_t count,
                        int capacity, int* row_ends, float min_weight,
-                       Function consume, std::uint64_t cached_edges = 0) {
+                       Function consume, std::uint64_t cached_edges = 0,
+                       bool device_decode = false) {
     const auto* offsets = offsets_.read(checked_product(first - 1, 8),
                                         checked_product(count + 1, 8));
     const auto begin = read_u64(offsets);
@@ -1405,7 +1418,8 @@ class FixedCsrGraphSource {
         const bool cached = umap_csr_cache_contains(cached_edges, block,
                                                     static_cast<int>(items));
         const unsigned char *ids = nullptr, *values = nullptr;
-        if (!cached) std::tie(ids, values) = edge_buffers(block, items, 4);
+        if (!cached && !device_decode)
+          std::tie(ids, values) = edge_buffers(block, items, 4);
         if (ids && index_bytes_ != sizeof(Id)) {
           decoded_.resize(items);
           for (std::uint32_t item = 0; item < items; ++item)
@@ -1428,7 +1442,7 @@ class FixedCsrGraphSource {
           // boundary check to preserve ordering across fragments of a row.
           const int check_end = validate_edges ? stop :
             start + static_cast<int>(start < stop);
-          for (int edge = start; !cached && edge < check_end; ++edge) {
+          for (int edge = start; ids && edge < check_end; ++edge) {
             const auto pos = static_cast<std::size_t>(edge) * 4;
             const auto target = target_id(ids, edge);
             float value;
@@ -1438,7 +1452,7 @@ class FixedCsrGraphSource {
             if constexpr (count_eligible) eligible += value >= min_weight;
           }
           if constexpr (!validate_edges) {
-            if (!cached && start < stop)
+            if (ids && start < stop)
               previous_target = target_id(ids, stop - 1);
           }
           start = stop;
@@ -8499,17 +8513,38 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       layout_storage == "managed" ? 1 : 0);
   if (raw == nullptr) massive_umap_cuda_check(1);
   std::unique_ptr<void, decltype(destroy)> context(raw, destroy);
+  // Reserve scratch before filling the device cache. Retain the small
+  // eligibility table, otherwise the optimizer must recount on the CPU.
+  std::size_t decode_bytes = 0;
+  constexpr double metadata = 4. * 1024 * 1024;
+  constexpr double end_bytes = 32768. * sizeof(int);
+  if (reciprocal && use_counts && n_epochs - start_epoch > 1 &&
+      host_bytes + metadata + end_bytes <= memory_limit_bytes &&
+      graph.pair_reader()->cuda_capacity()) {
+    massive_umap_cuda_check(fastembedr_umap_pairs_begin(context.get(),
+      graph.pair_reader()->cuda_capacity(), graph.edges(), device_limit,
+      umap_pairs::Reader::cache_room(memory_limit_bytes - host_bytes,
+        memory_limit_bytes), &decode_bytes));
+  }
+  if (decode_bytes) host_bytes += end_bytes;
   std::uint64_t csr_prefix = 0;
   const int cache = ((cache_graph || want_csr_cache) && !multi_device &&
       n_epochs - start_epoch > 1) ?
     fastembedr_massive_umap_cuda_cache_begin(context.get(), graph.edges(),
-      device_limit, want_csr_cache ? &csr_prefix : nullptr) : 0;
+      device_limit - decode_bytes, want_csr_cache ? &csr_prefix : nullptr) : 0;
   if (cache == 0) csr_prefix = 0;
   if (cache < 0) massive_umap_cuda_check(1);
-  double pair_cache = multi_device ? 0 : graph.retain_pairs(
+  double pair_cache = decode_bytes ? graph.pair_reader()->retain_cuda(
+    memory_limit_bytes - host_bytes - metadata, memory_limit_bytes) :
+    multi_device ? 0 : graph.retain_pairs(
     cache && !csr_prefix ? graph.edges() : csr_prefix,
     memory_limit_bytes - host_bytes, cpu_workers, memory_limit_bytes);
   host_bytes += pair_cache;
+  if (decode_bytes)
+    Rcpp::Rcout << "  CUDA UMAP device pair decoder, " << decode_bytes
+                << " workspace bytes" << std::endl;
+  else if (!multi_device)
+    graph.report_pair_plan(cpu_workers, memory_limit_bytes);
   double owner_device_bytes = 0;
   {
     std::vector<float> init_buffer(
@@ -8708,7 +8743,9 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
                     saved.first_row != static_cast<int>(first) ||
                     saved.rows != static_cast<int>(rows))
                   Rcpp::stop("CUDA UMAP CSR tile changed during optimization.");
-                if (ids && saved_count) eligible = saved.eligible;
+                if (saved_count && (ids || (decode_bytes &&
+                    !umap_csr_cache_contains(csr_prefix, block, edges))))
+                  eligible = saved.eligible;
               }
               ++tile_index;
             }
@@ -8718,11 +8755,14 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
               return;
             }
             if (eligible == 0 && !keep) return;
+            const bool prepare = decode_bytes && !keep && !ids;
+            if (prepare)
+              graph.pair_reader()->cuda_batch(context.get(), block, edges);
             const auto start = std::chrono::steady_clock::now();
             massive_umap_cuda_check(fastembedr_massive_umap_cuda_step_csr(
               context.get(), static_cast<int>(first - 1),
               static_cast<int>(rows), row_ends.data(), ids, values,
-              edges, epoch, min_weight, block));
+              edges, epoch, min_weight, block, prepare));
             device_step_seconds += std::chrono::duration<double>(
               std::chrono::steady_clock::now() - start).count();
             edge_visits += eligible;
@@ -8739,7 +8779,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
         const auto cached = epoch > start_epoch ? csr_prefix : 0;
         if (saved_count) {
           graph.visit_cuda_rows<false, false>(first, rows, edge_capacity,
-            row_ends.data(), min_weight, consume, cached);
+            row_ends.data(), min_weight, consume, cached, decode_bytes != 0);
         } else {
           graph.visit_cuda_rows<true>(first, rows, edge_capacity,
             row_ends.data(), min_weight, consume, cached);
@@ -8807,6 +8847,9 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       epoch_status = fastembedr_massive_umap_cuda_finish_epoch(
         context.get());
     massive_umap_cuda_check(epoch_status);
+    if (epoch == start_epoch && reciprocal)
+      Rcpp::Rcout << "  CUDA UMAP completed epoch " << epoch + 1
+                  << " of " << n_epochs << std::endl;
     report_graph_progress("CUDA UMAP epochs", epoch + 1,
                           n_epochs, next_percent);
     if (checkpoint_every > 0 &&
@@ -8842,6 +8885,17 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     Rcpp::Named("eligibility_metadata_bytes") =
       static_cast<double>(tile_counts.capacity()) * sizeof(TileCount));
   if (!multi_device && reciprocal) graph.pair_stats(stream_resources);
+  if (decode_bytes) {
+    const auto& pairs = *graph.pair_reader();
+    stream_resources["device_decode_workspace_bytes"] =
+      static_cast<double>(decode_bytes);
+    stream_resources["device_decoded_edges"] =
+      static_cast<double>(pairs.cuda_edges());
+    stream_resources["pair_upload_bytes"] =
+      static_cast<double>(pairs.cuda_bytes());
+    stream_resources["graph_upload_payload_bytes"] =
+      uploaded_bytes + pairs.cuda_bytes();
+  }
   return List::create(
     Rcpp::Named("backend_used") = multi_device ?
       "native_cuda_umap_coordinated_nccl" :

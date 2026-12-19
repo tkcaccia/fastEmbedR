@@ -6879,7 +6879,24 @@ extern "C" unsigned int fastembedr_massive_spectral_cuda_repairs(
   return ctx.repairs;
 }
 
+// One reciprocal tile, retained across all CSR batches that intersect it.
+// The radix sort is stable: incoming cells precede the diagonal, then
+// outgoing cells. The two copies of a diagonal pair preserve input order.
+struct UmapPairTile {
+  using Key = std::uint16_t;
+  using Value = std::uint64_t;
+  unsigned char* storage = nullptr;
+  int* ends = nullptr;
+  Key* keys[2]{};
+  Value* values[2]{};
+  Value* sorted = nullptr;
+  std::size_t scratch = 0;
+  int capacity = 0, size = 0;
+  ~UmapPairTile() { if (storage) cudaFree(storage); }
+};
+
 struct MassiveUmapCudaContext {
+  UmapPairTile pairs;
   int vertices = 0;
   int dimensions = 2;
   int capacity = 0;
@@ -6895,6 +6912,135 @@ struct MassiveUmapCudaContext {
   std::size_t edges_uploaded = 0;
   std::vector<int> cached_batches;
 };
+
+// Keep the row keys in 16 bits. Endpoints remain 1-based, and the
+// high 32 bits of every record are the original float32 weight bits.
+__global__ void umap_pair_expand(const std::uint64_t* words,
+    const int* ends, int cells, int tile, int records,
+    std::uint16_t* keys, std::uint64_t* values) {
+  const int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= records) return;
+  int lo = 0, hi = cells;
+  while (lo < hi) {
+    const int mid = (lo + hi) / 2;
+    if (ends[mid] <= j) lo = mid + 1;
+    else hi = mid;
+  }
+  const auto word = words[j];
+  const auto weight = word & 0xffffffff00000000ULL;
+  const auto a = static_cast<unsigned>(word & 65535);
+  const auto b = static_cast<unsigned>((word >> 16) & 65535);
+  const unsigned base = (static_cast<unsigned>(lo) << 16) + 1;
+  const int start = tile ? ends[tile - 1] : 0;
+  if (lo < tile) {
+    keys[j] = b;
+    values[j] = weight | (base + a);
+  } else if (lo == tile) {
+    const int out = 2 * j - start;
+    keys[out] = a;
+    values[out] = weight | (base + b);
+    keys[out + 1] = b;
+    values[out + 1] = weight | (base + a);
+  } else {
+    const int out = j + ends[tile] - start;
+    keys[out] = a;
+    values[out] = weight | (base + b);
+  }
+}
+
+__global__ void umap_pair_split(const std::uint64_t* values, int n,
+    int* targets, float* weights) {
+  const int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= n) return;
+  const auto word = values[j];
+  targets[j] = static_cast<int>(static_cast<unsigned>(word));
+  weights[j] = __uint_as_float(static_cast<unsigned>(word >> 32));
+}
+
+extern "C" int fastembedr_umap_pairs_begin(
+    void* raw, int capacity, std::uint64_t edges, double limit,
+    double host_room, std::size_t* bytes) {
+  auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
+  if (!ctx || !bytes || capacity <= 0 || ctx->pairs.storage) return 1;
+  *bytes = 0;
+  // Favor direct replay when a decoded CPU/GPU cache can hold the graph.
+  const double occupied = 4. * ctx->vertices * ctx->dimensions +
+    16. * ctx->capacity;
+  std::size_t free = 0, total = 0;
+  if (check_cuda(cudaMemGetInfo(&free, &total), "CUDA graph replay room"))
+    return 1;
+  const auto held = umap_csr_cache_edges(edges, ctx->capacity, occupied,
+                                         limit, free);
+  if (8. * (edges - held) <= host_room || held == edges) return 0;
+  using Key = UmapPairTile::Key;
+  using Value = UmapPairTile::Value;
+  auto& s = ctx->pairs;
+  cub::DoubleBuffer<Key> keys(nullptr, nullptr);
+  cub::DoubleBuffer<Value> values(nullptr, nullptr);
+  if (check_cuda(cub::DeviceRadixSort::SortPairs(nullptr, s.scratch,
+        keys, values, capacity, 0, 16), "CUDA pair sort size")) return 1;
+  s.scratch = (s.scratch + 255) / 256 * 256;
+  const auto cells = (ctx->vertices - 1) / 65536 + 1;
+  const auto need = s.scratch + 20ull * capacity + 4ull * cells;
+  const auto room = std::min(limit - occupied, static_cast<double>(free));
+  if (room < need + 256. * 1024 * 1024 ||
+      (held && !umap_csr_cache_edges(edges, ctx->capacity,
+        occupied + need, limit, free - need))) return 0;
+  if (check_cuda(cudaMalloc(&s.storage, need), "CUDA pair sort tile"))
+    return 1;
+  s.capacity = capacity;
+  s.values[0] = reinterpret_cast<Value*>(s.storage + s.scratch);
+  s.values[1] = s.values[0] + capacity;
+  s.keys[0] = reinterpret_cast<Key*>(s.values[1] + capacity);
+  s.keys[1] = s.keys[0] + capacity;
+  s.ends = reinterpret_cast<int*>(s.keys[1] + capacity);
+  *bytes = need;
+  return 0;
+}
+
+extern "C" int fastembedr_umap_pairs_decode(
+    void* raw, int tile, int size, int records, const int* ends,
+    const std::uint64_t* words) {
+  auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
+  if (!ctx || !ends || !words || records < 1 || records > size) return 1;
+  auto& s = ctx->pairs;
+  const int cells = (ctx->vertices - 1) / 65536 + 1;
+  if (size > s.capacity || tile < 0 || tile >= cells || ends[0] < 0 ||
+      records != ends[cells - 1] || !std::is_sorted(ends, ends + cells) ||
+      records + ends[tile] - (tile ? ends[tile - 1] : 0) != size) {
+    set_embedding_error("Invalid CUDA reciprocal tile");
+    return 1;
+  }
+  if (check_cuda(cudaMemcpy(s.ends, ends, 4ull * cells,
+        cudaMemcpyHostToDevice), "CUDA pair boundaries") ||
+      check_cuda(cudaMemcpy(s.values[1], words, 8ull * records,
+        cudaMemcpyHostToDevice), "CUDA pair records")) return 1;
+  umap_pair_expand<<<(records + 255) / 256, 256>>>(s.values[1],
+    s.ends, cells, tile, records, s.keys[0], s.values[0]);
+  cub::DoubleBuffer<UmapPairTile::Key> keys(s.keys[0], s.keys[1]);
+  cub::DoubleBuffer<UmapPairTile::Value> values(s.values[0], s.values[1]);
+  auto scratch = s.scratch;
+  if (check_cuda(cudaGetLastError(), "CUDA pair expansion") ||
+      check_cuda(cub::DeviceRadixSort::SortPairs(s.storage, scratch, keys,
+        values, size, 0, 16), "CUDA stable pair sort")) return 1;
+  s.size = size;
+  s.sorted = values.Current();
+  return 0;
+}
+
+extern "C" int fastembedr_umap_pairs_slice(
+    void* raw, int from, int count, int dest) {
+  auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
+  if (!ctx || !ctx->pairs.sorted || from < 0 || dest < 0 || count < 1 ||
+      count > ctx->pairs.size - from || count > ctx->capacity - dest) {
+    set_embedding_error("Invalid CUDA reciprocal tile slice");
+    return 1;
+  }
+  umap_pair_split<<<(count + 255) / 256, 256>>>(
+    ctx->pairs.sorted + from, count, ctx->tails + dest,
+    ctx->weights + dest);
+  return check_cuda(cudaGetLastError(), "CUDA pair slice");
+}
 
 extern "C" void fastembedr_massive_umap_cuda_destroy(void* raw) {
   auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
@@ -7150,13 +7296,14 @@ __global__ void massive_umap_expand_csr_heads(Index* heads,
 extern "C" int fastembedr_massive_umap_cuda_step_csr(
     void* raw, int first, int rows, const int* row_ends, const void* tails,
     const void* weights, int edges, int epoch, float min_weight,
-    std::uint64_t first_edge) {
+    std::uint64_t first_edge, bool prepared) {
   auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
   const bool use_cache = ctx && ctx->csr_cache &&
     umap_csr_cache_contains(ctx->cache_capacity, first_edge, edges);
   const bool upload = tails && weights;
   if (!ctx || (ctx->graph_cache && !ctx->csr_cache) || row_ends == nullptr ||
-      (bool(tails) != bool(weights)) || (!upload && !use_cache) ||
+      (bool(tails) != bool(weights)) || (!upload && !use_cache && !prepared) ||
+      (prepared && (upload || use_cache || !ctx->pairs.sorted)) ||
       first < 0 || first >= ctx->vertices ||
       rows < 1 || rows > ctx->vertices - first || rows > ctx->capacity ||
       edges < 1 || edges > ctx->capacity || row_ends[rows - 1] != edges ||

@@ -460,6 +460,9 @@ massive_umap_cuda_result <- function(result, plan, built,
 massive_umap_cuda_stream_resources <- function(resources, stream, workspace) {
     resources$estimated_peak_ram_bytes <- max(
         resources$estimated_peak_ram_bytes, workspace %||% 0)
+    if (!is.null(stream$device_decode_workspace_bytes))
+        resources$device_buffer_bytes <- resources$device_buffer_bytes +
+            stream$device_decode_workspace_bytes
     c(resources, stream)
 }
 

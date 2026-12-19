@@ -18,7 +18,7 @@ inline Count directory_bytes(Count rows) {
   return 8 * (tiles * (tiles + 1) / 2 + 1);
 }
 
-// The process already holds the packed graph, R and the CUDA runtime.
+// The process already holds R, the CUDA runtime and any existing cache.
 // Keep the original stage budget as an upper bound, and leave headroom
 // for transfers, thread startup and output after the cache is allocated.
 inline double replay_room(double spare, double limit, double live) {
@@ -60,6 +60,13 @@ class Reader {
   Count origin = 0, limit = 0, tail = 0, saved = 0, cache_stop = 0;
   std::unique_ptr<Word[]> cache;
   std::shared_ptr<Count[]> packed;
+  Count packed_end = 0;
+#ifdef FASTEMBEDR_HAS_CUDA
+  std::vector<int> gpu_ends;
+  Count gpu_first = 0, gpu_last = 0, gpu_bytes = 0, gpu_edges = 0;
+#endif
+  std::unique_ptr<Count[]> staged;
+  std::vector<Count> skipped;
   // For sparse block grids each column walk can otherwise trigger a seek
   // per small cell. Keep a bounded sequential window per earlier tile row.
   static constexpr Count ahead = 8192;
@@ -91,9 +98,34 @@ class Reader {
     if (!ok) throw std::runtime_error("Corrupt reciprocal UMAP graph.");
   }
 
+  // The pair file is upper triangular. For a group of output tiles,
+  // fetch one contiguous strip per earlier tile row and the remainder
+  // of each group row. Each pair is staged at most once per group.
+  // Only this thread uses the file cursor and read-ahead buffers.
+  void stage(Count tile, Count end) {
+    Count used = 0;
+    for (Count lo = 0; lo < end; ++lo) {
+      const Count row = lo * (2 * tiles - lo + 1) / 2;
+      const Count left = row + (lo < tile ? tile - lo : 0);
+      const Count right = row + (lo < tile ? end : tiles) - lo;
+      Count p = std::max(packed_end, index->starts[left]);
+      const Count stop = index->starts[right];
+      if (p >= stop) continue;
+      check(used <= p && stop - p <= ordered.size() - used);
+      skipped[lo] = p - used;
+      while (p < stop) {
+        const Count take = std::min(width, stop - p);
+        std::memcpy(staged.get() + used, block(lo, p, take), 8 * take);
+        used += take;
+        p += take;
+      }
+    }
+  }
+
   // Each lane writes only its own row range, even for malformed input.
   // Workers read immutable memory. Only the caller touches streams or R.
-  void decode(Count tile, const unsigned char* raw, Count* cursor) {
+  void decode(Count tile, const unsigned char* raw, Count* cursor,
+              bool batch) {
     const auto& starts = index->starts;
     const auto& base = index->base;
     const Count count = std::min(width, n - tile * width);
@@ -115,10 +147,15 @@ class Reader {
       const Count lo = std::min(tile, other), hi = std::max(tile, other);
       const Count cell = lo * (2 * tiles - lo + 1) / 2 + hi - lo;
       for (Count p = starts[cell]; p < starts[cell + 1];) {
-        const Count take = std::min(width, starts[cell + 1] - p);
-        const auto* bytes = packed ? nullptr : block(lo, p, take);
+        const bool hit = p < packed_end;
+        const auto stop = hit ? std::min(packed_end, starts[cell + 1]) :
+          starts[cell + 1];
+        const Count take = std::min(width, stop - p);
+        const auto* data = hit ? packed.get() + p :
+          batch ? staged.get() + (p - skipped[lo]) : nullptr;
+        const auto* bytes = data ? nullptr : block(lo, p, take);
         for (Count j = 0; j < take; ++j) {
-          const Count item = packed ? packed[p + j] : read_u64(bytes + 8 * j);
+          const Count item = data ? data[j] : read_u64(bytes + 8 * j);
           const Count a = item & 65535, b = (item >> 16) & 65535;
           const Word bits = item >> 32;
           check(bits > 0 && bits <= 0x3f800000 && (lo != hi || a < b));
@@ -141,6 +178,7 @@ class Reader {
     limit = std::min(base[tile + 1], origin + window);
     Count end = tile + 1;
     while (end < tiles && end - tile < lanes && limit == base[end] &&
+           (!staged || origin == base[tile]) &&
            (saved == tail || limit < tail) &&
            base[end + 1] - base[end] <= window &&
            base[end + 1] - origin <= ordered.size()) {
@@ -148,9 +186,11 @@ class Reader {
     }
     const Count rows = std::min(n, end * width) - tile * width;
     const auto* raw = offsets.read(8 * tile * width, 8 * (rows + 1));
+    const bool batch = staged && end > tile + 1;
+    if (batch) stage(tile, end);
     auto run = [&](Count i) {
       const Count start = (i - tile) * width;
-      decode(i, raw + 8 * start, cursors.data() + start);
+      decode(i, raw + 8 * start, cursors.data() + start, batch);
     };
     std::vector<std::future<void>> tasks;
     for (Count i = tile + 1; i < end; ++i)
@@ -158,6 +198,40 @@ class Reader {
     run(tile);
     for (auto& task : tasks) task.get();
     decoded += limit - origin;
+  }
+
+  void load_pairs(Count count) {
+    packed.reset(new Count[count]);
+    for (Count i = 0; i < count;) {
+      const Count k = std::min(width, count - i);
+      std::memcpy(packed.get() + i, payload.read(i * 8, k * 8), k * 8);
+      i += k;
+      Rcpp::checkUserInterrupt();
+    }
+    packed_end = count;
+  }
+
+  // Reserve the scatter and input windows before filling RAM with
+  // packed pairs. Oversized individual tiles still use bounded reads.
+  Count stream_plan(Count first, Count room, int workers) {
+    const Count buffer = 8 * ordered.size();
+    const Count fixed = buffer + 8 * tiles;
+    const Count lane = 2 * buffer + 16 * width + (1u << 20);
+    if (tiles < 2 || room < fixed + lane) return 0;
+    const Count extra = std::min<Count>({tiles - 1, 31,
+      static_cast<Count>(workers - 1), (room - fixed) / lane});
+    // Keep the decoded suffix when replaying it skips more work than
+    // even perfectly balanced workers could save by decoding it again.
+    const double remaining = 8. * (arcs - first);
+    if (remaining - room <= remaining / (extra + 1)) return 0;
+    extra_bytes = fixed + extra * lane;
+    lanes += extra;
+    cursors.resize(lanes * width);
+    ordered.resize(lanes * ordered.size());
+    staged.reset(new Count[ordered.size()]);
+    skipped.resize(tiles);
+    load_pairs((room - extra_bytes) / 8);
+    return extra_bytes + 8 * packed_end;
   }
 
   // Retain the packed array when full expansion would exceed RAM.
@@ -185,6 +259,7 @@ class Reader {
 
  public:
   Count workers() const { return lanes; }
+  Count packed_bytes() const { return 8 * packed_end; }
   Count workspace_added() const { return extra_bytes; }
   Count replayed() const { return hits; }
   Count assembled() const { return decoded; }
@@ -214,6 +289,7 @@ class Reader {
       check(peer->n == n && peer->arcs == arcs);
       index = peer->index;
       packed = peer->packed;
+      packed_end = peer->packed_end;
       return;
     }
     index = std::make_shared<Directory>();
@@ -238,6 +314,89 @@ class Reader {
     ordered.resize(std::min(largest, window));
   }
 
+#ifdef FASTEMBEDR_HAS_CUDA
+  int cuda_capacity() const {
+    const auto& base = index->base;
+    for (Count t = 0; t < tiles; ++t)
+      if (base[t + 1] - base[t] > window) return 0;
+    return static_cast<int>(ordered.size());
+  }
+
+  static double cache_room(double budget, double limit_bytes) {
+    const auto reserve = std::max(256. * (1 << 20), budget * 0.1);
+    return process_room(std::max(0., budget - reserve), limit_bytes);
+  }
+
+  Count retain_cuda(double budget, double limit_bytes) {
+    hits = decoded = 0;
+    const auto room = cache_room(budget, limit_bytes);
+    gpu_ends.resize(tiles);
+    const auto count = std::min<Count>(room / 8, arcs / 2);
+    if (count) load_pairs(count);
+    return 8 * count;
+  }
+  Count cuda_bytes() const { return gpu_bytes; }
+  Count cuda_edges() const { return gpu_edges; }
+
+  // The CPU has validated every arc. Replay immutable triangular cells
+  // in order. Keep the sorted tile on device over consecutive batches.
+  void cuda_batch(void* ctx, Count pos, int count) {
+    int dest = 0;
+    const auto& base = index->base;
+    while (dest < count) {
+      if (pos < gpu_first || pos >= gpu_last) {
+        const auto it = std::upper_bound(base.begin(), base.end(), pos);
+        const Count t = it - base.begin() - 1;
+        check(t < tiles);
+        gpu_first = base[t];
+        gpu_last = base[t + 1];
+        origin = limit = 0;  // reuse the CPU tile as a transfer buffer
+        Count used = 0;
+        const auto copy = [&](Count lo, Count p, Count stop) {
+          check(stop - p <= ordered.size() - used);
+          if (p < packed_end) {
+            const auto k = std::min(stop, packed_end) - p;
+            std::memcpy(ordered.data() + used, packed.get() + p, 8 * k);
+            used += k;
+            p += k;
+          }
+          if (p < stop) {
+            const auto k = stop - p;
+            if (lines && k < ahead)
+              std::memcpy(ordered.data() + used, block(lo, p, k), 8 * k);
+            else
+              payload.read_into(8 * p, 8 * k, ordered.data() + used);
+            used += k;
+          }
+        };
+        for (Count lo = 0; lo < t; ++lo) {
+          const auto cell = lo * (2 * tiles - lo + 1) / 2 + t - lo;
+          copy(lo, index->starts[cell], index->starts[cell + 1]);
+          gpu_ends[lo] = static_cast<int>(used);
+        }
+        // The complete upper strip is contiguous on both RAM and SSD.
+        const auto row = t * (2 * tiles - t + 1) / 2;
+        const auto begin = index->starts[row];
+        const auto previous = used;
+        copy(t, begin, index->starts[row + tiles - t]);
+        for (Count i = t; i < tiles; ++i)
+          gpu_ends[i] = static_cast<int>(previous +
+            (index->starts[row + i - t + 1] - begin));
+        if (fastembedr_umap_pairs_decode(ctx, t, gpu_last - gpu_first,
+              used, gpu_ends.data(), ordered.data()))
+          throw std::runtime_error(fastembedr_cuda_embedding_last_error());
+        gpu_bytes += 8 * used + 4 * tiles;
+      }
+      const auto take = std::min<Count>(count - dest, gpu_last - pos);
+      if (fastembedr_umap_pairs_slice(ctx, pos - gpu_first, take, dest))
+        throw std::runtime_error(fastembedr_cuda_embedding_last_error());
+      pos += take;
+      dest += take;
+      gpu_edges += take;
+    }
+  }
+#endif
+
   // Cache only the graph suffix that does not fit on the GPU. If even
   // that suffix is larger than RAM, prefer the smaller pair payload when
   // it fits. Otherwise the same reader streams bounded windows.
@@ -246,21 +405,24 @@ class Reader {
     check(first <= arcs && workers >= 0 && !cache && !packed);
     // Exclude the degree/validation scan and the initial prefix upload.
     hits = decoded = 0;
-    const auto room = std::max(0., budget - std::max(256. * (1 << 20),
-                                                     budget * 0.1));
+    const auto reserve = std::max(256. * (1 << 20), budget * 0.1);
+    auto room = std::max(0., budget - reserve);
+#ifdef __linux__
+    // A streamed reader can also retain a large decoded tail. Bound it
+    // against live usage before allocating any optional graph storage.
+    room = process_room(room, limit_bytes);
+#endif
     if (first == arcs || room <= 0) return 0;
     if (8. * (arcs - first) > room && 4. * arcs <= room) {
-      packed.reset(new Count[arcs / 2]);
-      for (Count i = 0; i < arcs / 2;) {
-        const Count k = std::min(width, arcs / 2 - i);
-        std::memcpy(packed.get() + i, payload.read(i * 8, k * 8), k * 8);
-        i += k;
-        Rcpp::checkUserInterrupt();
-      }
+      load_pairs(arcs / 2);
       const auto bytes = 4 * arcs;
       if (!workers) return bytes;
       const auto spare = process_room(room - bytes, limit_bytes);
       return bytes + (spare > 0 ? plan_replay(first, spare, workers) : 0);
+    }
+    if (workers > 1 && room < 4. * arcs && 8. * (arcs - first) > room) {
+      const auto used = stream_plan(first, room, workers);
+      if (used) return used;
     }
     const auto keep = static_cast<Count>(
       std::min<double>(arcs - first, room / 8));
