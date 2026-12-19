@@ -61,6 +61,7 @@
 #include "tsne_bucket_budget.h"
 #include "tsne_compact_ids.h"
 #include "embedding_neighbor_corrections.h"
+#include "spectral_projection.h"
 #ifdef FASTEMBEDR_HAS_CUDA
 #include "tsne_id_prefetch.h"
 #include "positioned_graph_file.h"
@@ -7781,6 +7782,8 @@ List massive_umap_metal_fit(Graph& graph, const std::string& init_path,
         Rcpp::Named("cpu_tail_epochs") = 0,
         Rcpp::Named("metal_seconds") = result.device_seconds,
         Rcpp::Named("cache_prepare_seconds") = result.prepare_seconds,
+        Rcpp::Named("metal_guarded_vertices") =
+          static_cast<double>(result.guarded_vertices),
         Rcpp::Named("metal_head_encoding") =
           result.packed_heads ? "base_mask32" : "uint32",
         Rcpp::Named("cached_edges") = static_cast<double>(result.cached_edges),
@@ -10328,7 +10331,16 @@ void spectral_stream_orthogonalize(std::vector<double>& q,
                                    std::uint64_t n, int block,
                                    const std::vector<double>& inv_degree,
                                    double inv_sqrt_volume,
-                                   std::mt19937& rng) {
+                                   std::mt19937& rng,
+                                   SpectralProjection* pool = nullptr) {
+  SpectralProjection::Pass pass;
+  const auto project = [&](int first, int last, auto unit, auto ref) {
+    if constexpr (!ColumnMajor) {
+      if (pool) return pool->project(pass, q, block, first, last, unit, ref);
+    }
+    return spectral_stream_project<ColumnMajor>(
+      q, n, block, first, last, unit, ref);
+  };
   const auto value = [&](std::uint64_t row, int col) -> double& {
     return q[spectral_basis_offset<ColumnMajor>(row, col, n, block)];
   };
@@ -10337,22 +10349,22 @@ void spectral_stream_orthogonalize(std::vector<double>& q,
     return inv > 0.0 ? inv_sqrt_volume / inv : 0.0;
   };
   // Accumulate the next column's norm as each row is projected.
-  double norm = spectral_stream_project<ColumnMajor>(
-    q, n, block, 0, block, trivial, trivial);
+  double norm = project(
+    0, block, trivial, trivial);
   std::normal_distribution<double> normal(0.0, 1.0);
   for (int col = 0; col < block; ++col) {
     if (!std::isfinite(norm) || norm <= 1e-20) {
       for (std::uint64_t row = 0; row < n; ++row) {
         value(row, col) = normal(rng);
       }
-      norm = spectral_stream_project<ColumnMajor>(
-        q, n, block, col, col + 1, trivial, trivial);
+      pass.next = 0;
+      norm = project(col, col + 1, trivial, trivial);
       for (int prior = 0; prior < col; ++prior) {
         const auto reference = [&](std::uint64_t row) {
           return value(row, prior);
         };
-        norm = spectral_stream_project<ColumnMajor>(
-          q, n, block, col, col + 1, reference, reference);
+        norm = project(
+          col, col + 1, reference, reference);
       }
       if (!std::isfinite(norm) || norm <= 1e-20) {
         Rcpp::stop("Streamed spectral basis lost rank.");
@@ -10363,11 +10375,15 @@ void spectral_stream_orthogonalize(std::vector<double>& q,
       return value(row, col);
     };
     if (col + 1 < block) {
-      // Normalization precedes each dot product in the same row order.
-      norm = spectral_stream_project<ColumnMajor>(
-        q, n, block, col + 1, block,
+      // The panel sum can be scaled before the next projection.
+      norm = project(
+        col + 1, block,
         [&](std::uint64_t row) { return entry(row) *= scale; }, entry);
     } else {
+      if (pool) {
+        pool->scale(entry, scale);
+        continue;
+      }
       for (std::uint64_t row = 0; row < n; ++row) entry(row) *= scale;
     }
   }
@@ -10744,8 +10760,8 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
   const auto values = checked_product(n, block);
   const auto basis_tile = checked_product(
     std::min<std::uint64_t>(n, chunk_rows), block);
-  const auto cpu_bytes = (use_cuda ? checked_product(basis_tile, 8) :
-    checked_product(values, 16)) + checked_product(n, 8) +
+  auto cpu_bytes = (use_cuda ? checked_product(basis_tile, 8) :
+    checked_product(values, use_metal ? 8 : 16)) + checked_product(n, 8) +
     checked_product(chunk_rows, n_components * 4) + 16 * 1024 * 1024;
   const double metal_bytes = use_metal ? (paired ? 0.0 : 8.0 * graph.edges()) +
     8.0 * (n + 1) + 4.0 * n + 8.0 * values + 6.0 * 65536 : 0.0;
@@ -10837,17 +10853,32 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
   const double degree_seconds = seconds_since(degree_started);
   std::mt19937 rng(static_cast<std::uint32_t>(seed));
   std::normal_distribution<double> normal(0.0, 1.0);
-  std::vector<double> q(use_cuda ? 0 : values), z(q.size());
+  // Metal reads q into its shared input before returning a product.
+  // Overwrite q after synchronization and borrow the final float product
+  // directly for the Ritz matrix. Only the CPU needs a second double basis.
+  std::vector<double> q(use_cuda ? 0 : values), z(use_metal ? 0 : q.size());
   std::vector<double> basis_buffer(use_cuda ? basis_tile : 0);
   for (double& value : q) value = normal(rng);
   int resumed = 0;
   double checkpoint_seconds = 0.0;
   const double inv_sqrt_volume = 1.0 / std::sqrt(volume);
+  std::unique_ptr<SpectralProjection> projection;
+  if (use_metal) {
+    // The 16 MiB allowance includes the <=144 KiB partial sums.
+    // Budget one additional MiB for each extra worker before graph caching.
+    const auto room = std::max(0., memory_limit - estimated);
+    const auto lanes = std::min<double>(cpu_workers,
+      1 + std::floor(room / (1 << 20)));
+    projection = std::make_unique<SpectralProjection>(n, int(lanes));
+    const auto extra = (projection->workers() - 1) * (1 << 20);
+    cpu_bytes += extra;
+    estimated += extra;
+  }
   double project_seconds = 0.0;
   const auto orthogonalize = [&](std::vector<double>& basis) {
     const auto started = Clock::now();
     spectral_stream_orthogonalize(basis, n, block, inv_degree,
-                                   inv_sqrt_volume, rng);
+                                   inv_sqrt_volume, rng, projection.get());
     project_seconds += seconds_since(started);
   };
   if (!use_cuda) orthogonalize(q);
@@ -10861,7 +10892,8 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
   if (use_metal) {
     const auto started = Clock::now();
     FastembedrMetalReadPairs decode;
-    if constexpr (!Ordered) {
+    double cache_room = 0.;
+    if constexpr (!Ordered && !resident) {
       if (paired) decode = [&](auto first, auto count, void* ids, void* bits) {
         graph.read_edges(first, count, ids, bits);
       };
@@ -10869,13 +10901,22 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
     device.reset(fastembedr_umap_spectral_metal_create(
       offsets_path, indices_path, weights_path, static_cast<int>(n), block,
       graph.edges(), inv_degree.data(), memory_limit - cpu_bytes - source_bytes,
-      decode, max_degree, metal_window));
+      memory_limit, decode, max_degree, metal_window, cache_room));
     metal_owned_bytes = fastembedr_umap_spectral_metal_buffers(device.get());
     if (paired) {
       estimated = cpu_bytes + source_bytes + metal_owned_bytes +
         8.0 * (n + 1) + 65536;
       if (estimated > memory_limit)
         Rcpp::stop("Metal shared buffers exceed the memory budget.");
+      if constexpr (!Ordered && !resident) {
+        if (metal_window < graph.edges() && cache_room > 0.) {
+          // Both shared slots and the basis coexist with the replay cache.
+          const auto room = std::min(memory_limit - estimated, cache_room);
+          const auto held = graph.retain_pairs(0, room, cpu_workers);
+          estimated += held;
+          cpu_cache = held - graph.pair_decode_workspace();
+        }
+      }
     }
     metal_prepare_seconds = seconds_since(started);
   }
@@ -11020,13 +11061,21 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
 #else
   (void)max_degree;
 #endif
+  const float* metal_product = nullptr;
   auto multiply = [&](const std::vector<double>& input,
                       std::vector<double>& result) {
     const auto started = Clock::now();
 #ifdef HAVE_METAL
     if (device) {
-      fastembedr_umap_spectral_metal_multiply(
-        device.get(), input.data(), result.data());
+      metal_product = fastembedr_umap_spectral_metal_multiply(
+        device.get(), input.data());
+      if (!result.empty()) {
+        std::transform(metal_product, metal_product + values, result.data(),
+          [](float x) {
+            if (!std::isfinite(x)) Rcpp::stop("Invalid Metal product.");
+            return static_cast<double>(x);
+          });
+      }
       multiply_seconds += seconds_since(started);
       return;
     }
@@ -11103,6 +11152,11 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
   };
   const auto profile_before = ledger ? ledger->snapshot() : timing::Snapshot{};
   for (int iter = resumed; iter < spectral_n_iter; ++iter) {
+    if (use_metal) {
+      multiply(q, q);
+      orthogonalize(q);
+      continue;
+    }
     multiply(q, z);
 #ifdef FASTEMBEDR_HAS_CUDA
     if (cuda) {
@@ -11137,11 +11191,20 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
   } else
 #endif
   {
-    for (std::uint64_t row = 0; row < n; ++row)
-      for (int a = 0; a < block; ++a)
-        for (int b = a; b < block; ++b)
-          projected[a * block + b] +=
-            q[row * block + a] * z[row * block + b];
+    const auto accumulate = [&](const auto* product) {
+      for (std::uint64_t row = 0; row < n; ++row) {
+        const auto offset = row * block;
+        for (int a = 0; a < block; ++a) {
+          if (!std::isfinite(product[offset + a]))
+            Rcpp::stop("Invalid spectral product in Ritz projection.");
+          for (int b = a; b < block; ++b)
+            projected[a * block + b] +=
+              q[offset + a] * product[offset + b];
+        }
+      }
+    };
+    if (metal_product) accumulate(metal_product);
+    else accumulate(z.data());
   }
   std::vector<double> rotation;
   const auto order = spectral_stream_ritz(projected, rotation, block);
@@ -11231,11 +11294,18 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
     Rcpp::Named("stage_seconds") = stage_seconds,
     Rcpp::Named("output") = output);
   if constexpr (!Ordered && !resident) {
-    if (paired && use_cuda && streamed_edges) graph.pair_stats(result);
+    if (paired && ((use_cuda && streamed_edges) ||
+        (use_metal && metal_window < graph.edges()))) graph.pair_stats(result);
   }
   if constexpr (resident) {
     result["layout"] = layout;
     result["output"] = R_NilValue;
+  }
+  if (projection) {
+    result["metal_projection_workers"] = projection->workers();
+    result["metal_host_basis_bytes"] = 8. * values;
+    result["metal_projection_scratch_bytes"] =
+      static_cast<double>(projection->scratch());
   }
   if (use_metal && paired) {
     const bool cached = metal_window == graph.edges();

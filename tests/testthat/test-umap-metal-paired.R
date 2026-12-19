@@ -21,11 +21,15 @@ test_that("Metal decodes reciprocal edges in spectral and optimizer order", {
             g$indices_path, g$weights_path, n,
             file.path(root, paste0(name, d, "-start.f32")),
             d, 4L, 33L, 8192L, limit, use_metal = TRUE,
+            cpu_workers = if (name == "full") 4L else 1L,
             reciprocal = identical(g$storage, "reciprocal"))
     }
     for (d in 2:3) {
         raw <- start(csr, "raw", d)
         full <- start(pair, "full", d)
+        expect_equal(full$metal_projection_workers, 3L)
+        expect_equal(full$metal_host_basis_bytes, n * (6 + d) * 8)
+        expect_lte(full$metal_projection_scratch_bytes, 144 * 1024)
         limit <- full$memory_bytes_estimate - 4 * pair$n_edges
         stream <- start(pair, "stream", d, limit)
         paths <- c(raw$output, full$output, stream$output)
@@ -42,4 +46,41 @@ test_that("Metal decodes reciprocal edges in spectral and optimizer order", {
         expect_identical(fitted$updates, control$updates)
         expect_true(all(is.finite(readBin(fitted$path, "numeric", n*d, 4L))))
     }
+})
+
+test_that("file-backed Metal bounds concurrent steps on a dense hub", {
+    skip_if_not(embedding_metal_available_cpp())
+    work <- tempfile("hub-")
+    dir.create(work)
+    on.exit(unlink(work, recursive = TRUE))
+    prefix <- file.path(work, "star")
+    n <- 100003L
+    offsets <- c(0L, n - 1L, (n - 1L) + seq_len(n - 1L))
+    ids <- c(2L:n, rep(1L, n - 1L))
+    writeBin(as.integer(rbind(offsets, 0L)), paste0(prefix, ".offsets.u64"),
+        size = 4L, endian = "little")
+    writeBin(ids, paste0(prefix, ".indices.u32"), size = 4L, endian = "little")
+    writeBin(rep(1, length(ids)), paste0(prefix, ".weights.f32"),
+        size = 4L, endian = "little")
+    graph <- massive_csr_graph(prefix, n)
+    saveRDS(list(version = 1L, method = "umap_fuzzy_union",
+        n_vertices = graph$n_vertices, n_edges = graph$n_edges,
+        max_degree = graph$max_degree, source_k = graph$max_degree,
+        hashes = massive_graph_hash(graph$file_identity)),
+        paste0(prefix, ".fuzzy.rds"))
+    start <- file.path(work, "init.f32")
+    xy <- matrix(64, n, 2L)
+    xy[1, 1] <- 64 + 655 / 65536
+    writeBin(as.numeric(t(xy)), start, size = 4L, endian = "little")
+    fit <- massive_umap_optimize(massive_fuzzy_graph(prefix, n),
+        massive_matrix(start, n, 2L), file.path(work, "out.f32"),
+        backend = "metal", n_epochs = 2L, negative_sample_rate = 5L,
+        learning_rate = .25, memory_limit = 2^30)
+    expect_identical(fit$optimizer, "metal_cached_compact_sgd")
+    expect_equal(fit$parameters$metal_guarded_vertices, 1)
+    y <- readBin(fit$path, "numeric", 2L * n, 4L)
+    expect_length(y, 2L * n)
+    expect_true(all(is.finite(y)))
+    expect_gt(max(abs(y - 64)), 0)
+    expect_lt(max(abs(y - 64)), 64)
 })

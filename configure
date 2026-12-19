@@ -615,8 +615,6 @@ EOF_RAFT
   fi
 
   cuda_rule="
-all: \$(SHLIB)
-
 CUDA_NVCCFLAGS = -std=c++17 -x cu --extended-lambda --expt-relaxed-constexpr -DNDEBUG -Xcompiler -fPIC $cuda_host_flags $cuda_cpp_flags $cuda_include_flags$cuda_arch_flags $cuda_extra_flags
 
 embedding_cuda_bridge.o massive_matrix.o: massive_umap_cuda.h
@@ -661,6 +659,7 @@ fi
     echo "PKG_CPPFLAGS = $cppflags"
   fi
   echo "PKG_LIBS = $libs"
+  echo 'all: $(SHLIB)'
   if [ "$cuda_enabled" = "1" ]; then
     echo "NVCC = $nvcc"
     printf "%s" "$cuda_rule"
@@ -670,6 +669,10 @@ fi
     fi
   fi
   echo "OBJECTS = RcppExports.o tsne_neighbors.o embedding_utils.o massive_matrix.o fast_knn_umap.o graph_clustering.o graph_clustering_cuda_bridge.o graph_clustering_metal_bridge.o faissr_hnsw_bridge.o $graph_cuda_object $metal_objects embedding_cuda_bridge.o $cuda_objects"
+  echo 'massive_matrix.o: spectral_projection.h massive_umap_metal.h'
+  if [ "$metal_enabled" = "1" ]; then
+    echo 'embedding_metal_impl.o: massive_umap_metal.h'
+  fi
 } > src/Makevars
 
 echo "fastEmbedR configuration:"

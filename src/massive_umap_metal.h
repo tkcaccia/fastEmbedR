@@ -1,6 +1,7 @@
 #ifndef FASTEMBEDR_MASSIVE_UMAP_METAL_H
 #define FASTEMBEDR_MASSIVE_UMAP_METAL_H
 
+#include <algorithm>
 #include <cstdint>
 #include <cstddef>
 #include <functional>
@@ -9,13 +10,32 @@
 using FastembedrMetalReadPairs = std::function<void(
   std::uint64_t, std::uint64_t, void*, void*)>;
 
+// The stage budget covers required staging. An optional full decode also
+// has to fit beside the live process. Keep at most one small transfer tile
+// per slot when the caller's workspace cap is below that footprint.
+inline std::uint64_t fastembedr_metal_spectral_window(
+    std::uint64_t edges, std::uint64_t max_degree, std::uint64_t max_items,
+    double room, double spare) {
+  using Count = std::uint64_t;
+  if (!edges || max_degree > edges || room <= 0.) return 0;
+  if (edges <= max_items && 8. * edges <= std::min(room, spare)) return edges;
+  const double minimum = 16. * std::max<Count>(65536, max_degree);
+  const double budget = std::min(room, std::max(minimum, spare));
+  const Count max_tile = std::max<Count>(max_degree, 1u << 23);
+  const auto slot = static_cast<Count>(std::min<double>(max_tile, budget / 16));
+  const auto window = std::min({edges - 1, max_items, slot});
+  return window < max_degree ? 0 : window;
+}
+
 void* fastembedr_umap_spectral_metal_create(const std::string& offsets,
     const std::string& indices, const std::string& weights,
     int rows, int block, std::uint64_t edges, const double* inv_degree,
-    double device_budget, const FastembedrMetalReadPairs& read,
-    std::uint64_t max_degree, std::uint64_t& window);
-void fastembedr_umap_spectral_metal_multiply(void* context,
-    const double* input, double* result);
+    double device_budget, double process_limit,
+    const FastembedrMetalReadPairs& read,
+    std::uint64_t max_degree, std::uint64_t& window, double& cache_room);
+// The product is borrowed until the next multiply or context destruction.
+const float* fastembedr_umap_spectral_metal_multiply(void* context,
+    const double* input);
 std::uint64_t fastembedr_umap_spectral_metal_buffers(const void* context);
 void fastembedr_umap_spectral_metal_destroy(void* context);
 
@@ -40,6 +60,7 @@ struct FastembedrUmapCompactResult {
   std::uint64_t live_process_bytes = 0;
   std::uint64_t buffer_budget_bytes = 0;
   bool packed_heads = false;
+  std::uint64_t guarded_vertices = 0;
 };
 
 using FastembedrUmapCompactAppend = std::function<void(

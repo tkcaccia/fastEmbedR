@@ -2642,6 +2642,24 @@ kernel void umap_spectral_diffuse_csr(
   device float* output [[buffer(4)]],
   constant uint& dims [[buffer(5)]],
   uint row [[thread_position_in_grid]]) {
+  // Each 2D point is an aligned float2. Keep the scalar edge order
+  // and the same fused multiply-add in each coordinate.
+  if (dims == 2u) {
+    device const float2* points =
+      reinterpret_cast<device const float2*>(current);
+    float2 sum = float2(0.0f);
+    float mass = 0.0f;
+    for (ulong e = offsets[row]; e < offsets[row + 1]; ++e) {
+      const uint j = neighbors[e];
+      const float w = weights[e];
+      if (j == row || w == 0.0f) continue;
+      sum = fma(float2(w), points[j], sum);
+      mass += w;
+    }
+    reinterpret_cast<device float2*>(output)[row] =
+      mass > 0.0f ? sum / mass : points[row];
+    return;
+  }
   float sums[3] = {};
   float weight_sum = 0.0f;
   for (ulong edge = offsets[row]; edge < offsets[row + 1]; ++edge) {
@@ -6307,9 +6325,29 @@ void copy_umap_spectral_csr(SEXP offsets, const IntegerVector& neighbors,
   auto* w = static_cast<float*>([weight_buffer contents]);
   const auto* bits = packed ? INTEGER(payload) : nullptr;
   const auto* numeric = packed ? nullptr : REAL(payload);
+  if (packed) {
+    // Validate packed float32 and zero-based IDs in vectorizable blocks.
+    // Unsigned comparisons also reject negative IDs and nonfinite values.
+    // Negative zero is a valid zero weight.
+    constexpr R_xlen_t tile = 8192;
+    const auto size = neighbors.size();
+    for (R_xlen_t first = 0; first < size; first += tile) {
+      const auto end = std::min(size, first + tile);
+      unsigned invalid = 0;
+      for (auto i = first; i < end; ++i) {
+        const auto word = static_cast<std::uint32_t>(bits[i]);
+        invalid |= static_cast<std::uint32_t>(ids[i]) >= n;
+        invalid |= (word >= 0x7f800000u) & (word != 0x80000000u);
+      }
+      if (invalid) Rcpp::stop("Invalid Metal CSR spectral edge");
+      const auto bytes = (end - first) * sizeof(float);
+      std::memcpy(edges + first, ids + first, bytes);
+      std::memcpy(w + first, bits + first, bytes);
+    }
+    return;
+  }
   for (R_xlen_t i = 0; i < neighbors.size(); ++i) {
-    const float weight = packed ? metal_int_bits_to_float(bits[i]) :
-      static_cast<float>(numeric[i]);
+    const float weight = static_cast<float>(numeric[i]);
     if (ids[i] < 0 || static_cast<std::uint32_t>(ids[i]) >= n ||
         !std::isfinite(weight) || weight < 0) {
       Rcpp::stop("Invalid Metal CSR spectral edge");
@@ -8947,7 +8985,7 @@ void compact_umap_step(MetalEmbeddingState& state, id<MTLBuffer> layout,
     id<MTLCommandBuffer> command = [state.queue commandBuffer];
     if (command == nil) Rcpp::stop("Failed to create Metal UMAP command.");
     encode_compact_umap_epoch(state, command, layout, graph, count,
-      params, epoch);
+      params, epoch, false, true);
     wait_for_command(command, "compact UMAP graph tile");
     if (command.status != MTLCommandBufferStatusCompleted)
       Rcpp::stop("Compact Metal UMAP graph tile did not complete.");
@@ -8990,7 +9028,7 @@ std::uint32_t run_compact_umap_csr_tail(MetalEmbeddingState& state,
   return params.n_epochs - 1;
 }
 
-// Count contiguous active heads before dispatching a wide resident graph.
+// Count contiguous active heads before dispatching the compact graph.
 // The symmetric graph exposes both endpoints as heads. Reserve the
 // contention guard for vertices spanning at least one full SIMD group
 // and twice the mean graph degree. The bitmap costs one bit per point.
@@ -8999,17 +9037,23 @@ class MetalUmapHubMask {
   static std::size_t bytes(std::size_t n) {
     return (2 * n + (n + 31) / 32) * sizeof(std::uint32_t);
   }
-  MetalUmapHubMask(void* contents, std::size_t n, std::size_t edges)
+  MetalUmapHubMask(void* contents, std::size_t n, std::size_t edges,
+                   std::size_t minimum = 32)
       : bits_(static_cast<std::uint32_t*>(contents) + 2 * n),
-        threshold_(std::max<std::size_t>(32, 2 * ((edges + n - 1) / n))) {
+        threshold_(std::max(minimum, 2 * ((edges + n - 1) / n))) {
     std::fill_n(bits_, (n + 31) / 32, 0u);
   }
   void add(std::uint32_t head) {
     if (head != previous_) run_ = 0;
     previous_ = head;
-    if (++run_ == threshold_) bits_[head >> 5] |= 1u << (head & 31);
+    if (++run_ == threshold_) {
+      bits_[head >> 5] |= 1u << (head & 31);
+      ++count_;
+    }
   }
+  std::size_t count() const { return count_; }
  private:
+  std::size_t count_ = 0;
   std::uint32_t* bits_;
   std::size_t threshold_, run_ = 0;
   std::uint32_t previous_ = 0;
@@ -9193,8 +9237,7 @@ FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
       Rcpp::stop("Invalid graph size for compact Metal UMAP.");
     }
     constexpr auto stride = sizeof(FastembedrUmapCompactEdge);
-    const auto elements = 2u * static_cast<std::size_t>(n);
-    const auto layout_bytes = elements * sizeof(std::int32_t);
+    const auto layout_bytes = MetalUmapHubMask::bytes(n);
     const auto device_allocated = state.device.currentAllocatedSize;
     const auto live = std::max<std::uint64_t>(metal_umap_live_process_bytes(),
       device_allocated);
@@ -9261,12 +9304,24 @@ FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
         Rcpp::stop("Insufficient disk space for the Metal UMAP layout.");
       stream_csr_tail = available - layout_bytes < bytes;
     }
+    // A high-degree point can receive many simultaneous steps from the
+    // same stale position. Screen for an epoch's worst-case movement on
+    // the Q16 grid. Each reciprocal link contributes two positive updates
+    // and up to negatives repulsions, each clipped at four before scaling.
+    // Keep the ordinary atomic path for low-contention vertices.
+    const double moves = 4. * learning_rate * (2. + negatives);
+    const double margin = 32768. - 16000.;  // largest admitted initial value
+    const auto unsafe = 1 + static_cast<std::size_t>(
+      std::min<double>(n, margin / moves));
+    MetalUmapHubMask hubs([coords.get() contents], n, edge_bound,
+      std::max<std::size_t>(32, unsafe));
     std::size_t cached = 0, spilled = 0;
     MetalUmapSpill spill(nullptr, &std::fclose);
     const auto append = [&](const FastembedrUmapCompactEdge* edges,
                             std::size_t count) {
       if (count > edge_bound - cached - spilled)
         Rcpp::stop("Metal UMAP active edges exceed the graph size.");
+      for (std::size_t j = 0; j < count; ++j) hubs.add(edges[j].head);
       const auto keep = std::min(count, cache_edges - cached);
       if (packed_heads) {
         auto* words = static_cast<std::uint32_t*>([cache.get() contents]);
@@ -9304,7 +9359,7 @@ FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
     std::uint32_t completed;
     if (!spilled) {
       completed = metal_umap_compact_epochs(state, coords.get(), cache.get(),
-        cached, params, packed_heads);
+        cached, params, packed_heads, hubs.count() > 0);
     } else if (stream_csr_tail) {
       completed = run_compact_umap_csr_tail(state, coords.get(), cache.get(),
         cached, tile.get(), tile_edges, spilled, replay_tail, params);
@@ -9321,7 +9376,7 @@ FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
       std::chrono::duration<double>(done - ready).count(),
       cached + spilled, changed, completed, cached,
       stream_csr_tail ? 0 : spilled * stride, stream_csr_tail ? spilled : 0,
-      live, static_cast<std::uint64_t>(budget), packed_heads};
+      live, static_cast<std::uint64_t>(budget), packed_heads, hubs.count()};
   }
 }
 
@@ -10280,8 +10335,9 @@ std::vector<float> metal_tsne_read_initial(
 void* fastembedr_umap_spectral_metal_create(const std::string& offsets,
     const std::string& indices, const std::string& weights,
     int rows, int block, std::uint64_t edges, const double* inv_degree,
-    double device_budget, const FastembedrMetalReadPairs& read,
-    std::uint64_t max_degree, std::uint64_t& window) {
+    double device_budget, double process_limit,
+    const FastembedrMetalReadPairs& read,
+    std::uint64_t max_degree, std::uint64_t& window, double& cache_room) {
   @autoreleasepool {
     auto& state = metal_embedding_state();
     const std::uint64_t basis_bytes = std::uint64_t{4} * rows * block;
@@ -10293,9 +10349,14 @@ void* fastembedr_umap_spectral_metal_create(const std::string& offsets,
     const auto room = std::min(device_budget, available) - fixed;
     const std::uint64_t limit = state.device.maxBufferLength / 4;
     window = edges;
-    if (read && (8.0 * edges > room || edges > limit)) {
-      window = std::min<std::uint64_t>(limit, std::max(0.0, room / 16));
-      window = std::min(window, std::max<std::uint64_t>(max_degree, 1u << 23));
+    cache_room = 0.;
+    if (read) {
+      const double spare = process_limit - metal_umap_live_process_bytes() -
+        fixed - 192. * 1024 * 1024;
+      window = fastembedr_metal_spectral_window(
+        edges, max_degree, limit, room, spare);
+      if (window < edges)
+        cache_room = std::max(0., spare - 16. * window);
     }
     if (room < (window == edges ? 8.0 : 16.0) * window ||
         !window || window < max_degree || window > limit ||
@@ -10319,8 +10380,9 @@ void* fastembedr_umap_spectral_metal_create(const std::string& offsets,
   }
 }
 
-void fastembedr_umap_spectral_metal_multiply(void* context,
-    const double* input, double* result) {
+// The product is borrowed until the next multiply or context destruction.
+const float* fastembedr_umap_spectral_metal_multiply(void* context,
+    const double* input) {
   auto& ctx = *static_cast<MetalUmapSpectralCsr*>(context);
   auto& state = metal_embedding_state();
   const auto values = std::uint64_t{ctx.rows} * ctx.block;
@@ -10372,11 +10434,7 @@ void fastembedr_umap_spectral_metal_multiply(void* context,
     Rcpp::checkUserInterrupt();
   }
   product.finish();
-  const auto* data = static_cast<const float*>([ctx.output.get() contents]);
-  std::transform(data, data + values, result, [](float value) {
-    if (!std::isfinite(value)) Rcpp::stop("Invalid Metal spectral product.");
-    return static_cast<double>(value);
-  });
+  return static_cast<const float*>([ctx.output.get() contents]);
 }
 
 std::uint64_t fastembedr_umap_spectral_metal_buffers(const void* context) {

@@ -360,8 +360,7 @@ massive_umap_metal_result <- function(result, plan, built) {
     result$native_backend_used <- built$backend_used
     result$optimizer_backend_stages <- if (built$cpu_tail_epochs > 0)
         c("metal", "cpu") else "metal"
-    result$optimizer_stage_seconds <- c(
-        metal = built$metal_seconds,
+    result$optimizer_stage_seconds <- c(metal = built$metal_seconds,
         cpu_tail = built$cpu_tail_seconds)
     result$parameters$snapshot_edge_reader <- built$snapshot_edge_reader
     result$resources$reciprocal_graph <- built$reciprocal_graph
@@ -374,6 +373,7 @@ massive_umap_metal_result <- function(result, plan, built) {
             "csr_tail_edges_per_epoch")]
     }
     result$parameters$metal_head_encoding <- built$metal_head_encoding
+    result$parameters$metal_guarded_vertices <- built$metal_guarded_vertices
     result$parameters$metal_epochs <- built$metal_epochs
     result$parameters$cpu_tail_epochs <- built$cpu_tail_epochs
     result$parameters$cpu_tail_execution <- built$cpu_tail_execution

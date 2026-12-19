@@ -51,3 +51,20 @@ test_that("compact Metal UMAP shares one float32 graph across stages", {
     scale_embedding_sdev_r = function(...) stop("Unexpected double scaling"),
     .package = "fastEmbedR")
 })
+
+test_that("resident spectral validates packed IDs and weights before use", {
+    skip_if_not(embedding_metal_available_cpp())
+    skip_if_not_installed("float")
+    n <- 8200L
+    ids <- seq_len(n) %% n
+    run <- function(j, x) umap_csr_spectral_metal_cpp(0:n, as.integer(j),
+        float::fl(matrix(x, n)), 2L, 3L, 19L, 2^28)
+    for (bad in c(-1, n)) {
+        expect_error(run(replace(ids, n, bad), rep(1, n)), "spectral edge")
+    }
+    for (bad in c(Inf, -Inf, NaN, -0.1)) {
+        expect_error(run(ids, replace(rep(1, n), n, bad)), "spectral edge")
+    }
+    x <- replace(rep(1, n), n, -0.0)
+    expect_true(all(is.finite(run(ids, x))))
+})
