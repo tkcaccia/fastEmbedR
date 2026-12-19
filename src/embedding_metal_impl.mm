@@ -34,6 +34,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <string>
 #include <thread>
@@ -41,6 +42,7 @@
 #include <vector>
 #include "csr_edge_tiles.h"
 #include "massive_umap_metal.h"
+#include "resident_csr_view.h"
 #include "metal_umap_csr_feed.h"
 #include "massive_umap_metal_index.h"
 #include "metal_umap_delta_slots.h"
@@ -1511,17 +1513,46 @@ struct UmapCompactEdge {
   float period;
 };
 
-float2 umap_compact_point(device atomic_int* layout, uint v) {
-  return float2(
+int2 umap_compact_point(device atomic_int* layout, uint v) {
+  return int2(
     atomic_load_explicit(layout + 2u * v, memory_order_relaxed),
-    atomic_load_explicit(layout + 2u * v + 1u, memory_order_relaxed)
-  ) * (1.0f / 65536.0f);
+    atomic_load_explicit(layout + 2u * v + 1u, memory_order_relaxed));
 }
 
-void umap_compact_add(device atomic_int* layout, uint v, int2 delta) {
-  atomic_fetch_add_explicit(layout + 2u * v, delta.x, memory_order_relaxed);
-  atomic_fetch_add_explicit(layout + 2u * v + 1u, delta.y,
-                            memory_order_relaxed);
+// The step was calculated at base. Concurrent edges may already have
+// moved the vertex in that direction. Bound their common displacement
+// by one clipped gradient, or by this edge's full step if larger.
+// An uncontended edge always applies its full fixed-point update.
+void umap_compact_commit(device atomic_int* x, int base, int step, int unit) {
+  if (!step) return;
+  const int bound = step > 0 ? max(step, unit) : min(step, -unit);
+  const int end = step > 0 ? min(base, 2147483647 - bound) + bound :
+    max(base, (-2147483647 - 1) - bound) + bound;
+  int seen = base == end ? atomic_load_explicit(x, memory_order_relaxed) :
+    base;
+  do {
+    if (step > 0 ? seen >= end : seen <= end) return;
+    const int next = step > 0 ? min(seen, end - step) + step :
+      max(seen, end - step) + step;
+    if (atomic_compare_exchange_weak_explicit(x, &seen, next,
+        memory_order_relaxed, memory_order_relaxed)) return;
+  } while (true);
+}
+
+void umap_compact_add(device atomic_int* layout, uint v, int2 base,
+                      int2 delta, int unit, uint rows) {
+  // Ordinary rows retain the original asynchronous updates. The read-only
+  // bitmap follows the coordinates, and may cross the 32-bit word boundary.
+  const uint mask = rows == 0u ? 0u : uint(atomic_load_explicit(
+    layout + 2ul * rows + (v >> 5u), memory_order_relaxed));
+  if (!(mask & (1u << (v & 31u)))) {
+    atomic_fetch_add_explicit(layout + 2u * v, delta.x, memory_order_relaxed);
+    atomic_fetch_add_explicit(layout + 2u * v + 1u, delta.y,
+      memory_order_relaxed);
+    return;
+  }
+  umap_compact_commit(layout + 2u * v, base.x, delta.x, unit);
+  umap_compact_commit(layout + 2u * v + 1u, base.y, delta.y, unit);
 }
 
 kernel void umap_epoch_compact_edges(
@@ -1529,9 +1560,12 @@ kernel void umap_epoch_compact_edges(
   device const uint* words [[buffer(1)]],
   constant EmbedParams& p [[buffer(2)]],
   constant uint& epoch [[buffer(3)]],
-  constant uint& packed_heads [[buffer(4)]],
+  constant uint& flags [[buffer(4)]],
   uint gid [[thread_position_in_grid]]
 ) {
+  // Only wide resident layouts include the bitmap after the coordinates.
+  const bool packed_heads = (flags & 1u) != 0u;
+  const uint guard_rows = (flags & 2u) ? p.n : 0u;
   // In each group of 32 ordered edges, one bit records each row change.
   const uint lane = gid & 31u;
   const uint group = 66u * (gid >> 5u);
@@ -1549,12 +1583,15 @@ kernel void umap_epoch_compact_edges(
     ? words[group] + popcount(words[group + 1u] & (0xffffffffu >> (31u - lane)))
     : words[gid * 3u];
   const UmapCompactEdge edge = {source, words[offset], period};
-  float2 head = umap_compact_point(layout, edge.head);
-  const float2 diff = head - umap_compact_point(layout, edge.tail);
+  const int2 origin = umap_compact_point(layout, edge.head);
+  const int2 tail = umap_compact_point(layout, edge.tail);
+  const int unit = fixed_delta(4.0f * alpha);
+  float2 head = float2(origin) * inv_scale;
+  const float2 diff = head - float2(tail) * inv_scale;
   const float attraction = attractive_coeff(max(eps, dot(diff, diff)), 1, p);
   const float2 change = clamp(attraction * diff, -4.0f, 4.0f) * alpha;
   int2 delta = int2(fixed_delta(change.x), fixed_delta(change.y));
-  umap_compact_add(layout, edge.tail, -delta);
+  umap_compact_add(layout, edge.tail, tail, -delta, unit, guard_rows);
   head += float2(delta) * inv_scale;
 
   if (p.negative_sample_rate > 0u) {
@@ -1567,7 +1604,8 @@ kernel void umap_epoch_compact_edges(
       const uint other = deterministic_vertex(
         p.n, p.seed, epoch, edge.head, edge.tail, uint(j));
       if (other == edge.head || other == edge.tail) continue;
-      const float2 d = head - umap_compact_point(layout, other);
+      const int2 point = umap_compact_point(layout, other);
+      const float2 d = head - float2(point) * inv_scale;
       const float repulsion = repulsive_coeff(max(eps, dot(d, d)), p);
       const float2 move = clamp(repulsion * d, -4.0f, 4.0f) * alpha;
       const int2 step = int2(fixed_delta(move.x), fixed_delta(move.y));
@@ -1575,7 +1613,7 @@ kernel void umap_epoch_compact_edges(
       head += float2(step) * inv_scale;
     }
   }
-  umap_compact_add(layout, edge.head, delta);
+  umap_compact_add(layout, edge.head, origin, delta, unit, guard_rows);
 }
 
 kernel void embed_epoch_clean_snapshot(
@@ -8833,7 +8871,7 @@ CompactUmapBuffer compact_umap_buffer(MetalEmbeddingState& state,
 void encode_compact_umap_epoch(MetalEmbeddingState& state,
     id<MTLCommandBuffer> command, id<MTLBuffer> layout, id<MTLBuffer> graph,
     std::size_t count, const EmbedParams& params, std::uint32_t epoch,
-    std::uint32_t packed_heads = 0u) {
+    bool packed_heads = false, bool guard_hubs = false) {
   if (count == 0) return;
   const auto pipeline = state.umap_compact_edge_pipeline;
   const auto threads = MTLSizeMake(bounded_threads(pipeline), 1, 1);
@@ -8844,7 +8882,9 @@ void encode_compact_umap_epoch(MetalEmbeddingState& state,
   [encoder setBuffer:graph offset:0 atIndex:1];
   [encoder setBytes:&params length:sizeof(params) atIndex:2];
   [encoder setBytes:&epoch length:sizeof(epoch) atIndex:3];
-  [encoder setBytes:&packed_heads length:sizeof(packed_heads) atIndex:4];
+  const std::uint32_t flags = (packed_heads ? 1u : 0u) |
+    (guard_hubs ? 2u : 0u);
+  [encoder setBytes:&flags length:sizeof(flags) atIndex:4];
   static_assert(kMetalUmapCompactTileEdges % 32 == 0, "Unaligned Metal tile.");
   fastembedr_csr_edge_tiles(0, count, kMetalUmapCompactTileEdges,
     [&](std::uint64_t base, std::uint32_t edges) {
@@ -8859,7 +8899,8 @@ void encode_compact_umap_epoch(MetalEmbeddingState& state,
 
 std::uint32_t metal_umap_compact_epochs(MetalEmbeddingState& state,
     id<MTLBuffer> layout, id<MTLBuffer> graph, std::size_t count,
-    const EmbedParams& params, bool packed_heads = false) {
+    const EmbedParams& params, bool packed_heads = false,
+    bool guard_hubs = false) {
   const std::uint32_t batch = 16u;
   std::uint32_t completed_epochs = 0;
   for (std::uint32_t first = 1; first < params.n_epochs; first += batch) {
@@ -8869,7 +8910,7 @@ std::uint32_t metal_umap_compact_epochs(MetalEmbeddingState& state,
       const auto last = std::min(first + batch, params.n_epochs);
       for (auto epoch = first; epoch < last; ++epoch)
         encode_compact_umap_epoch(state, command, layout, graph, count,
-          params, epoch, packed_heads);
+          params, epoch, packed_heads, guard_hubs);
       wait_for_command(command, "compact UMAP epochs");
       if (command.status != MTLCommandBufferStatusCompleted)
         Rcpp::stop("Compact Metal UMAP epochs did not complete.");
@@ -8949,54 +8990,78 @@ std::uint32_t run_compact_umap_csr_tail(MetalEmbeddingState& state,
   return params.n_epochs - 1;
 }
 
-Rcpp::RObject metal_umap_compact_fit(const IntegerVector& offsets,
+// Count contiguous active heads before dispatching a wide resident graph.
+// The symmetric graph exposes both endpoints as heads. Reserve the
+// contention guard for vertices spanning at least one full SIMD group
+// and twice the mean graph degree. The bitmap costs one bit per point.
+class MetalUmapHubMask {
+ public:
+  static std::size_t bytes(std::size_t n) {
+    return (2 * n + (n + 31) / 32) * sizeof(std::uint32_t);
+  }
+  MetalUmapHubMask(void* contents, std::size_t n, std::size_t edges)
+      : bits_(static_cast<std::uint32_t*>(contents) + 2 * n),
+        threshold_(std::max<std::size_t>(32, 2 * ((edges + n - 1) / n))) {
+    std::fill_n(bits_, (n + 31) / 32, 0u);
+  }
+  void add(std::uint32_t head) {
+    if (head != previous_) run_ = 0;
+    previous_ = head;
+    if (++run_ == threshold_) bits_[head >> 5] |= 1u << (head & 31);
+  }
+ private:
+  std::uint32_t* bits_;
+  std::size_t threshold_, run_ = 0;
+  std::uint32_t previous_ = 0;
+};
+
+Rcpp::RObject metal_umap_compact_fit(SEXP offsets,
     const IntegerVector& neighbors, SEXP weights, SEXP init,
-    const EmbedParams& params) {
+    const EmbedParams& params, double available, double process_limit) {
   const auto started = std::chrono::steady_clock::now();
   const int n = metal_matrix_dims(init, "initialization").first;
-  const int nnz = neighbors.size();
-  if (offsets.size() != static_cast<R_xlen_t>(n) + 1 ||
-      offsets[0] != 0 || offsets[n] != nnz) {
-    Rcpp::stop("Invalid offsets for compact Metal UMAP.");
+  const auto csr = resident_csr_view(offsets, neighbors, weights, n);
+  const auto nnz = csr.edges;
+  const bool wide = csr.wide_offsets != nullptr;
+  // Validate the original doubles before any narrowing or unsigned cast.
+  double previous_offset = 0.0;
+  for (R_xlen_t row = 0; row <= n; ++row) {
+    const double v = csr.wide_offsets ?
+      csr.wide_offsets[row] : csr.narrow_offsets[row];
+    if (!std::isfinite(v) || std::floor(v) != v ||
+        v < previous_offset || v > static_cast<double>(nnz) ||
+        (row == 0 && v != 0) || (row == n && v != static_cast<double>(nnz))) {
+      Rcpp::stop("Invalid compact Metal UMAP CSR offsets.");
+    }
+    previous_offset = v;
   }
-  const bool packed = metal_is_float32_s4(weights);
-  SEXP payload = packed ? static_cast<SEXP>(Rcpp::S4(weights).slot("Data")) :
-    weights;
-  if (TYPEOF(payload) != (packed ? INTSXP : REALSXP) ||
-      XLENGTH(payload) != nnz) {
-    Rcpp::stop("Invalid compact Metal UMAP weights.");
-  }
-  const int* bits = packed ? INTEGER(payload) : nullptr;
-  const double* numeric = packed ? nullptr : REAL(payload);
-  const auto weight = [&](int i) { return packed ?
-    metal_int_bits_to_float(bits[i]) : static_cast<float>(numeric[i]); };
   const float threshold = params.max_weight / params.n_epochs;
-  const int* ids = INTEGER(neighbors);
-  const int* starts = INTEGER(offsets);
-  const auto active = [&](int row, int i, float value) {
+  const int* ids = csr.neighbors;
+  const auto active = [&](int row, std::uint64_t i, float value) {
     return ids[i] != row && value > 0 && value >= threshold;
   };
   std::size_t count = 0;
+  float max_weight = 0;
   bool packed_heads = true;
   int previous = -1;
   for (int row = 0; row < n; ++row) {
-    const int first = starts[row];
-    const int last = starts[row + 1];
-    if (first < 0 || last < first || last > nnz) {
-      Rcpp::stop("Invalid compact Metal UMAP CSR row.");
-    }
-    for (int i = first; i < last; ++i) {
+    const auto last = csr.offset(row + 1);
+    for (auto i = csr.offset(row); i < last; ++i) {
       const int tail = ids[i];
-      const float w = weight(i);
-      if (tail < 0 || tail >= n || !std::isfinite(w)) {
+      const float w = csr.weight(i);
+      if (tail < 0 || tail >= n || !std::isfinite(w) ||
+          (wide && w < 0)) {
         Rcpp::stop("Invalid compact Metal UMAP edge.");
       }
+      if (wide) max_weight = std::max(max_weight, w);
       if (!active(row, i, w)) continue;
       if ((count & 31u) != 0 && row - previous > 1) packed_heads = false;
       previous = row;
       ++count;
     }
   }
+  if (wide && params.max_weight != max_weight)
+    Rcpp::stop("Incorrect maximum weight for wide Metal UMAP.");
   if (count == 0) Rcpp::stop("No compact Metal UMAP edges are sampled.");
 
   MetalEmbeddingState& state = metal_embedding_state();
@@ -9005,10 +9070,27 @@ Rcpp::RObject metal_umap_compact_fit(const IntegerVector& offsets,
   const auto packed_bytes = ((count + 31) / 32) * kMetalHeadBlockBytes;
   packed_heads = packed_heads && packed_bytes < raw_bytes;
   const auto edge_bytes = packed_heads ? packed_bytes : raw_bytes;
-  const std::size_t layout_bytes = static_cast<std::size_t>(n) * 2u *
-    sizeof(std::int32_t);
+  const auto layout_bytes = wide ? MetalUmapHubMask::bytes(n) :
+    static_cast<std::size_t>(n) * 2u * sizeof(std::int32_t);
+  const bool float_init = metal_is_float32_s4(init);
+  double budget = 0;
+  if (wide) {
+    const auto allocated = state.device.currentAllocatedSize;
+    const auto live = std::max<std::uint64_t>(
+      metal_umap_live_process_bytes(), allocated);
+    // The R result overlaps the shared Metal graph and layout during export.
+    const double result = 2.0 * n * (float_init ? 4 : 8);
+    const double room = process_limit > 0 ?
+      std::min(available, process_limit - live) : available;
+    const double reserve = std::max(64.0 * 1024 * 1024, room / 32);
+    budget = std::min(room - result - reserve,
+      0.7 * state.device.recommendedMaxWorkingSetSize - allocated);
+    if (!std::isfinite(budget) || edge_bytes + layout_bytes > budget)
+      return Rcpp::RObject(R_NilValue);
+  }
   if (edge_bytes > state.device.maxBufferLength ||
       layout_bytes > state.device.maxBufferLength) {
+    if (wide) return Rcpp::RObject(R_NilValue);
     Rcpp::stop("Compact Metal UMAP graph or layout exceeds device limits.");
   }
   id<MTLBuffer> graph = [state.device newBufferWithLength:edge_bytes
@@ -9017,30 +9099,38 @@ Rcpp::RObject metal_umap_compact_fit(const IntegerVector& offsets,
   id<MTLBuffer> layout = [state.device newBufferWithLength:layout_bytes
     options:MTLResourceStorageModeShared];
   Buffer layout_ptr(layout);
+  if (wide && (graph == nil || layout == nil ||
+      graph.allocatedSize + layout.allocatedSize > budget)) {
+    return Rcpp::RObject(R_NilValue);
+  }
   if (graph == nil || layout == nil) {
     Rcpp::stop("Unable to allocate compact Metal UMAP buffers.");
   }
+  std::optional<MetalUmapHubMask> hubs;
+  if (wide) hubs.emplace([layout contents], n, nnz);
   auto* edge = static_cast<FastembedrUmapCompactEdge*>([graph contents]);
   auto* words = static_cast<std::uint32_t*>([graph contents]);
   std::size_t cursor = 0;
   std::uint32_t last_head = 0;
   for (int row = 0; row < n; ++row) {
-    for (int i = starts[row]; i < starts[row + 1]; ++i) {
-      const float w = weight(i);
+    const auto last = csr.offset(row + 1);
+    for (auto i = csr.offset(row); i < last; ++i) {
+      const float w = csr.weight(i);
       if (!active(row, i, w)) continue;
       const auto head = static_cast<std::uint32_t>(row);
       const auto tail = static_cast<std::uint32_t>(ids[i]);
+      if (hubs) hubs->add(head);
       const auto period = std::max(1.0f,
         params.max_weight / std::max(w, 1e-6f));
       if (!packed_heads) {
-        *edge++ = {head, tail, period};
+        edge[cursor++] = {head, tail, period};
         continue;
       }
       metal_pack_head(words, cursor++, {head, tail, period}, last_head);
     }
   }
+  if (cursor != count) Rcpp::stop("Compact Metal UMAP edge count changed.");
   auto* coordinates = static_cast<std::int32_t*>([layout contents]);
-  const bool float_init = metal_is_float32_s4(init);
   const int* init_bits = float_init ?
     INTEGER(Rcpp::S4(init).slot("Data")) : nullptr;
   const double* init_numeric = float_init ? nullptr : REAL(init);
@@ -9056,7 +9146,8 @@ Rcpp::RObject metal_umap_compact_fit(const IntegerVector& offsets,
     }
   }
   const auto device_started = std::chrono::steady_clock::now();
-  metal_umap_compact_epochs(state, layout, graph, count, params, packed_heads);
+  metal_umap_compact_epochs(state, layout, graph, count, params,
+    packed_heads, hubs.has_value());
   const auto done = std::chrono::steady_clock::now();
   auto out = metal_umap_layout(n, 2, float_init, [&](int row, int col) {
     return coordinates[static_cast<std::size_t>(row) * 2 + col] / 65536.0f;
@@ -9064,6 +9155,10 @@ Rcpp::RObject metal_umap_compact_fit(const IntegerVector& offsets,
   out.attr("metal_optimizer") = "compact_edges_atomic_head_aggregated";
   out.attr("metal_graph_input") = "resident_compact_edges";
   out.attr("metal_head_encoding") = packed_heads ? "base_mask32" : "uint32";
+  if (hubs) {
+    out.attr("metal_active_edges") = static_cast<double>(count);
+    out.attr("metal_hub_guard") = "stale_step_cas";
+  }
   out.attr("metal_active_edge_bytes") = static_cast<double>(edge_bytes);
   out.attr("metal_truncated_edges") = 0;
   out.attr("metal_allocated_bytes_observed") =
@@ -9230,7 +9325,7 @@ FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
   }
 }
 
-SEXP knn_embed_metal_csr_impl(IntegerVector offsets,
+SEXP knn_embed_metal_csr_impl(SEXP offsets,
                                        IntegerVector csr_neighbors,
                                        SEXP csr_weights,
                                        SEXP init_input,
@@ -9243,7 +9338,9 @@ SEXP knn_embed_metal_csr_impl(IntegerVector offsets,
                                        int seed,
                                        int sampler_mode,
                                        int start_epoch,
-                                       int total_epochs) {
+                                       int total_epochs,
+                                       double available,
+                                       double process_limit) {
   const auto dims = metal_matrix_dims(init_input, "initialization");
   const int n = dims.first;
   const int n_components = dims.second;
@@ -9279,7 +9376,7 @@ SEXP knn_embed_metal_csr_impl(IntegerVector offsets,
         static_cast<float>(max_weight_input),
         static_cast<float>(repulsion_strength)};
       return metal_umap_compact_fit(offsets, csr_neighbors,
-        csr_weights, init_input, params);
+        csr_weights, init_input, params, available, process_limit);
     }
     if (sampler_mode < 0 || sampler_mode > 2) {
       Rcpp::stop("Metal UMAP sampler mode must be between 0 and 3.");
@@ -9293,7 +9390,7 @@ SEXP knn_embed_metal_csr_impl(IntegerVector offsets,
     float max_weight = 0.0f;
     int truncated_edges = 0;
     pack_umap_csr_for_metal(
-      offsets,
+      IntegerVector(offsets),
       csr_neighbors,
       csr_weight_values,
       n,

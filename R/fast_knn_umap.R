@@ -734,7 +734,32 @@ prepare_reusable_umap_init <- function(prepared, cfg, n_components, seed,
     result
 }
 
+try_metal_compact_wide <- function(graph, init, cfg, seed) {
+    if (!identical(graph$offset_dtype, "uint64") ||
+        !isTRUE(graph$metal_compact_resident) || cfg$n_components != 2L ||
+        !isTRUE(graph$nnz > .Machine$integer.max))
+        return(NULL)
+    available <- massive_available_ram_bytes()
+    if (length(available) != 1L || !is.finite(available) || available <= 0)
+        return(NULL)
+    ram <- fastembedr_memory_component(fastembedr_memory_option(), "ram")
+    limit <- if (identical(ram, "available")) 0 else massive_memory_bytes(ram)
+    layout <- umap_metal_compact_wide_cpp(
+        graph$offsets, graph$neighbors, graph$weights, init,
+        as.integer(cfg$n_epochs), as.integer(cfg$negative_sample_rate),
+        cfg$learning_rate, cfg$min_dist, as.numeric(graph$max_weight),
+        cfg$repulsion_strength, as.integer(seed), available, limit)
+    if (is.null(layout)) return(NULL)
+    attr(layout, "metal_effective_learning_rate") <- cfg$learning_rate
+    attr(layout, "metal_cpu_warm_epochs") <- 0L
+    attr(layout, "metal_gpu_epochs") <- as.integer(cfg$n_epochs)
+    attr(layout, "metal_optimizer_pipeline") <- "metal_compact_edges"
+    layout
+}
+
 optimize_prepared_umap_metal_wide <- function(graph, init, cfg, seed) {
+    layout <- try_metal_compact_wide(graph, init, cfg, seed)
+    if (!is.null(layout)) return(layout)
     effective_rate <- cfg$learning_rate * 0.25
     layout <- umap_metal_optimize_csr_wide_cpp(
         graph$offsets, graph$neighbors, graph$weights,
@@ -753,6 +778,8 @@ metal_csr_needs_edge_tiles <- function(graph) {
 
 record_metal_optimizer_policy <- function(cfg, layout) {
     pipeline <- attr(layout, "metal_optimizer_pipeline")
+    cfg$metal_head_encoding <- attr(layout, "metal_head_encoding")
+    cfg$metal_active_edge_bytes <- attr(layout, "metal_active_edge_bytes")
     if (identical(pipeline, "metal_compact_edges")) {
         cfg$graph_storage <- "metal_resident_compact_edges"
         cfg$gpu_optimizer_mode <- "compact_edge_parallel"
@@ -761,6 +788,15 @@ record_metal_optimizer_policy <- function(cfg, layout) {
         cfg$gpu_epochs_per_command <- 16L
         cfg$metal_optimizer_seconds <- attr(layout, "metal_optimizer_seconds")
         cfg$optimization_elapsed_sec <- cfg$metal_optimizer_seconds
+        cfg$metal_hub_guard <- attr(layout, "metal_hub_guard")
+        if (!is.null(cfg$metal_hub_guard)) {
+            cfg$optimization_elapsed_sec <- sum(cfg$metal_optimizer_seconds)
+            cfg$metal_active_edges <- attr(layout, "metal_active_edges")
+            cfg$metal_negative_sampler <- "seed_epoch_head_tail_sample"
+            cfg$metal_memory_measurement_scope <- "owned_optimizer_buffers"
+            cfg$optimizer_mode <- cfg$gpu_optimizer_mode
+            cfg$optimizer_schedule <- cfg$gpu_optimizer_schedule
+        }
         return(cfg)
     }
     if (!identical(pipeline, "metal_wide_edge_tiles")) return(cfg)
@@ -917,8 +953,6 @@ finalize_prepared_umap <- function(layout, graph, init, cfg,
         paste0("epochs_per_sample_", cfg$graph_mode, "_csr")
     if (cfg$backend == "metal") {
         cfg$metal_graph_input <- attr(layout, "metal_graph_input")
-        cfg$metal_head_encoding <- attr(layout, "metal_head_encoding")
-        cfg$metal_active_edge_bytes <- attr(layout, "metal_active_edge_bytes")
         cfg$metal_csr_width <- attr(layout, "metal_csr_width")
         cfg$metal_truncated_edges <- attr(layout, "metal_truncated_edges")
         cfg$metal_cpu_warm_epochs <- attr(
@@ -932,8 +966,6 @@ finalize_prepared_umap <- function(layout, graph, init, cfg,
             attr(layout, "metal_allocated_bytes_observed")
         cfg$metal_effective_learning_rate <-
             attr(layout, "metal_effective_learning_rate")
-    }
-    if (cfg$backend == "metal") {
         cfg <- record_metal_optimizer_policy(cfg, layout)
     }
     layout <- finalize_embedding_layout(

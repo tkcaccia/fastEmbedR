@@ -54,7 +54,7 @@ NumericVector knn_structure_score_metal_impl(NumericMatrix layout,
 double silhouette_score_metal_impl(NumericMatrix layout,
                                    IntegerVector labels,
                                    int n_label_levels);
-SEXP knn_embed_metal_csr_impl(IntegerVector offsets,
+SEXP knn_embed_metal_csr_impl(SEXP offsets,
                                        IntegerVector neighbors,
                                        SEXP weights,
                                        SEXP init,
@@ -67,7 +67,9 @@ SEXP knn_embed_metal_csr_impl(IntegerVector offsets,
                                        int seed,
                                        int sampler_mode,
                                        int start_epoch,
-                                       int total_epochs);
+                                       int total_epochs,
+                                       double available,
+                                       double process_limit);
 NumericMatrix knn_umap_refine_rows_metal_impl(IntegerMatrix indices,
                                               SEXP distances,
                                               IntegerVector row_ids,
@@ -263,8 +265,29 @@ SEXP knn_embed_metal_csr_cpp(IntegerVector offsets,
     offsets, neighbors, weights, init, n_epochs,
     negative_sample_rate, learning_rate, min_dist, max_weight,
     repulsion_strength, seed, sampler_mode,
-    start_epoch, total_epochs
+    start_epoch, total_epochs, 0.0, 0.0
   );
+}
+
+// Only a capacity miss can return NULL. The caller then retains the
+// wide Metal tile optimizer. Invalid input and kernel errors propagate.
+// [[Rcpp::export]]
+SEXP umap_metal_compact_wide_cpp(Rcpp::NumericVector offsets,
+    IntegerVector neighbors, SEXP weights, SEXP init, int n_epochs,
+    int negative_sample_rate, double learning_rate, double min_dist,
+    double max_weight, double repulsion_strength, int seed,
+    double available, double process_limit) {
+  if (!std::isfinite(learning_rate) || !std::isfinite(min_dist) ||
+      !std::isfinite(repulsion_strength) || seed < 0) {
+    Rcpp::stop("Invalid wide resident Metal UMAP controls.");
+  }
+  if (!std::isfinite(available) || available <= 0 ||
+      !std::isfinite(process_limit) || process_limit < 0) {
+    Rcpp::stop("Invalid resident Metal UMAP capacity.");
+  }
+  return knn_embed_metal_csr_impl(offsets, neighbors, weights, init,
+    n_epochs, negative_sample_rate, learning_rate, min_dist, max_weight,
+    repulsion_strength, seed, 3, 0, n_epochs, available, process_limit);
 }
 
 namespace {

@@ -120,7 +120,7 @@ double silhouette_score_metal_impl(NumericMatrix,
   Rcpp::stop("Metal silhouette scoring backend is only available on macOS with Metal support.");
 }
 
-SEXP knn_embed_metal_csr_impl(IntegerVector,
+SEXP knn_embed_metal_csr_impl(SEXP,
                                        IntegerVector,
                                        SEXP,
                                        SEXP,
@@ -133,7 +133,9 @@ SEXP knn_embed_metal_csr_impl(IntegerVector,
                                        int,
                                        int,
                                        int,
-                                       int) {
+                                       int,
+                                       double,
+                                       double) {
   Rcpp::stop("Metal CSR embedding backend is only available on macOS with Metal support.");
 }
 

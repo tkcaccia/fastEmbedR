@@ -149,6 +149,10 @@ knn_embed_metal_csr_cpp <- function(offsets, neighbors, weights, init, n_epochs,
     .Call(`_fastEmbedR_knn_embed_metal_csr_cpp`, offsets, neighbors, weights, init, n_epochs, negative_sample_rate, learning_rate, min_dist, max_weight, repulsion_strength, seed, sampler_mode, start_epoch, total_epochs)
 }
 
+umap_metal_compact_wide_cpp <- function(offsets, neighbors, weights, init, n_epochs, negative_sample_rate, learning_rate, min_dist, max_weight, repulsion_strength, seed, available, process_limit) {
+    .Call(`_fastEmbedR_umap_metal_compact_wide_cpp`, offsets, neighbors, weights, init, n_epochs, negative_sample_rate, learning_rate, min_dist, max_weight, repulsion_strength, seed, available, process_limit)
+}
+
 umap_metal_optimize_csr_wide_cpp <- function(offsets, neighbors, weights, init, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, edge_capacity = 1000000L) {
     .Call(`_fastEmbedR_umap_metal_optimize_csr_wide_cpp`, offsets, neighbors, weights, init, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, edge_capacity)
 }
