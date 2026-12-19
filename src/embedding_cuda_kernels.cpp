@@ -6895,8 +6895,48 @@ struct UmapPairTile {
   ~UmapPairTile() { if (storage) cudaFree(storage); }
 };
 
+// The CPU may refill a slot after its upload. The copy stream may reuse
+// the device slot only after expansion has consumed the previous records.
+// Sorting, slicing and all in-place updates stay on the default stream.
+struct UmapPairPipeline {
+  CudaStreamOwner transfer;
+  cudaEvent_t copied[2]{}, consumed[2]{}, rows_copied[kUmapPairRowPages]{};
+  std::uint64_t* host = nullptr;
+  std::uint64_t* device = nullptr;
+  std::size_t stride = 0;
+  int page = 0;
+
+  ~UmapPairPipeline() {
+    if (transfer.get()) {
+      cudaStreamSynchronize(transfer.get());
+      cudaStreamSynchronize(nullptr);
+    }
+    for (auto e : copied) if (e) cudaEventDestroy(e);
+    for (auto e : consumed) if (e) cudaEventDestroy(e);
+    for (auto e : rows_copied) if (e) cudaEventDestroy(e);
+    if (device) cudaFree(device);
+    if (host) cudaFreeHost(host);
+  }
+
+  // A short row table accompanies each logical batch. Keep the device
+  // table ordered with the updates and wait only when recycling a page.
+  int send_rows(int* dst, const int* src, std::size_t bytes) {
+    auto* base = reinterpret_cast<int*>(host + 2 * stride);
+    auto* ptr = base + page * kUmapPairPageRows;
+    const auto ready = rows_copied[page];
+    page = (page + 1) % kUmapPairRowPages;
+    if (check_cuda(cudaEventSynchronize(ready), "UMAP row page reuse"))
+      return 1;
+    std::memcpy(ptr, src, bytes);
+    return check_cuda(cudaMemcpyAsync(dst, ptr, bytes,
+        cudaMemcpyHostToDevice, nullptr), "UMAP row page upload") ||
+      check_cuda(cudaEventRecord(ready, nullptr), "UMAP row page copied");
+  }
+};
+
 struct MassiveUmapCudaContext {
   UmapPairTile pairs;
+  std::unique_ptr<UmapPairPipeline> pipeline;
   int vertices = 0;
   int dimensions = 2;
   int capacity = 0;
@@ -6998,6 +7038,61 @@ extern "C" int fastembedr_umap_pairs_begin(
   return 0;
 }
 
+extern "C" int fastembedr_umap_pairs_pipeline(
+    void* raw, double host_room, double device_room,
+    std::size_t* host_bytes, std::size_t* device_bytes) {
+  auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
+  if (!ctx || !host_bytes || !device_bytes || !ctx->pairs.storage ||
+      ctx->pipeline || ctx->graph_cache) return 1;
+  *host_bytes = *device_bytes = 0;
+  const int cells = (ctx->vertices - 1) / 65536 + 1;
+  // Align the record payload after the cell boundaries in each slot.
+  const std::size_t stride = (cells + 1) / 2 + ctx->pairs.capacity;
+  const auto gpu = 2 * stride * sizeof(std::uint64_t);
+  const auto ram = gpu + sizeof(int) * kUmapPairRowPages * kUmapPairPageRows;
+  const double minimum = gpu + 256. * 1024 * 1024 + 8. * ctx->capacity;
+  if (!(host_room >= ram && device_room >= minimum)) return 0;
+  std::size_t free = 0, total = 0;
+  if (check_cuda(cudaMemGetInfo(&free, &total), "UMAP transfer room"))
+    return 1;
+  if (free < minimum) return 0;
+  auto p = std::make_unique<UmapPairPipeline>();
+  p->stride = stride;
+  auto status = cudaMallocHost(&p->host, ram);
+  if (status == cudaSuccess) status = cudaMalloc(&p->device, gpu);
+  if (status == cudaErrorMemoryAllocation) {
+    cudaGetLastError();
+    return 0;
+  }
+  if (check_cuda(status, "UMAP transfer buffers") || p->transfer.init())
+    return 1;
+  const auto create = [](cudaEvent_t& event) {
+    return check_cuda(cudaEventCreateWithFlags(&event, cudaEventDisableTiming),
+                      "UMAP transfer event");
+  };
+  for (auto& e : p->copied) if (create(e)) return 1;
+  for (auto& e : p->consumed) if (create(e)) return 1;
+  for (auto& e : p->rows_copied) if (create(e)) return 1;
+  ctx->pipeline = std::move(p);
+  *host_bytes = ram;
+  *device_bytes = gpu;
+  return 0;
+}
+
+extern "C" int fastembedr_umap_pairs_acquire(
+    void* raw, int slot, int** ends, std::uint64_t** words) {
+  auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
+  if (!ctx || !ctx->pipeline || slot < 0 || slot > 1 || !ends || !words)
+    return 1;
+  auto& p = *ctx->pipeline;
+  if (check_cuda(cudaEventSynchronize(p.copied[slot]), "UMAP slot reuse"))
+    return 1;
+  const int cells = (ctx->vertices - 1) / 65536 + 1;
+  *words = p.host + slot * p.stride + (cells + 1) / 2;
+  *ends = reinterpret_cast<int*>(*words) - cells;
+  return 0;
+}
+
 extern "C" int fastembedr_umap_pairs_decode(
     void* raw, int tile, int size, int records, const int* ends,
     const std::uint64_t* words) {
@@ -7011,16 +7106,43 @@ extern "C" int fastembedr_umap_pairs_decode(
     set_embedding_error("Invalid CUDA reciprocal tile");
     return 1;
   }
-  if (check_cuda(cudaMemcpy(s.ends, ends, 4ull * cells,
-        cudaMemcpyHostToDevice), "CUDA pair boundaries") ||
-      check_cuda(cudaMemcpy(s.values[1], words, 8ull * records,
-        cudaMemcpyHostToDevice), "CUDA pair records")) return 1;
-  umap_pair_expand<<<(records + 255) / 256, 256>>>(s.values[1],
-    s.ends, cells, tile, records, s.keys[0], s.values[0]);
+  auto* input = s.values[1];
+  auto* boundaries = s.ends;
+  cudaEvent_t consumed = nullptr;
+  if (ctx->pipeline) {
+    auto& p = *ctx->pipeline;
+    const auto* first = p.host + (cells + 1) / 2;
+    const int slot = words == first ? 0 : 1;
+    if (words != first + slot * p.stride ||
+        ends != reinterpret_cast<const int*>(words) - cells) {
+      set_embedding_error("Unexpected CUDA pair upload slot");
+      return 1;
+    }
+    input = p.device + slot * p.stride + (cells + 1) / 2;
+    boundaries = reinterpret_cast<int*>(input) - cells;
+    const auto stream = p.transfer.get();
+    const auto copied = p.copied[slot];
+    consumed = p.consumed[slot];
+    if (check_cuda(cudaStreamWaitEvent(stream, consumed, 0),
+          "UMAP wait for expansion") ||
+        check_cuda(cudaMemcpyAsync(boundaries, ends,
+          4ull * cells + 8ull * records, cudaMemcpyHostToDevice, stream),
+          "UMAP tile upload") ||
+        check_cuda(cudaEventRecord(copied, stream), "UMAP tile copied") ||
+        check_cuda(cudaStreamWaitEvent(nullptr, copied, 0),
+          "UMAP wait for tile")) return 1;
+  } else if (check_cuda(cudaMemcpy(boundaries, ends, 4ull * cells,
+               cudaMemcpyHostToDevice), "CUDA pair boundaries") ||
+             check_cuda(cudaMemcpy(input, words, 8ull * records,
+               cudaMemcpyHostToDevice), "CUDA pair records")) return 1;
+  umap_pair_expand<<<(records + 255) / 256, 256>>>(input,
+    boundaries, cells, tile, records, s.keys[0], s.values[0]);
   cub::DoubleBuffer<UmapPairTile::Key> keys(s.keys[0], s.keys[1]);
   cub::DoubleBuffer<UmapPairTile::Value> values(s.values[0], s.values[1]);
   auto scratch = s.scratch;
   if (check_cuda(cudaGetLastError(), "CUDA pair expansion") ||
+      (consumed && check_cuda(cudaEventRecord(consumed, nullptr),
+        "UMAP tile consumed")) ||
       check_cuda(cub::DeviceRadixSort::SortPairs(s.storage, scratch, keys,
         values, size, 0, 16), "CUDA stable pair sort")) return 1;
   s.size = size;
@@ -7045,6 +7167,7 @@ extern "C" int fastembedr_umap_pairs_slice(
 extern "C" void fastembedr_massive_umap_cuda_destroy(void* raw) {
   auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
   if (ctx == nullptr) return;
+  ctx->pipeline.reset();
   if (ctx->layout != nullptr) cudaFree(ctx->layout);
   if (ctx->heads != nullptr) cudaFree(ctx->heads);
   if (ctx->tails != nullptr) cudaFree(ctx->tails);
@@ -7328,8 +7451,10 @@ extern "C" int fastembedr_massive_umap_cuda_step_csr(
     d_weights = reinterpret_cast<float*>(
       ctx->graph_cache + ctx->cache_capacity) + first_edge;
   }
-  if (check_cuda(cudaMemcpy(ends, row_ends, row_bytes, cudaMemcpyHostToDevice),
-        "CUDA UMAP CSR row ends") ||
+  const bool replay = ctx->pipeline && !upload && rows <= kUmapPairPageRows;
+  if ((replay ? ctx->pipeline->send_rows(ends, row_ends, row_bytes) :
+        check_cuda(cudaMemcpy(ends, row_ends, row_bytes,
+          cudaMemcpyHostToDevice), "CUDA UMAP CSR row ends")) ||
       (upload && (check_cuda(cudaMemcpy(d_tails, tails, edge_bytes,
         cudaMemcpyHostToDevice), "CUDA UMAP CSR targets") ||
       check_cuda(cudaMemcpy(d_weights, weights, edge_bytes,
@@ -7342,7 +7467,7 @@ extern "C" int fastembedr_massive_umap_cuda_step_csr(
   return check_cuda(cudaGetLastError(), "CUDA UMAP CSR head expansion") ||
     massive_umap_cuda_launch<true>(ctx, ctx->heads, d_tails, d_weights,
       nullptr, edges, epoch, min_weight) ||
-    check_cuda(cudaDeviceSynchronize(), "CUDA UMAP CSR step");
+    (!replay && check_cuda(cudaDeviceSynchronize(), "CUDA UMAP CSR step"));
 }
 
 extern "C" int fastembedr_massive_umap_cuda_finish_epoch(void* raw) {

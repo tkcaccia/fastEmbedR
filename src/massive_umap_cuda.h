@@ -77,6 +77,13 @@ extern "C" int fastembedr_massive_umap_cuda_step_csr(
 extern "C" int fastembedr_umap_pairs_begin(
     void* raw, int capacity, std::uint64_t edges, double memory_limit,
     double host_room, std::size_t* bytes);
+constexpr int kUmapPairRowPages = 16;
+constexpr int kUmapPairPageRows = 8192;
+extern "C" int fastembedr_umap_pairs_pipeline(
+    void* raw, double host_room, double device_room,
+    std::size_t* host_bytes, std::size_t* device_bytes);
+extern "C" int fastembedr_umap_pairs_acquire(
+    void* raw, int slot, int** ends, std::uint64_t** words);
 extern "C" int fastembedr_umap_pairs_decode(
     void* raw, int tile, int size, int records, const int* ends,
     const std::uint64_t* words);

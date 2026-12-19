@@ -620,7 +620,7 @@ all: \$(SHLIB)
 CUDA_NVCCFLAGS = -std=c++17 -x cu --extended-lambda --expt-relaxed-constexpr -DNDEBUG -Xcompiler -fPIC $cuda_host_flags $cuda_cpp_flags $cuda_include_flags$cuda_arch_flags $cuda_extra_flags
 
 embedding_cuda_bridge.o massive_matrix.o: massive_umap_cuda.h
-massive_matrix.o: umap_pair_reader.h
+massive_matrix.o: umap_pair_reader.h positioned_graph_file.h parallel_executor.h
 
 embedding_cuda_kernels.o: embedding_cuda_kernels.cpp massive_umap_cuda.h embedding_cuda_umap_3d.cuh \
   wide-csr-cuda-build.cuh wide-csr-cuda-diffusion.cuh wide-csr-cuda-tiled.cuh \

@@ -1,5 +1,12 @@
 # fastEmbedR 0.1
 
+* The single-GPU CUDA optimizer for file-backed fuzzy UMAP can now
+  prepare the next compressed graph tile while the GPU processes the
+  current one. It uses the configured CPU worker limit and reserves two
+  transfer buffers only when the RAM and VRAM budgets allow. The result
+  reports the worker count and buffer sizes. Graph order and epoch
+  schedules are unchanged. GPU activity can overlap host processing, so
+  use elapsed time to compare fits. Step timers include host waits.
 * File-backed 2D fuzzy UMAP on one CUDA GPU automatically shares one
   lossless paired graph between spectral initialization and optimization
   for eligible Euclidean KNN inputs. Existing matrix fits and saved KNN

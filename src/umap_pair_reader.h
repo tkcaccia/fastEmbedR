@@ -63,6 +63,10 @@ class Reader {
   Count packed_end = 0;
 #ifdef FASTEMBEDR_HAS_CUDA
   std::vector<int> gpu_ends;
+  std::unique_ptr<PositionedGraphFile> positioned;
+  std::unique_ptr<ParallelExecutor> gather;
+  int slot = 0;
+  bool pinned = false;
   Count gpu_first = 0, gpu_last = 0, gpu_bytes = 0, gpu_edges = 0;
 #endif
   std::unique_ptr<Count[]> staged;
@@ -327,17 +331,93 @@ class Reader {
     return process_room(std::max(0., budget - reserve), limit_bytes);
   }
 
-  Count retain_cuda(double budget, double limit_bytes) {
+  Count retain_cuda(double budget, double limit_bytes,
+                    const std::string& path, int workers, bool pipeline) {
     hits = decoded = 0;
     const auto room = cache_room(budget, limit_bytes);
-    gpu_ends.resize(tiles);
-    const auto count = std::min<Count>(room / 8, arcs / 2);
+    pinned = pipeline;
+    if (!pinned) gpu_ends.resize(tiles);
+    positioned = std::make_unique<PositionedGraphFile>(path, 4 * arcs);
+    // Only the replay gather is parallel here. The CPU validation
+    // reader and its checked single-tile workspace remain independent.
+    const auto threads = std::min<Count>({static_cast<Count>(workers),
+      32, 1 + ordered.size() / 262144, 1 + Count(room) / (1 << 20)});
+    gather = std::make_unique<ParallelExecutor>(threads);
+    extra_bytes = (gather->max_threads() - 1) * (1u << 20);
+    const auto count = std::min<Count>((room - extra_bytes) / 8, arcs / 2);
     if (count) load_pairs(count);
-    return 8 * count;
+    return 8 * count + extra_bytes;
   }
+  int gather_workers() const { return gather->max_threads(); }
   Count cuda_bytes() const { return gpu_bytes; }
   Count cuda_edges() const { return gpu_edges; }
 
+ private:
+  // Different lanes own disjoint output spans. Only the owner of an
+  // incoming cell may update that earlier row's read-ahead window.
+  void gather_records(Count lo, Count p, Count k, Count* out) {
+    if (p < packed_end) {
+      const Count hit = std::min(k, packed_end - p);
+      std::memcpy(out, packed.get() + p, 8 * hit);
+      p += hit;
+      out += hit;
+      k -= hit;
+    }
+    if (!k) return;
+    if (!lines || lo == tiles || k >= ahead) {
+      positioned->read_at(8 * p, 8 * k, out);
+      return;
+    }
+    auto* line = lines.get() + lo * ahead;
+    if (p < first[lo] || p + k > last[lo]) {
+      const auto end = index->starts[(lo + 1) * (2 * tiles - lo) / 2];
+      const auto take = std::min(end - p, ahead);
+      check(take >= k);
+      positioned->read_at(8 * p, 8 * take, line);
+      first[lo] = p;
+      last[lo] = p + take;
+    }
+    std::memcpy(out, line + (p - first[lo]), 8 * k);
+  }
+
+  Count gather_tile(Count t, int* ends, Count* words) {
+    const auto& starts = index->starts;
+    const auto cell = [&](Count lo) {
+      return lo * (2 * tiles - lo + 1) / 2 + t - lo;
+    };
+    Count incoming = 0;
+    for (Count lo = 0; lo < t; ++lo) {
+      const auto i = cell(lo);
+      incoming += starts[i + 1] - starts[i];
+      check(incoming <= ordered.size());
+      ends[lo] = static_cast<int>(incoming);
+    }
+    const auto row = cell(t);
+    const auto upper = starts[row];
+    const auto used = incoming + starts[row + tiles - t] - upper;
+    check(used <= ordered.size());
+    for (Count i = t; i < tiles; ++i)
+      ends[i] = static_cast<int>(incoming + starts[row + i - t + 1] - upper);
+    // Assign whole earlier cells by their starting position. Split
+    // the large contiguous upper strip directly by record count.
+    auto copy = [&](Count begin, Count end, int) {
+      auto lo = Count(std::upper_bound(ends, ends + t, begin) - ends);
+      for (; lo < t; ++lo) {
+        const Count dest = lo ? ends[lo - 1] : 0;
+        if (dest >= end) break;
+        if (dest >= begin && dest < static_cast<Count>(ends[lo]))
+          gather_records(lo, starts[cell(lo)], ends[lo] - dest, words + dest);
+      }
+      const auto start = std::max(begin, incoming);
+      if (start < end)
+        gather_records(tiles, upper + start - incoming, end - start,
+                       words + start);
+    };
+    gather->run(used, gather->max_threads(), copy);
+    return used;
+  }
+
+ public:
   // The CPU has validated every arc. Replay immutable triangular cells
   // in order. Keep the sorted tile on device over consecutive batches.
   void cuda_batch(void* ctx, Count pos, int count) {
@@ -350,41 +430,16 @@ class Reader {
         check(t < tiles);
         gpu_first = base[t];
         gpu_last = base[t + 1];
-        origin = limit = 0;  // reuse the CPU tile as a transfer buffer
-        Count used = 0;
-        const auto copy = [&](Count lo, Count p, Count stop) {
-          check(stop - p <= ordered.size() - used);
-          if (p < packed_end) {
-            const auto k = std::min(stop, packed_end) - p;
-            std::memcpy(ordered.data() + used, packed.get() + p, 8 * k);
-            used += k;
-            p += k;
-          }
-          if (p < stop) {
-            const auto k = stop - p;
-            if (lines && k < ahead)
-              std::memcpy(ordered.data() + used, block(lo, p, k), 8 * k);
-            else
-              payload.read_into(8 * p, 8 * k, ordered.data() + used);
-            used += k;
-          }
-        };
-        for (Count lo = 0; lo < t; ++lo) {
-          const auto cell = lo * (2 * tiles - lo + 1) / 2 + t - lo;
-          copy(lo, index->starts[cell], index->starts[cell + 1]);
-          gpu_ends[lo] = static_cast<int>(used);
-        }
-        // The complete upper strip is contiguous on both RAM and SSD.
-        const auto row = t * (2 * tiles - t + 1) / 2;
-        const auto begin = index->starts[row];
-        const auto previous = used;
-        copy(t, begin, index->starts[row + tiles - t]);
-        for (Count i = t; i < tiles; ++i)
-          gpu_ends[i] = static_cast<int>(previous +
-            (index->starts[row + i - t + 1] - begin));
-        if (fastembedr_umap_pairs_decode(ctx, t, gpu_last - gpu_first,
-              used, gpu_ends.data(), ordered.data()))
+        origin = limit = 0;
+        int* ends = gpu_ends.data();
+        Count* words = ordered.data();
+        if (pinned && fastembedr_umap_pairs_acquire(ctx, slot, &ends, &words))
           throw std::runtime_error(fastembedr_cuda_embedding_last_error());
+        const auto used = gather_tile(t, ends, words);
+        if (fastembedr_umap_pairs_decode(ctx, t, gpu_last - gpu_first,
+              used, ends, words))
+          throw std::runtime_error(fastembedr_cuda_embedding_last_error());
+        slot ^= 1;
         gpu_bytes += 8 * used + 4 * tiles;
       }
       const auto take = std::min<Count>(count - dest, gpu_last - pos);

@@ -9,6 +9,8 @@
 #include <unistd.h>
 #endif
 #include "../src/embedding_cuda_kernels.cpp"
+#include "../src/parallel_executor.h"
+#include "../src/positioned_graph_file.h"
 namespace Rcpp {
 inline void checkUserInterrupt() {}
 }
@@ -49,7 +51,6 @@ int main(int argc, char** argv) {
   const U64 arcs = U64(packed.f.seekg(0, std::ios::end).tellg()) / 4;
   umap_pairs::Reader cpu(n, arcs, stem + "offsets.u64", packed, dir, 2e9);
   umap_pairs::Reader gpu(n, arcs, stem + "offsets.u64", packed, dir, 2e9);
-  gpu.retain_cuda(340e6, 1.5e9);
   constexpr int batch = 513737;
   using Ctx = MassiveUmapCudaContext;
   auto* ctx = static_cast<Ctx*>(fastembedr_massive_umap_cuda_create(
@@ -62,6 +63,17 @@ int main(int argc, char** argv) {
         100e6, 0, &bytes) || bytes) return 4;
   if (fastembedr_umap_pairs_begin(ctx, gpu.cuda_capacity(), arcs,
         520e6, 0, &bytes) || !bytes) return 5;
+  std::size_t host = 0, device = 0;
+  const double room = 900e6 - bytes - 8. * n - 16. * batch;
+  if (fastembedr_umap_pairs_pipeline(ctx, 1, room, &host, &device)
+      || host || device) return 8;
+  if (fastembedr_umap_pairs_pipeline(ctx, 340e6, 1, &host, &device)
+      || host || device) return 9;
+  if (fastembedr_umap_pairs_pipeline(ctx, 340e6, room, &host, &device)
+      || !host || host > 340e6 || !device || device > room) return 10;
+  gpu.retain_cuda(340e6, 1.5e9, stem + "pairs.u64", 4, true);
+  if (gpu.gather_workers() > 4 || gpu.gather_workers() < 1) return 11;
+  if (arcs > 10000000 && gpu.gather_workers() == 1) return 12;
   std::vector<unsigned> a(batch), b(batch), out(batch);
   for (U64 first = 0; first < arcs; first += batch) {
     const int take = std::min<U64>(batch, arcs - first);
