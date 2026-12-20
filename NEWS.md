@@ -10,6 +10,11 @@
   reports the worker count and buffer sizes. Graph order and epoch
   schedules are unchanged. GPU activity can overlap host processing, so
   use elapsed time to compare fits. Step timers include host waits.
+* The single-GPU, file-backed CUDA UMAP optimizer now limits
+  simultaneous updates from highly connected rows in its signed 32-bit
+  CSR path. Within each batch, rows with at least 256 maximum-weight
+  edges use one warp of 32 threads. The order of updates changes. Edge
+  weights, sampling periods and the number of epochs stay the same.
 * File-backed 2D fuzzy UMAP on one CUDA GPU automatically shares one
   lossless paired graph between spectral initialization and optimization
   for eligible Euclidean KNN inputs. Existing matrix fits and saved KNN

@@ -41,3 +41,48 @@ test_that("CUDA UMAP never replaces an invalid coordinate with zero", {
         }
     }
 })
+
+test_that("CUDA handles long CSR rows without losing attraction pairs", {
+    skip_if_not(embedding_cuda_available_cpp())
+    old <- options(fastEmbedR.cuda_umap_csr_device_cache = TRUE)
+    on.exit(options(old), add = TRUE)
+    root <- tempfile("umap-hubs-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE), add = TRUE)
+    files <- file.path(root, c("row", "id", "weight", "xy"))
+    fit <- function(d, dims, batch, step) {
+        n <- d + 4L
+        init <- matrix(0, n, dims)
+        init[2, dims] <- 0.1
+        init[n - 1L, dims] <- -0.25
+        ends <- c(0L, 0L, rep(d + 2L, n - 1L))
+        writeBin(as.integer(rbind(ends, 0L)), files[1L], size = 4L)
+        writeBin(3:n, files[2L], size = 4L)
+        writeBin(c(rep(1, d), 0.5, 0.25), files[3L], size = 4L)
+        writeBin(as.numeric(t(init)), files[4L], size = 4L)
+        out <- tempfile(tmpdir = root)
+        run <- massive_umap_optimize_cuda_cpp(
+            files[1], files[2], files[3], n, files[4], "f32", out,
+            3L, 0L, step, 0.1, 1, 42L, min(64L, batch), batch,
+            512 * 1024^2, dimensions = dims, cache_graph = TRUE,
+            device_memory_limit = 512 * 1024^2)
+        expect_identical(run$graph_feeder, "cached_csr_device")
+        expect_equal(run$edge_visits, 3 * (d + 1))
+        vals <- readBin(out, numeric(), n * dims, size = 4L)
+        stopifnot(length(vals) == n * dims, all(is.finite(vals)))
+        y <- matrix(vals, n, dims, byrow = TRUE)
+        expect_true(all(y[seq_len(d) + 2L, dims] != 0))
+        expect_true(all(y[c(1L, n), ] == 0))
+        expect_true(y[n - 1L, dims] != init[n - 1L, dims])
+        expect_true(all(y[, -dims] == 0))
+        expect_lt(abs(sum(y) - sum(init)), 1e-3)
+        expect_lt(max(abs(y)), 16)
+    }
+    for (dims in 2:3) {
+        fit(255L, dims, 8192L, 0.001)
+        fit(256L, dims, 8192L, 1)
+        fit(257L, dims, 8192L, 1)
+        fit(4097L, dims, 1024L, 0.0001)
+        fit(4097L, dims, 1024L, 1)
+    }
+})

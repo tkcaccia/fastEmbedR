@@ -39,6 +39,7 @@
 #ifndef CCCL_IGNORE_DEPRECATED_STREAM_REF_HEADER
 #define CCCL_IGNORE_DEPRECATED_STREAM_REF_HEADER
 #endif
+#include <cuda/atomic>
 #include <cub/cub.cuh>
 #include <cub/version.cuh>
 #include <thrust/iterator/counting_iterator.h>
@@ -2932,20 +2933,18 @@ negative_samples_this_epoch_umap_schedule(float period,
   return samples > 0 ? samples : 0;
 }
 
-template <bool csr = false>
-__global__ void embed_epoch_coo_atomic_kernel(float* layout,
-                                             const int* heads,
-                                             const int* tails,
-                                             const float* weights,
-                                             const float* epochs_per_sample,
-                                             EmbedParams p,
-                                             unsigned int epoch,
-                                             int n_edges_capacity,
-                                             float min_weight = 0.0f) {
-  const int gid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-  if (gid >= n_edges_capacity) return;
+// Read the same coordinates that other threads update with atomicAdd.
+// The stochastic optimizer does not require an ordering across axes.
+__device__ __forceinline__ float umap_position(float* value) {
+  cuda::atomic_ref<float, cuda::thread_scope_device> x(*value);
+  return x.load(cuda::memory_order_relaxed);
+}
 
-  const int head = heads[gid];
+template <bool csr>
+__device__ __forceinline__ void umap_edge_2d(
+    float* layout, int head, int gid, const int* tails,
+    const float* weights, const float* epochs_per_sample,
+    EmbedParams p, unsigned int epoch, float min_weight) {
   int tail = tails[gid];
   if constexpr (csr) {
     if (tail <= 0) return;
@@ -2975,10 +2974,10 @@ __global__ void embed_epoch_coo_atomic_kernel(float* layout,
   for (int sample = 0; sample < positive_samples; ++sample) {
     const std::size_t head_base = static_cast<std::size_t>(head) * 2u;
     const std::size_t tail_base = static_cast<std::size_t>(tail) * 2u;
-    const float head_x = layout[head_base];
-    const float head_y = layout[head_base + 1u];
-    const float tail_x = layout[tail_base];
-    const float tail_y = layout[tail_base + 1u];
+    const float head_x = umap_position(layout + head_base);
+    const float head_y = umap_position(layout + head_base + 1u);
+    const float tail_x = umap_position(layout + tail_base);
+    const float tail_y = umap_position(layout + tail_base + 1u);
     const float dx = head_x - tail_x;
     const float dy = head_y - tail_y;
     const float d2 = fmaxf(eps, dx * dx + dy * dy);
@@ -3005,10 +3004,10 @@ __global__ void embed_epoch_coo_atomic_kernel(float* layout,
 
     const std::size_t head_base = static_cast<std::size_t>(head) * 2u;
     const std::size_t neg_base = static_cast<std::size_t>(neg) * 2u;
-    const float head_x = layout[head_base];
-    const float head_y = layout[head_base + 1u];
-    const float neg_x = layout[neg_base];
-    const float neg_y = layout[neg_base + 1u];
+    const float head_x = umap_position(layout + head_base);
+    const float head_y = umap_position(layout + head_base + 1u);
+    const float neg_x = umap_position(layout + neg_base);
+    const float neg_y = umap_position(layout + neg_base + 1u);
     const float ndx = head_x - neg_x;
     const float ndy = head_y - neg_y;
     const float nd2 = fmaxf(eps, ndx * ndx + ndy * ndy);
@@ -3016,6 +3015,23 @@ __global__ void embed_epoch_coo_atomic_kernel(float* layout,
     atomicAdd(layout + head_base, clip4(rcoeff * ndx) * alpha);
     atomicAdd(layout + head_base + 1u, clip4(rcoeff * ndy) * alpha);
   }
+}
+
+template <bool csr = false>
+__global__ void embed_epoch_coo_atomic_kernel(float* layout,
+                                             const int* heads,
+                                             const int* tails,
+                                             const float* weights,
+                                             const float* epochs_per_sample,
+                                             EmbedParams p,
+                                             unsigned int epoch,
+                                             int n_edges_capacity,
+                                             float min_weight = 0.0f) {
+  const int gid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (gid >= n_edges_capacity) return;
+
+  umap_edge_2d<csr>(layout, heads[gid], gid, tails, weights,
+    epochs_per_sample, p, epoch, min_weight);
 }
 
 static __device__ __forceinline__ void add_umap_delta(
@@ -7408,17 +7424,52 @@ extern "C" int fastembedr_massive_umap_cuda_step(
   return 0;
 }
 
+// Rows with a block of full-weight edges are active in every epoch.
+// Process those rows in small groups during expansion. Mark the consumed
+// slots in the private head buffer, leaving graph IDs and weights intact.
+__device__ __forceinline__ bool umap_dense_row(
+    const float* weights, int begin, int end, int lane, float maximum) {
+  const auto width = static_cast<int>(blockDim.x);
+  if (end - begin < width) return false;
+  int strong = 0;
+  for (auto j = static_cast<unsigned>(begin) + lane;
+       j < static_cast<unsigned>(end); j += warpSize)
+    strong += weights[j] >= maximum;
+  for (int d = warpSize / 2; d; d /= 2)
+    strong += __shfl_down_sync(0xffffffffu, strong, d);
+  return __shfl_sync(0xffffffffu, strong, 0) >= width;
+}
+
 template <typename Index, typename Row>
 __global__ void massive_umap_expand_csr_heads(Index* heads,
-    const int* ends, Row first, int rows) {
+    const int* ends, Row first, int rows, float* layout = nullptr,
+    const int* tails = nullptr, const float* weights = nullptr,
+    int dimensions = 2, EmbedParams p = {}, unsigned int epoch = 0,
+    float min_weight = 0.0f) {
   constexpr int lanes = 32;
   const int lane = threadIdx.x % lanes;
   const auto row = blockIdx.x * (blockDim.x / lanes) + threadIdx.x / lanes;
   if (row >= static_cast<unsigned int>(rows)) return;
   const auto begin = static_cast<std::size_t>(row == 0 ? 0 : ends[row - 1]);
   const auto end = static_cast<std::size_t>(ends[row]);
+  const auto head = static_cast<Index>(first + row);
+  if constexpr (std::is_signed_v<Index>) {
+    if (umap_dense_row(weights, begin, end, lane, p.max_weight)) {
+      for (auto i = begin + lane; i < end; i += lanes) heads[i] = -1;
+      for (auto i = begin + lane; i < end; i += lanes) {
+        if (dimensions == 2) {
+          umap_edge_2d<true>(layout, head, i, tails, weights, nullptr,
+            p, epoch, min_weight);
+        } else {
+          umap_edge_3d<true>(layout, head, i, tails, weights, nullptr,
+            p, epoch, min_weight);
+        }
+      }
+      return;
+    }
+  }
   for (auto edge = begin + lane; edge < end; edge += lanes)
-    heads[edge] = static_cast<Index>(first + row);
+    heads[edge] = head;
 }
 
 extern "C" int fastembedr_massive_umap_cuda_step_csr(
@@ -7468,7 +7519,8 @@ extern "C" int fastembedr_massive_umap_cuda_step_csr(
   constexpr int threads = 256;
   constexpr int rows_per_block = threads / 32;
   massive_umap_expand_csr_heads<<<(rows - 1) / rows_per_block + 1, threads>>>(
-    ctx->heads, ends, first, rows);
+    ctx->heads, ends, first, rows, ctx->layout, d_tails, d_weights,
+    ctx->dimensions, ctx->params, epoch, min_weight);
   return check_cuda(cudaGetLastError(), "CUDA UMAP CSR head expansion") ||
     massive_umap_cuda_launch<true>(ctx, ctx->heads, d_tails, d_weights,
       nullptr, edges, epoch, min_weight) ||

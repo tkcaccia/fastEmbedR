@@ -243,14 +243,11 @@ __global__ void umap_sanitize_layout_3d_kernel(
   }
 }
 
-template <bool csr = false>
-__global__ void embed_epoch_coo_atomic_3d_kernel(
-    float* layout, const int* heads, const int* tails,
+template <bool csr>
+__device__ __forceinline__ void umap_edge_3d(
+    float* layout, int head, int id, const int* tails,
     const float* weights, const float* periods,
-    EmbedParams p, unsigned int epoch, int edges, float min_weight = 0.0f) {
-  const int id = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-  if (id >= edges) return;
-  const int head = heads[id];
+    EmbedParams p, unsigned int epoch, float min_weight) {
   int tail = tails[id];
   if constexpr (csr) {
     if (tail <= 0) return;
@@ -281,8 +278,8 @@ __global__ void embed_epoch_coo_atomic_3d_kernel(
     float diff[3];
     float distance = 0.0f;
     for (int axis = 0; axis < 3; ++axis) {
-      diff[axis] = layout[head_base + axis] -
-        layout[tail_base + axis];
+      diff[axis] = umap_position(layout + head_base + axis) -
+        umap_position(layout + tail_base + axis);
       distance += diff[axis] * diff[axis];
     }
     const float coeff = attractive_coeff(
@@ -307,8 +304,8 @@ __global__ void embed_epoch_coo_atomic_3d_kernel(
     float diff[3];
     float distance = 0.0f;
     for (int axis = 0; axis < 3; ++axis) {
-      diff[axis] = layout[head_base + axis] -
-        layout[neg_base + axis];
+      diff[axis] = umap_position(layout + head_base + axis) -
+        umap_position(layout + neg_base + axis);
       distance += diff[axis] * diff[axis];
     }
     const float coeff = repulsive_coeff(fmaxf(eps, distance), p);
@@ -317,4 +314,15 @@ __global__ void embed_epoch_coo_atomic_3d_kernel(
         clip4(coeff * diff[axis]) * alpha);
     }
   }
+}
+
+template <bool csr = false>
+__global__ void embed_epoch_coo_atomic_3d_kernel(
+    float* layout, const int* heads, const int* tails,
+    const float* weights, const float* periods,
+    EmbedParams p, unsigned int epoch, int edges, float min_weight = 0.0f) {
+  const int id = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (id >= edges) return;
+  umap_edge_3d<csr>(layout, heads[id], id, tails, weights,
+    periods, p, epoch, min_weight);
 }
