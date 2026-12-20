@@ -5,8 +5,12 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
-#ifdef __linux__
+#if defined(__APPLE__) || defined(__linux__)
+#include <sys/mman.h>
 #include <unistd.h>
+#endif
+#ifdef __APPLE__
+#include <mach/mach.h>
 #endif
 #include "../src/embedding_cuda_kernels.cpp"
 #include "../src/parallel_executor.h"

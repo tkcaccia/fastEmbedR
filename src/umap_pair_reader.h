@@ -28,18 +28,51 @@ inline double replay_room(double spare, double limit, double live) {
   return std::max(0., std::min(spare, limit - live - reserve));
 }
 
-inline double process_room(double spare, double limit) {
-  if (limit <= 0) return spare;
-#ifdef __linux__
+inline double live_bytes() {
+#ifdef __APPLE__
+  task_vm_info_data_t info{};
+  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO,
+      reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS ||
+      count < TASK_VM_INFO_REV1_COUNT)
+    throw std::runtime_error("Cannot measure UMAP process memory.");
+  return std::max(info.resident_size, info.phys_footprint);
+#elif defined(__linux__)
   std::ifstream statm("/proc/self/statm");
   Count total = 0, rss = 0;
   const auto page = sysconf(_SC_PAGESIZE);
   if (page > 0 && (statm >> total >> rss) && rss)
-    return replay_room(spare, limit, static_cast<double>(rss) * page);
+    return static_cast<double>(rss) * page;
 #endif
-  // Keep the packed reader without optional expansion on unknown usage.
   return 0;
 }
+
+inline double process_room(double spare, double limit) {
+  if (limit <= 0) return spare;
+  const auto live = live_bytes();
+  return live ? replay_room(spare, limit, live) : 0;
+}
+
+// Both CPU stages already reserve 128 MiB. Allow 64 MiB of that for R
+// and keep at least 64 MiB free for thread startup and transient buffers.
+inline double cpu_overhead(double live) {
+  return std::max(0., live - 64. * 1024 * 1024);
+}
+
+// A heap allocator may retain a decoded interval after the spectral
+// reader is destroyed. Return those pages before optimization starts.
+struct IntervalRelease {
+  std::size_t bytes = 0;
+  void operator()(Word* p) const {
+#if defined(__APPLE__) || defined(__linux__)
+    if (bytes) {
+      munmap(p, bytes);
+      return;
+    }
+#endif
+    delete[] p;
+  }
+};
 
 class Reader {
   static constexpr Count window = 8u << 20;
@@ -58,7 +91,7 @@ class Reader {
   // when copying to a consumer or retaining the decoded tile.
   std::vector<Count> ordered;
   Count origin = 0, limit = 0, tail = 0, saved = 0, cache_stop = 0;
-  std::unique_ptr<Word[]> cache;
+  std::unique_ptr<Word[], IntervalRelease> cache;
   std::shared_ptr<Count[]> packed;
   Count packed_end = 0;
 #ifdef FASTEMBEDR_HAS_CUDA
@@ -495,7 +528,16 @@ class Reader {
     const Count keep = static_cast<Count>(
       std::min<double>(end - begin, budget / 8));
     check(keep <= std::numeric_limits<std::size_t>::max() / 8);
+#if defined(__APPLE__) || defined(__linux__)
+    const std::size_t bytes = 8 * keep;
+    void* address = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (address == MAP_FAILED) return 0;
+    cache.get_deleter().bytes = bytes;
+    cache.reset(static_cast<Word*>(address));
+#else
     cache.reset(new Word[2 * keep]);
+#endif
     tail = saved = begin;
     cache_stop = begin + keep;
     return 8 * keep;

@@ -5,8 +5,12 @@
 #include <cstring>
 #include <fstream>
 #include <future>
-#ifdef __linux__
+#if defined(__APPLE__) || defined(__linux__)
+#include <sys/mman.h>
 #include <unistd.h>
+#endif
+#ifdef __APPLE__
+#include <mach/mach.h>
 #endif
 #include <limits>
 #include <memory>
@@ -77,6 +81,8 @@ int main() {
   sparse_strips();
   using namespace umap_pairs;
   constexpr double mib = 1024. * 1024;
+  assert(cpu_overhead(32*mib) == 0);
+  assert(cpu_overhead(2048*mib) == 1984*mib);
   assert(replay_room(640*mib, 3072*mib, 2840*mib) == 40*mib);
   assert(replay_room(640*mib, 3072*mib, 3000*mib) == 0);
   assert(replay_room(640*mib, 3072*mib, 2200*mib) == 640*mib);
@@ -98,6 +104,16 @@ int main() {
   }
   directory.entries.push_back(pairs.entries.size());
   assert(2 * pairs.entries.size() == arcs);
+  // Fill, replay, then destroy an interval before the next stage.
+  for (int pass = 0; pass < 2; ++pass) {
+    Reader scan(n, arcs, "", pairs, directory, Reader::workspace(n, arcs));
+    assert(scan.retain_interval(0, arcs, 0) == 0);
+    assert(scan.retain_interval(0, arcs, 8 * width + 7) == 8 * width);
+    std::vector<Word> a(width), b(width), c(width), d(width);
+    scan.read(0, width, a.data(), b.data());
+    scan.read(0, width, c.data(), d.data());
+    assert(a == c && b == d && scan.replayed() == width);
+  }
   auto run = [&](int workers, Count room) {
     Reader reader(n, arcs, "", pairs, directory, Reader::workspace(n, arcs));
     const Count budget = (256u << 20) + room;

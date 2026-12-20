@@ -18,8 +18,10 @@ test_that("paired CPU fits keep both SGD and synchronized update order", {
     paired <- umap_pair_graph(x, file.path(root, "paired"), "256MB", 2L)
     out <- function() tempfile(tmpdir = root, fileext = ".f32")
     raw <- function(z) readBin(z$path, "raw", file.size(z$path))
+    # These comparisons can run in a large, shared testthat process.
+    # The small fixed-budget check runs separately in tests/umap-cpu-cap.R.
     init <- function(g, d) umap_init(g, output = out(), n_components = d,
-        n.cores = 2L, seed = 42L, memory_limit = "256MB", backend = "cpu")
+        n.cores = 2L, seed = 42L, backend = "cpu")
     for (d in 2:3) {
         ref <- init(csr, d)
         start <- init(paired, d)
@@ -27,7 +29,7 @@ test_that("paired CPU fits keep both SGD and synchronized update order", {
         expect_identical(raw(ref$layout), raw(start$layout))
         fit <- function(g, sync, resident = FALSE, mode = "memory")
             massive_umap_optimize(g, ref$layout, out(), n_epochs = 13L,
-                seed = 42L, chunk_rows = 19L, memory_limit = "256MB",
+                seed = 42L, chunk_rows = 19L, memory_limit = "available",
                 backend = "cpu", n.cores = if (sync) 3L else 1L,
                 cpu_update = if (sync) "synchronized" else "sgd",
                 resident_graph = resident, layout_storage = mode)
@@ -51,7 +53,7 @@ test_that("saved CPU neighbors select the pair reader automatically", {
     old <- options(fastEmbedR.cuda_umap_csr_device_cache = FALSE)
     on.exit(options(old), add = TRUE)
     fit <- umap(x, output = file.path(root, "out.f32"), backend = "cpu",
-        n.cores = 2L, memory_limit = "256MB", checkpoint = TRUE)
+        n.cores = 2L, memory_limit = "available", checkpoint = TRUE)
     expect_identical(fit$graph$storage, "reciprocal")
     expect_true(fit$initialization$resources$reciprocal_graph)
     expect_identical(fit$native_backend_used,

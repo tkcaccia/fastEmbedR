@@ -360,6 +360,9 @@ Rcpp::List pca_cuda_resident_project_cpp(
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
 #include <sys/mman.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #elif defined(_WIN32)
@@ -7508,6 +7511,13 @@ List massive_umap_optimize_cpp(std::string offsets_path,
   if (reciprocal && (!std::isfinite(memory_limit_bytes) ||
       memory_limit_bytes <= 0 || n_vertices > INT32_MAX))
     Rcpp::stop("Reciprocal CPU UMAP requires a bounded 32-bit graph.");
+  // File-backed optimization can inherit live memory from initialization.
+  // Charge it before admitting either a full pair cache or row windows.
+  const double inherited = reciprocal && !resident_graph ?
+    umap_pairs::cpu_overhead(umap_pairs::live_bytes()) : 0;
+  memory_limit_bytes -= inherited;
+  if (memory_limit_bytes <= 0)
+    Rcpp::stop("UMAP process already exceeds RAM budget.");
   const bool cache_pairs = reciprocal && !resident_graph &&
     cpu_update == "synchronized" && layout_storage == "memory" &&
     can_cache_cpu_pairs(offsets_path, whole_number(n_vertices, "n_vertices"),
@@ -7605,10 +7615,10 @@ List massive_umap_optimize_cpp(std::string offsets_path,
       built["resident_spectral_reformat_seconds"] = initial.reformat_seconds;
       built["resident_spectral_iterations"] =
         spectral ? kResidentSpectralIterations : 0;
-      built["estimated_peak_ram_bytes"] = static_cast<double>(std::max({
+      built["estimated_peak_ram_bytes"] = inherited + std::max({
         graph.preload_bytes(), graph.pack_bytes(), spectral_peak,
         graph.retained_bytes() + workspace
-      }));
+      });
       return built;
     };
     if (reciprocal) return fit(std::uint32_t{}, std::false_type{});
@@ -7626,7 +7636,10 @@ List massive_umap_optimize_cpp(std::string offsets_path,
   if (reciprocal) {
     CsrGraphSource graph(offsets_path, indices_path, weights_path,
       n_vertices, "stream", false, memory_limit_bytes);
-    return fit(graph, std::false_type{});
+    auto built = fit(graph, std::false_type{});
+    built["estimated_peak_ram_bytes"] = inherited +
+      Rcpp::as<double>(built["estimated_peak_ram_bytes"]);
+    return built;
   }
   return with_csr_source(offsets_path, indices_path, weights_path,
     n_vertices, "stream", fit);
@@ -10773,7 +10786,8 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
   // Reserve the same host headroom as CPU optimization before filling the
   // spectral cache. The basis estimate already includes 16 MiB of slack.
   const double runtime = paired && !use_metal && !use_cuda ?
-    kResidentUmapReserve - 16. * 1024 * 1024 : 0;
+    kResidentUmapReserve - 16. * 1024 * 1024 +
+      umap_pairs::cpu_overhead(umap_pairs::live_bytes()) : 0;
   double estimated = cpu_bytes + metal_bytes + cuda_host_bytes + source_bytes +
     runtime + (resident ? 8.0 * n * n_components : 0.0);
   const double device_limit = device_memory_limit == 0 ?
