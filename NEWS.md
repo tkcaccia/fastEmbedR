@@ -3,6 +3,11 @@
 * CUDA UMAP now reports invalid coordinates instead of replacing them
   with zeros. Inputs that overflow the optimizer's single-precision
   range are rejected. The finite coordinate bounds are unchanged.
+* Synchronized resident CPU UMAP on saved graphs now applies updates in
+  up to four phases per epoch. The order rotates and the movement limit
+  decreases with the learning rate. The fit reports the phase count.
+  File-backed CPU fits retain one synchronized update per epoch.
+
 * The single-GPU CUDA optimizer for file-backed fuzzy UMAP can now
   prepare the next compressed graph tile while the GPU processes the
   current one. It uses the configured CPU worker limit and reserves two

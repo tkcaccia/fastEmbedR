@@ -209,7 +209,17 @@ continues from the committed optimizer epoch.}
 
 \item{cpu_update}{\code{"sgd"} (default) uses ordered single-worker updates.
 \code{"synchronized"} enables deterministic multicore CPU updates for
-full-graph UMAP. Other modes and backends reject this choice.}
+full-graph UMAP. Other modes and backends reject this choice.
+For a resident graph, each epoch visits successive groups of 1,024-row
+blocks in a rotating order. The number of phases is the smaller of
+four and the number of blocks, recorded in
+\code{fit$resources$synchronized_phases}. Both directions of a pair use
+the same coordinates. With multiple phases, the Euclidean length of
+each point's update is bounded per phase by the smaller of four times
+the current learning rate and 16 divided by the phase count.
+A single phase limits each update to length 16. File-backed CPU fits
+use one phase even when the graph fits in cache. The two schedules can
+yield different coordinates with the same seed.}
 
 \item{ef_search}{CPU HNSW search effort for experimental massive landmark
 UMAP. Zero uses the faissR preset. A positive value requires CPU HNSW

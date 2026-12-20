@@ -48,8 +48,9 @@
 #'   CUDA device. The decoder uses fewer workers if RAM is limited.
 #'   CPU SGD uses one worker.
 #' @param cpu_update `"sgd"` (default) retains ordered in-place updates;
-#'   `"synchronized"` accumulates deterministic epoch updates on CPU.
-#'   The two optimizers have different update trajectories.
+#'   `"synchronized"` accumulates deterministic CPU updates. Resident graphs
+#'   use up to four phases per epoch, as described in [umap()].
+#'   File-backed graphs retain one update per epoch even when cached.
 #' @param layout_storage `"memory"` (default), `"mmap"` for a writable
 #'   mapping, or `"managed"` for explicit CUDA unified memory. Managed
 #'   storage may page between host and GPU and requires a supporting GPU.
@@ -351,7 +352,7 @@ massive_umap_resident_result <- function(result, built) {
         "resident_spectral_basis_columns", "resident_spectral_iterations",
         "resident_spectral_product_columns", "resident_spectral_workers",
         "resident_spectral_reformat_seconds", "synchronized_negative_force",
-        "synchronized_avx2_negative_batches")
+        "synchronized_avx2_negative_batches", "synchronized_phases")
     result$resources <- c(result$resources, built[fields])
     result
 }

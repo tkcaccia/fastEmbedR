@@ -6816,9 +6816,14 @@ std::vector<std::uint64_t> massive_umap_worker_offsets(
   return offsets;
 }
 
+// Process disjoint row stripes so both directions of each pair see the
+// same coordinates. Neither the stripe order nor the draw IDs depend on
+// worker count. Rotate the first stripe group to avoid a fixed last group.
+constexpr std::uint64_t kUmapStripeRows = 1024;
+
 template <typename Graph>
 std::pair<std::uint64_t, std::uint64_t>
-massive_umap_synchronized_epoch(Graph& graph,
+massive_umap_synchronized_phase(Graph& graph, int phase, int phases,
     const std::vector<Graph*>& readers, float* layout,
     std::atomic<std::int64_t>* delta, std::uint64_t elements,
     int dimensions, int chunk_rows, std::uint64_t max_edges,
@@ -6830,12 +6835,14 @@ massive_umap_synchronized_epoch(Graph& graph,
     , sync_avx2::Kernel kernel, std::uint64_t& avx_batches
 #endif
     ) {
-  parallel_rows(elements, workers,
-    [&](std::uint64_t begin, std::uint64_t end, int) {
-      for (auto i = begin; i < end; ++i) {
-        delta[i].store(0, std::memory_order_relaxed);
-      }
-    });
+  if (phase == 0) {
+    parallel_rows(elements, workers,
+      [&](std::uint64_t begin, std::uint64_t end, int) {
+        for (auto i = begin; i < end; ++i) {
+          delta[i].store(0, std::memory_order_relaxed);
+        }
+      });
+  }
   const double alpha = learning_rate * (1.0 -
     static_cast<double>(epoch) / n_epochs);
   const double threshold = static_cast<double>(max_weight) / n_epochs;
@@ -6876,7 +6883,7 @@ massive_umap_synchronized_epoch(Graph& graph,
 #endif
               );
           };
-          graph.visit_active(begin, end,
+          const auto visit =
             [&](std::uint64_t head, std::uint64_t tail, float weight,
                 std::uint64_t forward, std::uint64_t reverse) {
               const int negatives = due(weight);
@@ -6890,7 +6897,19 @@ massive_umap_synchronized_epoch(Graph& graph,
                 update(head, tail, negatives, forward);
                 update(tail, head, negatives, reverse);
               }
-            });
+            };
+          if (phases == 1) {
+            graph.visit_active(begin, end, visit);
+          } else {
+            const auto span = kUmapStripeRows * phases;
+            auto first = span * worker +
+              kUmapStripeRows * ((epoch % phases + phase) % phases);
+            for (; first < graph.vertices(); first += span * workers) {
+              const auto last = std::min(first + kUmapStripeRows,
+                graph.vertices());
+              graph.visit_active(first, last, visit);
+            }
+          }
           apply_batch();
           batch.publish(delta, dimensions);
 #ifdef FASTEMBEDR_UMAP_SYNC_AVX2_HOST
@@ -6931,9 +6950,14 @@ massive_umap_synchronized_epoch(Graph& graph,
           update[axis] = static_cast<double>(
             delta[base + axis].load(std::memory_order_relaxed)) / scale;
           squared_step += update[axis] * update[axis];
+          if (phase + 1 < phases)
+            delta[base + axis].store(0, std::memory_order_relaxed);
         }
+        // Shrink the total phase limit as the learning rate falls.
+        const double limit = phases == 1 ? 16.0 :
+          std::min(16.0 / phases, 4.0 * alpha);
         const double step = massive_umap_l2_coefficient(
-          1.0, squared_step, 16.0);
+          1.0, squared_step, limit);
         for (int axis = 0; axis < dimensions; ++axis)
           layout[base + axis] += static_cast<float>(step * update[axis]);
       }
@@ -7153,7 +7177,8 @@ List massive_umap_cpu_fit(Graph& graph, int row_bits,
     std::uint64_t initial_negative, int checkpoint_every,
     SEXP checkpoint_callback,
     const std::string& layout_storage, int n_threads,
-    const std::string& cpu_update, std::vector<float> resident = {}) {
+    const std::string& cpu_update, bool resident_graph,
+    std::vector<float> resident = {}) {
   const double n_vertices = static_cast<double>(graph.vertices());
   const auto elements = checked_product(graph.vertices(), dimensions);
   const auto bytes = checked_product(elements, 4);
@@ -7282,21 +7307,30 @@ List massive_umap_cpu_fit(Graph& graph, int row_bits,
     sync_avx2::select(curve.first, curve.second, dimensions,
                       graph.vertices()) : nullptr;
 #endif
+  // A file-backed fit may cache pairs opportunistically. Its numerical
+  // schedule must not depend on the cache admission decision.
+  const int phases = resident_graph ? static_cast<int>(
+    std::min<std::uint64_t>(4, (graph.vertices() - 1) / kUmapStripeRows + 1))
+    : 1;
   int next_percent = (static_cast<std::int64_t>(start_epoch) * 10 / n_epochs +
     1) * 10;
   for (int epoch = start_epoch; epoch < n_epochs; ++epoch) {
-    std::pair<std::uint64_t, std::uint64_t> counts;
+    std::pair<std::uint64_t, std::uint64_t> counts{};
     if (cpu_update == "synchronized") {
-      counts = massive_umap_synchronized_epoch(graph,
-        readers, layout, delta.get(), elements, dimensions, chunk_rows,
-        max_edges, n_threads, epoch, n_epochs,
-        negative_sample_rate, learning_rate, curve.first,
-        curve.second, repulsion_strength, seed, max_weight,
-        delta_scale, worker_offsets
+      for (int phase = 0; phase < phases; ++phase) {
+        const auto part = massive_umap_synchronized_phase(graph, phase, phases,
+          readers, layout, delta.get(), elements, dimensions, chunk_rows,
+          max_edges, n_threads, epoch, n_epochs,
+          negative_sample_rate, learning_rate, curve.first,
+          curve.second, repulsion_strength, seed, max_weight,
+          delta_scale, worker_offsets
 #ifdef FASTEMBEDR_UMAP_SYNC_AVX2_HOST
-        , vector_kernel, avx_batches
+          , vector_kernel, avx_batches
 #endif
-        );
+          );
+        counts.first += part.first;
+        counts.second += part.second;
+      }
     } else if constexpr (!reciprocal) {
       counts = massive_umap_ordered_tail(graph, layout,
         dimensions, chunk_rows, max_edges, epoch, epoch + 1,
@@ -7338,7 +7372,9 @@ List massive_umap_cpu_fit(Graph& graph, int row_bits,
     Rcpp::Named("n_edges") = static_cast<double>(graph.edges()),
     Rcpp::Named("optimizer_row_bits") = row_bits,
     Rcpp::Named("synchronized_clipping") =
-      cpu_update == "synchronized" ? "l2_interaction_and_epoch" : "",
+      cpu_update != "synchronized" ? "" :
+      phases > 1 ? "l2_interaction_and_tapered_phase" :
+        "l2_interaction_and_epoch",
     Rcpp::Named("resident_update_strategy") =
       reciprocal && std::fegetround() == FE_TONEAREST ?
         "paired_prefetch_fixed_point" : "direct_fixed_point",
@@ -7355,6 +7391,7 @@ List massive_umap_cpu_fit(Graph& graph, int row_bits,
     built["reciprocal_graph"] = true;
   }
   if constexpr (reciprocal) {
+    built["synchronized_phases"] = phases;
     built["synchronized_negative_force"] = avx_batches > 0 ? "avx2" : "scalar";
     built["synchronized_avx2_negative_batches"] =
       static_cast<double>(avx_batches);
@@ -7575,7 +7612,7 @@ List massive_umap_optimize_cpp(std::string offsets_path,
         learning_rate, min_dist, repulsion_strength, seed, chunk_rows,
         memory_limit_bytes, start_epoch, initial_positive, initial_negative,
         checkpoint_every, checkpoint_callback, layout_storage, n_threads,
-        cpu_update, std::move(initial.layout));
+        cpu_update, resident_graph, std::move(initial.layout));
       built["backend_used"] = "native_cpu_umap_resident_reciprocal";
       built["resident_pair_bytes"] = static_cast<double>(graph.pair_bytes());
       built["resident_graph_bytes"] =
@@ -7631,7 +7668,7 @@ List massive_umap_optimize_cpp(std::string offsets_path,
         negative_sample_rate, learning_rate, min_dist, repulsion_strength,
         seed, chunk_rows, memory_limit_bytes, start_epoch, initial_positive,
         initial_negative, checkpoint_every, checkpoint_callback,
-        layout_storage, n_threads, cpu_update);
+        layout_storage, n_threads, cpu_update, false);
   };
   if (reciprocal) {
     CsrGraphSource graph(offsets_path, indices_path, weights_path,

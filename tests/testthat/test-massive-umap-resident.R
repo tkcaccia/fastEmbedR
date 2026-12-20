@@ -31,7 +31,7 @@ resident_umap_fixture <- function(work, dims, n = 509L,
         input_dir = csr, n = n, prefix = prefix)
 }
 
-test_that("resident UMAP exactly reuses the synchronized CPU optimizer", {
+test_that("single-phase resident UMAP reproduces synchronized CPU updates", {
     root <- tempfile("resident-umap-")
     dir.create(root)
     on.exit(unlink(root, recursive = TRUE))
@@ -422,4 +422,118 @@ test_that("synchronized UMAP supports tiny positive graph weights", {
     expect_identical(streamed$updates, original$updates)
     expect_length(unique(unname(tools::md5sum(
         c(original$path, resident$path, streamed$path)))), 1L)
+})
+
+test_that("resident phase updates are reproducible across workers", {
+    root <- tempfile("resident-umap-phases-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    for (dims in 2:3) {
+        src <- resident_umap_fixture(file.path(root, dims), dims, n = 12403L)
+        fit <- function(cores, resident = TRUE) massive_umap_optimize(
+            src$graph, src$initial, tempfile(tmpdir = root, fileext = ".f32"),
+            n_epochs = 11L, seed = 27L, memory_limit = "512MB",
+            n.cores = cores, cpu_update = "synchronized",
+            resident_graph = resident)
+        control <- fit(2L, FALSE)
+        serial <- fit(1L)
+        parallel <- fit(3L)
+        expect_identical(parallel$resources$synchronized_phases, 4L)
+        expect_identical(parallel$parameters$synchronized_clipping,
+            "l2_interaction_and_tapered_phase")
+        expect_identical(control$parameters$synchronized_clipping,
+            "l2_interaction_and_epoch")
+        expect_identical(serial$updates, control$updates)
+        expect_identical(parallel$updates, control$updates)
+        expect_identical(unname(tools::md5sum(parallel$path)),
+            unname(tools::md5sum(serial$path)))
+        expect_false(identical(unname(tools::md5sum(control$path)),
+            unname(tools::md5sum(serial$path))))
+    }
+})
+
+test_that("rotating striped UMAP preserves the seeded draw schedule", {
+    root <- tempfile("resident-umap-rotate-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    for (dims in 2:3) {
+        src <- resident_umap_fixture(file.path(root, dims), dims, 4259L)
+        initial <- massive_read_rows(src$initial, 1L, src$n)
+        rotate <- function(x) {
+            x[, 1:2] <- cbind(x[, 2L], -x[, 1L])
+            x
+        }
+        fit <- function(x, seed) {
+            path <- tempfile(tmpdir = root, fileext = ".f32")
+            writeBin(as.vector(t(x)), path, size = 4L, endian = "little")
+            result <- massive_umap_optimize(src$graph,
+                massive_matrix(path, src$n, dims), paste0(path, ".fit.f32"),
+                n_epochs = 2L, n.cores = 2L, seed = seed,
+                cpu_update = "synchronized", resident_graph = TRUE,
+                memory_limit = "512MB")
+            # Only unit edges are due once. Each draws four negatives,
+            # including four self-draws at seed 27 and three at seed 42.
+            expect_equal(result$updates$positive_updates, 4256)
+            expect_equal(result$updates$negative_updates,
+                4256 * 4 - if (seed == 27L) 4 else 3)
+            massive_read_rows(result, 1L, src$n)
+        }
+        for (seed in c(27L, 42L)) {
+            layout <- fit(initial, seed)
+            expect_identical(fit(rotate(initial), seed), rotate(layout))
+            # Each active leaf has one due pair and moves in one phase only.
+            movement <- sqrt(rowSums((layout - initial)^2))
+            expect_equal(max(head(movement, -2L)), 2, tolerance = 1e-6)
+            expect_lte(max(movement), 8.00001)
+        }
+    }
+})
+
+test_that("resident phase limits decrease at each completed epoch", {
+    root <- tempfile("resident-umap-limits-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    for (dims in 2:3) {
+        src <- resident_umap_fixture(file.path(root, dims), dims, 4259L)
+        previous <- massive_read_rows(src$initial, 1L, src$n)
+        steps <- numeric()
+        snapshot <- function(epoch, path, positive, negative) {
+            y <- readBin(path, "double", src$n * dims, size = 4L,
+                endian = "little")
+            current <- matrix(y, ncol = dims, byrow = TRUE)
+            moved <- sqrt(rowSums((current - previous)^2))
+            # These leaves have no eligible chain edges. They can move
+            # only in the phase that visits their pair with the hub.
+            leaves <- seq.int(2L, src$n - 2L, 5L)
+            steps[epoch] <<- max(moved[leaves])
+            previous <<- current
+        }
+        g <- src$graph
+        fit <- massive_umap_optimize_cpp(g$offsets_path, g$indices_path,
+            g$weights_path, src$n, src$initial$path, "f32", dims,
+            tempfile(tmpdir = root), 4L, 5L, 1, .1, 1, 27L, 8192L,
+            512 * 2^20, checkpoint_every = 1L,
+            checkpoint_callback = snapshot, n_threads = 2L,
+            cpu_update = "synchronized", resident_graph = TRUE)
+        expect_identical(fit$synchronized_phases, 4L)
+        expect_equal(steps, c(0, 3, 2, 1), tolerance = 1e-6)
+    }
+})
+
+test_that("partial CPU stripes retain every scheduled interaction", {
+    root <- tempfile("resident-umap-partial-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    for (n in c(1024L, 1025L, 2048L, 2049L, 3072L, 3073L)) {
+        src <- resident_umap_fixture(file.path(root, n), 2L, n)
+        fit <- function(resident) massive_umap_optimize(
+            src$graph, src$initial, tempfile(tmpdir = root, fileext = ".f32"),
+            n_epochs = 5L, seed = 27L, memory_limit = "512MB",
+            n.cores = 3L, cpu_update = "synchronized",
+            resident_graph = resident)
+        result <- fit(TRUE)
+        expect_identical(result$resources$synchronized_phases,
+            1L + (n - 1L) %/% 1024L)
+        expect_identical(result$updates, fit(FALSE)$updates)
+    }
 })
