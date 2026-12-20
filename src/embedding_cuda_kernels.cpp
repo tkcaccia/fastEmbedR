@@ -3227,9 +3227,8 @@ __global__ void apply_delta_sanitize_layout_kernel(float* layout,
   const std::size_t base = static_cast<std::size_t>(row) * Dimensions;
   for (int axis = 0; axis < Dimensions; ++axis) {
     float value = layout[base + axis] + delta[base + axis];
-    if (!isfinite(value)) value = 0.0f;
-    layout[base + axis] = fminf(max_abs_coord,
-      fmaxf(-max_abs_coord, value));
+    layout[base + axis] = isfinite(value) ?
+      fminf(max_abs_coord, fmaxf(-max_abs_coord, value)) : value;
   }
 }
 
@@ -3249,9 +3248,8 @@ __global__ void apply_fixed_delta_layout_kernel(float* layout,
       -static_cast<double>(~bits + 1ull);
     float value = layout[base + axis] +
       static_cast<float>(signed_value / scale);
-    if (!isfinite(value)) value = 0.0f;
-    layout[base + axis] = fminf(max_abs_coord,
-      fmaxf(-max_abs_coord, value));
+    layout[base + axis] = isfinite(value) ?
+      fminf(max_abs_coord, fmaxf(-max_abs_coord, value)) : value;
   }
 }
 
@@ -3263,12 +3261,11 @@ __global__ void umap_sanitize_layout_kernel(float* layout,
   const std::size_t base = static_cast<std::size_t>(row) * 2u;
   float x = layout[base];
   float y = layout[base + 1u];
-  if (!isfinite(x)) x = 0.0f;
-  if (!isfinite(y)) y = 0.0f;
-  x = fminf(max_abs_coord, fmaxf(-max_abs_coord, x));
-  y = fminf(max_abs_coord, fmaxf(-max_abs_coord, y));
-  layout[base] = x;
-  layout[base + 1u] = y;
+  // Leave invalid values visible to the output and checkpoint checks.
+  if (isfinite(x))
+    layout[base] = fminf(max_abs_coord, fmaxf(-max_abs_coord, x));
+  if (isfinite(y))
+    layout[base + 1u] = fminf(max_abs_coord, fmaxf(-max_abs_coord, y));
 }
 
 template <typename DistanceT>
@@ -5233,6 +5230,16 @@ extern "C" int fastembedr_cuda_silhouette_score(const double* layout,
   return 0;
 }
 
+static bool valid_umap_layout(const float* layout, std::size_t count) {
+  for (std::size_t i = 0; i < count; ++i) {
+    if (!std::isfinite(layout[i])) {
+      set_embedding_error("CUDA UMAP produced nonfinite coordinates");
+      return false;
+    }
+  }
+  return true;
+}
+
 #include "embedding_cuda_umap_3d.cuh"
 
 template <typename DistanceT>
@@ -5476,6 +5483,10 @@ int fastembedr_cuda_umap_from_device_knn_spectral_impl(const int* d_indices_src,
       negative_sample_rate < 0 || optimizer_mode < 0 || optimizer_mode > 1 ||
       learning_rate <= 0.0f || spectral_n_iter < 1) {
     set_embedding_error("invalid fused CUDA UMAP dimensions or parameters");
+    return 1;
+  }
+  if (!std::isfinite(learning_rate) || !std::isfinite(repulsion_strength)) {
+    set_embedding_error("CUDA UMAP parameters risk nonfinite coordinates");
     return 1;
   }
 
@@ -5858,19 +5869,8 @@ int fastembedr_cuda_umap_from_device_knn_spectral_impl(const int* d_indices_src,
     return 1;
   }
 
-  if (n_components == 3) {
-    for (std::size_t i = 0; i <
-         static_cast<std::size_t>(n) * 3u; ++i) {
-      if (!std::isfinite(out[i])) {
-        set_embedding_error(
-          "CUDA 3D UMAP produced nonfinite coordinates"
-        );
-        return 1;
-      }
-    }
-  }
-
   cleanup();
+  if (!valid_umap_layout(out, embed_bytes / sizeof(float))) return 1;
   const auto finished = std::chrono::steady_clock::now();
   last_umap_graph_seconds =
     std::chrono::duration<double>(graph_finished - graph_started).count();
@@ -6047,6 +6047,10 @@ extern "C" int fastembedr_cuda_umap_optimize_coo(const int* heads,
     set_embedding_error("invalid CUDA COO UMAP optimization parameters");
     return 1;
   }
+  if (!std::isfinite(learning_rate) || !std::isfinite(repulsion_strength)) {
+    set_embedding_error("CUDA UMAP parameters risk nonfinite coordinates");
+    return 1;
+  }
 
   const std::size_t edge_items = static_cast<std::size_t>(n_edges_capacity);
   const std::size_t embed_bytes =
@@ -6090,8 +6094,8 @@ extern "C" int fastembedr_cuda_umap_optimize_coo(const int* heads,
   }
 
   const int threads = 256;
-  const int row_blocks = (n + threads - 1) / threads;
-  const int edge_blocks = (n_edges_capacity + threads - 1) / threads;
+  const int row_blocks = (n - 1) / threads + 1;
+  const int edge_blocks = (n_edges_capacity - 1) / threads + 1;
   const float graph_max_weight = 1.0f;
   const float max_abs_coord = 16.0f;
   const EmbedParams params{
@@ -6153,7 +6157,7 @@ extern "C" int fastembedr_cuda_umap_optimize_coo(const int* heads,
     return 1;
   }
   cleanup();
-  return 0;
+  return valid_umap_layout(out, embed_bytes / sizeof(float)) ? 0 : 1;
 }
 
 #ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
@@ -7189,7 +7193,8 @@ static void* create_massive_umap_cuda(
       (managed_layout != 0 && managed_layout != 1) ||
       negatives < 0 || !(learning_rate > 0.0f) ||
       !(repulsion > 0.0f) || !(max_weight > 0.0f) ||
-      !std::isfinite(a) || !std::isfinite(b)) {
+      !std::isfinite(learning_rate) || !std::isfinite(repulsion) ||
+      !std::isfinite(max_weight) || !std::isfinite(a) || !std::isfinite(b)) {
     set_embedding_error("invalid massive CUDA UMAP settings");
     return nullptr;
   }
@@ -7636,9 +7641,6 @@ __global__ void wide_umap_sanitize(float* layout, std::uint64_t vertices) {
     const auto base = row * Dimensions;
     for (int axis = 0; axis < Dimensions; ++axis) {
       float value = layout[base + axis];
-      if constexpr (Dimensions == 2) {
-        if (!isfinite(value)) value = 0.0f;
-      }
       if (isfinite(value)) layout[base + axis] = fminf(16.0f,
         fmaxf(-16.0f, value));
     }

@@ -1,5 +1,8 @@
 # fastEmbedR 0.1
 
+* CUDA UMAP now reports invalid coordinates instead of replacing them
+  with zeros. Inputs that overflow the optimizer's single-precision
+  range are rejected. The finite coordinate bounds are unchanged.
 * The single-GPU CUDA optimizer for file-backed fuzzy UMAP can now
   prepare the next compressed graph tile while the GPU processes the
   current one. It uses the configured CPU worker limit and reserves two

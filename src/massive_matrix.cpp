@@ -8382,11 +8382,12 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       (start_epoch > 0 && checkpoint_every == 0) ||
       (checkpoint_every > 0 && checkpoint_callback == R_NilValue) ||
       (checkpoint_every == 0 && checkpoint_callback != R_NilValue) ||
-      !std::isfinite(learning_rate) ||
-      learning_rate <= 0 || !std::isfinite(min_dist) ||
+      !std::isfinite(static_cast<float>(learning_rate)) ||
+      !(static_cast<float>(learning_rate) > 0) ||
+      !std::isfinite(min_dist) ||
       min_dist < 0 || min_dist > 1 ||
-      !std::isfinite(repulsion_strength) ||
-      repulsion_strength <= 0) {
+      !std::isfinite(static_cast<float>(repulsion_strength)) ||
+      !(static_cast<float>(repulsion_strength) > 0)) {
     Rcpp::stop("Invalid massive CUDA UMAP controls.");
   }
   if (wide_index_bytes != 0) {

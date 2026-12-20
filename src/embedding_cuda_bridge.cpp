@@ -574,10 +574,11 @@ List umap_cuda_optimize_csr_multigpu_cpp(
   if (n < 2 || (from_knn && n > INT_MAX - 256) || (dimensions != 2 && dimensions != 3) ||
       (!from_knn && nnz < 1) || devices.size() < 1 || devices.size() > n ||
       n_epochs < 1 || negative_sample_rate < 0 ||
-      !std::isfinite(learning_rate) || learning_rate <= 0 ||
+      !std::isfinite(static_cast<float>(learning_rate)) ||
+      !(static_cast<float>(learning_rate) > 0) ||
       !std::isfinite(min_dist) || min_dist < 0 ||
-      !std::isfinite(repulsion_strength) ||
-      repulsion_strength <= 0 || seed < 0) {
+      !std::isfinite(static_cast<float>(repulsion_strength)) ||
+      !(static_cast<float>(repulsion_strength) > 0) || seed < 0) {
     Rcpp::stop("Invalid resident multi-GPU UMAP request.");
   }
   float max_weight = from_knn ? 0.0f : resident_csr_max_weight(graph);
@@ -675,7 +676,7 @@ List umap_cuda_optimize_csr_multigpu_cpp(
     for (int row = 0; row < n; ++row) {
       for (int axis = 0; axis < dimensions; ++axis) {
         const double value = init(row, axis);
-        if (!std::isfinite(value)) {
+        if (!std::isfinite(static_cast<float>(value))) {
           Rcpp::stop("Resident UMAP initialization is non-finite.");
         }
         layout[static_cast<std::size_t>(row) * dimensions + axis] =
@@ -718,11 +719,12 @@ List umap_cuda_optimize_csr_multigpu_cpp(
       &fastembedr_massive_umap_multigpu_destroy)> context(
     raw, fastembedr_massive_umap_multigpu_destroy);
   constexpr int transfer_rows = 1000000;
-  for (int first = 0; !reuse_csr && first < n; first += transfer_rows) {
+  for (int first = 0; !reuse_csr && first < n; ) {
     const int rows = std::min(transfer_rows, n - first);
     resident_umap_check(fastembedr_massive_umap_multigpu_upload(
       context.get(), first, rows, layout.data() +
         static_cast<std::size_t>(first) * dimensions));
+    first += rows;
   }
   const int block_rows = (n - 1) / devices.size() + 1;
   std::vector<unsigned long long> rank_edges(devices.size());
@@ -784,12 +786,18 @@ List umap_cuda_optimize_csr_multigpu_cpp(
     Rcpp::checkUserInterrupt();
   }
   layout.resize(static_cast<std::size_t>(n) * dimensions);
-  for (int first = 0; first < n; first += transfer_rows) {
+  for (int first = 0; first < n; ) {
     const int rows = std::min(transfer_rows, n - first);
     resident_umap_check(
       fastembedr_massive_umap_multigpu_download(
         context.get(), first, rows, layout.data() +
           static_cast<std::size_t>(first) * dimensions));
+    first += rows;
+  }
+  for (const float value : layout) {
+    if (!std::isfinite(value)) {
+      Rcpp::stop("Resident CUDA UMAP produced nonfinite coordinates.");
+    }
   }
   Rcpp::RObject result;
   if (wide) {
