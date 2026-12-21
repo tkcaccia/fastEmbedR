@@ -1,5 +1,9 @@
 # fastEmbedR 0.99.18
 
+* The 2D resident CUDA optimizer reads the updated coordinates between
+  interactions. This limits repeated moves from an outdated position,
+  including on rows with many neighbors.
+
 * Resident CPU UMAP prepares spectral products in parallel. Independent
   graph tiles can be processed together while preserving the order of
   contributions to each observation.

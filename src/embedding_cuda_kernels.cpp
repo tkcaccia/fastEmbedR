@@ -2940,13 +2940,15 @@ __device__ __forceinline__ float umap_position(float* value) {
   return x.load(cuda::memory_order_relaxed);
 }
 
-template <bool csr>
+// File CSR has one-based tails. Resident rows are zero-based and may
+// represent unit weights implicitly. Both refresh after each interaction.
+template <bool csr, bool resident = false>
 __device__ __forceinline__ void umap_edge_2d(
     float* layout, int head, int gid, const int* tails,
     const float* weights, const float* epochs_per_sample,
     EmbedParams p, unsigned int epoch, float min_weight) {
   int tail = tails[gid];
-  if constexpr (csr) {
+  if constexpr (csr && !resident) {
     if (tail <= 0) return;
     --tail;
   }
@@ -2955,8 +2957,13 @@ __device__ __forceinline__ void umap_edge_2d(
   float weight = 0.0f;
   float period;
   if constexpr (csr) {
-    weight = weights[gid];
-    if (weight < min_weight) return;
+    if constexpr (resident) {
+      weight = weights ? weights[gid] : 1.0f;
+      if (!(weight > 0.0f)) return;
+    } else {
+      weight = weights[gid];
+      if (weight < min_weight) return;
+    }
     period = __fdiv_rn(p.max_weight, fmaxf(weight, 1.0e-6f));
   } else {
     period = epochs_per_sample[gid];
@@ -3136,83 +3143,6 @@ __global__ void embed_epoch_coo_delta_kernel(const float* layout,
     p, epoch, delta_scale);
 }
 
-static __device__ __forceinline__ void update_umap_row_atomic(
-                                       float* layout,
-                                       const int* neighbors,
-                                       const float* weights,
-                                       EmbedParams p,
-                                       unsigned int epoch,
-                                       int width,
-                                       int head,
-                                       int lane) {
-  const float alpha = p.learning_rate *
-    (1.0f - static_cast<float>(epoch) /
-     fmaxf(1.0f, static_cast<float>(p.n_epochs)));
-  const float eps = 1.1920928955078125e-7f;
-  const std::size_t head_base = static_cast<std::size_t>(head) * 2u;
-  const float head_x = layout[head_base];
-  const float head_y = layout[head_base + 1u];
-  float head_dx = 0.0f;
-  float head_dy = 0.0f;
-
-  for (int rank = lane; rank < width; rank += 32) {
-    const int tail = neighbors[rank];
-    const float weight = weights ? weights[rank] : 1.0f;
-    if (tail < 0 || tail >= p.n || tail == head || weight <= 0.0f) {
-      continue;
-    }
-    const float period = p.max_weight / fmaxf(weight, 1.0e-6f);
-    const int positive_samples =
-      positive_samples_this_epoch_umap_schedule(period, epoch);
-    if (positive_samples <= 0) continue;
-
-    const std::size_t tail_base = static_cast<std::size_t>(tail) * 2u;
-    const float dx = head_x - layout[tail_base];
-    const float dy = head_y - layout[tail_base + 1u];
-    const float d2 = fmaxf(eps, dx * dx + dy * dy);
-    const float coeff = attractive_coeff(d2, weight, p);
-    const float gx = clip4(coeff * dx) * alpha * positive_samples;
-    const float gy = clip4(coeff * dy) * alpha * positive_samples;
-    head_dx += gx;
-    head_dy += gy;
-    atomicAdd(layout + tail_base, -gx);
-    atomicAdd(layout + tail_base + 1u, -gy);
-
-    const int negatives = negative_samples_this_epoch_umap_schedule(
-      period, p, epoch
-    );
-    for (int sample = 0; sample < negatives; ++sample) {
-      const unsigned int negative = deterministic_vertex(
-        static_cast<unsigned int>(p.n), p.seed, epoch,
-        static_cast<unsigned int>(head),
-        static_cast<unsigned int>(tail),
-        static_cast<unsigned int>(sample)
-      );
-      if (static_cast<int>(negative) == head ||
-          static_cast<int>(negative) == tail) {
-        continue;
-      }
-      const std::size_t negative_base =
-        static_cast<std::size_t>(negative) * 2u;
-      const float ndx = head_x - layout[negative_base];
-      const float ndy = head_y - layout[negative_base + 1u];
-      const float nd2 = fmaxf(eps, ndx * ndx + ndy * ndy);
-      const float repulsion = repulsive_coeff(nd2, p);
-      head_dx += clip4(repulsion * ndx) * alpha;
-      head_dy += clip4(repulsion * ndy) * alpha;
-    }
-  }
-
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    head_dx += __shfl_down_sync(0xffffffffu, head_dx, offset);
-    head_dy += __shfl_down_sync(0xffffffffu, head_dy, offset);
-  }
-  if (lane == 0) {
-    atomicAdd(layout + head_base, head_dx);
-    atomicAdd(layout + head_base + 1u, head_dy);
-  }
-}
-
 __global__ void embed_epoch_row_atomic_kernel(float* layout,
                                               const int* neighbors,
                                               const float* weights,
@@ -3225,11 +3155,20 @@ __global__ void embed_epoch_row_atomic_kernel(float* layout,
   const int first_row = static_cast<int>(blockIdx.x) * warps_per_block +
     warp_in_block;
   const int row_stride = static_cast<int>(gridDim.x) * warps_per_block;
-  for (int head = first_row; head < p.n; head += row_stride) {
-    const int begin = offsets[head];
-    update_umap_row_atomic(layout, neighbors + begin,
-      weights ? weights + begin : nullptr, p, epoch,
-      offsets[head + 1] - begin, head, lane);
+  const auto rows = static_cast<unsigned int>(p.n);
+  for (unsigned int head = first_row; head < rows; head += row_stride) {
+    int begin = offsets[head];
+    const int end = offsets[head + 1];
+    while (begin < end) {
+      const int count = min(warpSize, end - begin);
+      if (lane < count) {
+        umap_edge_2d<true, true>(layout, head, begin + lane, neighbors,
+          weights, nullptr, p, epoch, 0.0f);
+      }
+      begin += count;
+      // All updates from this group must precede the next group of a hub.
+      if (begin < end) __syncwarp();
+    }
   }
 }
 

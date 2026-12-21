@@ -46,8 +46,71 @@ struct GraphFile {
 #define FASTEMBEDR_HAS_CUDA 1
 #include "../src/umap_pair_reader.h"
 
+// Each group has one active lane so the reference can apply its edges
+// serially. This catches stale negative updates, skipped tail 0, and
+// dropped or repeated edges on either side of warp boundaries.
+__global__ void reference_umap_row(float* layout, const int* tails,
+    const float* weights, EmbedParams p, int width, unsigned int epoch) {
+  for (int rank = 0; rank < width; ++rank) {
+    umap_edge_2d<true>(layout, p.n - 1, rank, tails, weights, nullptr,
+      p, epoch, 1.0f / p.n_epochs);
+  }
+}
+
+static void check_resident_umap_row() {
+  constexpr int n = 4100;
+  const auto check = [](cudaError_t code) {
+    if (code != cudaSuccess) throw std::runtime_error(cudaGetErrorString(code));
+  };
+  const auto alloc = [check](auto** ptr, int count) {
+    check(cudaMallocManaged(ptr, count * sizeof(**ptr)));
+  };
+  int *tails = nullptr, *one_based = nullptr, *offsets = nullptr;
+  float *weights = nullptr, *xy = nullptr, *ref = nullptr;
+  alloc(&tails, n);
+  alloc(&one_based, n);
+  alloc(&offsets, n + 1);
+  alloc(&weights, n);
+  alloc(&xy, 2 * n);
+  alloc(&ref, 2 * n);
+  std::fill_n(offsets, n, 0);
+  for (int width : {1, 31, 32, 33, 63, 64, 65, 4097}) {
+    offsets[n] = width;
+    for (bool binary : {true, false}) {
+      for (int rank = 0; rank < width; ++rank) {
+        const bool active = rank % 32 == 31 || rank + 1 == width;
+        tails[rank] = binary && !active ? n - 1 : width - rank - 1;
+        one_based[rank] = tails[rank] + 1;
+        weights[rank] = binary ? 1.0f : active ? 0.5f : 0.0f;
+      }
+      for (unsigned int epoch : {0u, 1u, 2u}) {
+        for (int i = 0; i < n * 2; ++i)
+          xy[i] = ref[i] = ((i * 71) % 257) / 256.0f;
+        EmbedParams p{n, width, 200, 5, 0, 42, 1, 1.58f, .895f, 1, 1};
+        embed_epoch_row_atomic_kernel<<<1, 256>>>(xy, tails,
+          binary ? nullptr : weights, p, epoch, offsets);
+        check(cudaGetLastError());
+        reference_umap_row<<<1, 1>>>(ref, one_based, weights, p, width, epoch);
+        check(cudaGetLastError());
+        check(cudaDeviceSynchronize());
+        if (!std::equal(xy, xy + 2 * n, ref))
+          throw std::runtime_error("Resident UMAP interaction mismatch");
+        if (epoch == 2 && xy[0] == 0 && xy[1] == 71.0f / 256.0f)
+          throw std::runtime_error("Resident UMAP missed zero-based tail");
+      }
+    }
+  }
+  check(cudaFree(ref));
+  check(cudaFree(xy));
+  check(cudaFree(weights));
+  check(cudaFree(offsets));
+  check(cudaFree(one_based));
+  check(cudaFree(tails));
+}
+
 int main(int argc, char** argv) {
   if (argc != 3) return 2;
+  check_resident_umap_row();
   const std::string stem = argv[1];
   const U64 n = std::stoull(argv[2]);
   GraphFile dir(stem + "tiles.u64", umap_pairs::directory_bytes(n), "");
