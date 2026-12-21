@@ -8605,6 +8605,10 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       device_limit - decode_bytes, want_csr_cache ? &csr_prefix : nullptr) : 0;
   if (cache == 0) csr_prefix = 0;
   if (cache < 0) massive_umap_cuda_check(1);
+  const auto allocated_csr = csr_prefix;
+  if (pinned && csr_prefix > static_cast<unsigned>(edge_capacity))
+    csr_prefix -= graph.pair_reader()->pin_triangle(context.get(),
+      csr_prefix, edge_capacity);
   double pair_cache = decode_bytes ? graph.pair_reader()->retain_cuda(
     memory_limit_bytes - host_bytes - metadata, memory_limit_bytes,
     indices_path, cpu_workers, pinned != 0) :
@@ -8963,6 +8967,8 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   if (!multi_device && reciprocal) graph.pair_stats(stream_resources);
   if (decode_bytes) {
     const auto& pairs = *graph.pair_reader();
+    stream_resources["device_cached_pairs"] =
+      static_cast<double>(pairs.device_pairs());
     stream_resources["pair_gather_workers"] = pairs.gather_workers();
     stream_resources["pair_pinned_slots"] = pinned ? 2 : 0;
     stream_resources["pair_pinned_bytes"] = static_cast<double>(pinned);
@@ -8983,7 +8989,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     Rcpp::Named("optimizer_row_bits") = 32,
     Rcpp::Named("endpoint_index_bits") = 32,
     Rcpp::Named("device_graph_cache_bytes") =
-      csr_prefix ? 8.0 * csr_prefix :
+      csr_prefix ? 8.0 * allocated_csr :
         cache ? 16.0 * graph.edges() : owner_device_bytes,
     Rcpp::Named("stream_resources") = stream_resources,
     Rcpp::Named("graph_feeder") = csr_prefix ? "cached_csr_device" :

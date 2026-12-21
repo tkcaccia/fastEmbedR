@@ -101,6 +101,7 @@ class Reader {
   int slot = 0;
   bool pinned = false;
   Count gpu_first = 0, gpu_last = 0, gpu_bytes = 0, gpu_edges = 0;
+  Count corner = tiles, resident_pairs = 0;
 #endif
   std::unique_ptr<Count[]> staged;
   std::vector<Count> skipped;
@@ -364,6 +365,44 @@ class Reader {
     return process_room(std::max(0., budget - reserve), limit_bytes);
   }
 
+  // A square suffix of the implicit symmetric graph needs each stored
+  // pair only once. Preserve the row order by substituting the suffix
+  // only during expansion, before the existing stable sort.
+  Count pin_triangle(void* ctx, Count capacity, Count batch) {
+    const auto& starts = index->starts;
+    const auto size = starts.size();
+    const auto total = starts.back();
+    while (corner > 1) {
+      const auto side = tiles - corner + 1;
+      const auto cells = side * (side + 1) / 2 + 1;
+      if (cells + total - starts[size - cells] + batch > capacity) break;
+      --corner;
+    }
+    if (corner == tiles) return 0;
+    const auto side = tiles - corner;
+    const auto cells = side * (side + 1) / 2 + 1;
+    const auto start = starts[size - cells];
+    resident_pairs = total - start;
+    if (!resident_pairs) {
+      corner = tiles;
+      return 0;
+    }
+    if (fastembedr_umap_pairs_reserve(ctx, corner, starts.data() + size - cells,
+          cells))
+      throw std::runtime_error(fastembedr_cuda_embedding_last_error());
+    for (Count i = 0; i < resident_pairs;) {
+      const auto k = std::min(width, resident_pairs - i);
+      const auto* data = payload.read(8 * (start + i), 8 * k);
+      if (fastembedr_umap_pairs_fill(ctx, i, k, data))
+        throw std::runtime_error(fastembedr_cuda_embedding_last_error());
+      i += k;
+      if (i % (32 * width) == 0) Rcpp::checkUserInterrupt();
+    }
+    gpu_bytes += 8 * (resident_pairs + cells);
+    return resident_pairs + cells;
+  }
+  Count device_pairs() const { return resident_pairs; }
+
   Count retain_cuda(double budget, double limit_bytes,
                     const std::string& path, int workers, bool pipeline) {
     hits = decoded = 0;
@@ -377,7 +416,8 @@ class Reader {
       32, 1 + ordered.size() / 262144, 1 + Count(room) / (1 << 20)});
     gather = std::make_unique<ParallelExecutor>(threads);
     extra_bytes = (gather->max_threads() - 1) * (1u << 20);
-    const auto count = std::min<Count>((room - extra_bytes) / 8, arcs / 2);
+    const auto count = std::min<Count>((room - extra_bytes) / 8,
+      arcs / 2 - resident_pairs);
     if (count) load_pairs(count);
     return 8 * count + extra_bytes;
   }
@@ -446,8 +486,9 @@ class Reader {
         gather_records(tiles, upper + start - incoming, end - start,
                        words + start);
     };
-    gather->run(used, gather->max_threads(), copy);
-    return used;
+    const Count send = t < corner ? used : ends[corner - 1];
+    if (send) gather->run(send, gather->max_threads(), copy);
+    return send;
   }
 
  public:
@@ -470,7 +511,7 @@ class Reader {
           throw std::runtime_error(fastembedr_cuda_embedding_last_error());
         const auto used = gather_tile(t, ends, words);
         if (fastembedr_umap_pairs_decode(ctx, t, gpu_last - gpu_first,
-              used, ends, words))
+              ends[tiles - 1], used, ends, words))
           throw std::runtime_error(fastembedr_cuda_embedding_last_error());
         slot ^= 1;
         gpu_bytes += 8 * used + 4 * tiles;

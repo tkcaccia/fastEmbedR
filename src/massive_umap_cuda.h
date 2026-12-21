@@ -84,8 +84,12 @@ extern "C" int fastembedr_umap_pairs_pipeline(
     std::size_t* host_bytes, std::size_t* device_bytes);
 extern "C" int fastembedr_umap_pairs_acquire(
     void* raw, int slot, int** ends, std::uint64_t** words);
+extern "C" int fastembedr_umap_pairs_reserve(void* raw, int first,
+    const std::uint64_t* offsets, std::uint64_t length);
+extern "C" int fastembedr_umap_pairs_fill(void* raw, std::uint64_t start,
+    std::uint64_t count, const void* data);
 extern "C" int fastembedr_umap_pairs_decode(
-    void* raw, int tile, int size, int records, const int* ends,
+    void* raw, int tile, int size, int records, int sent, const int* ends,
     const std::uint64_t* words);
 extern "C" int fastembedr_umap_pairs_slice(
     void* raw, int from, int count, int destination);

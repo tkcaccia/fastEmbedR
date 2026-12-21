@@ -66,16 +66,23 @@ int main(int argc, char** argv) {
   if (fastembedr_umap_pairs_begin(ctx, gpu.cuda_capacity(), arcs,
         100e6, 0, &bytes) || bytes) return 4;
   if (fastembedr_umap_pairs_begin(ctx, gpu.cuda_capacity(), arcs,
-        520e6, 0, &bytes) || !bytes) return 5;
+        520e6 + 8. * n, 0, &bytes) || !bytes) return 5;
   std::size_t host = 0, device = 0;
-  const double room = 900e6 - bytes - 8. * n - 16. * batch;
+  const double room = 900e6 - bytes - 16. * batch;
   if (fastembedr_umap_pairs_pipeline(ctx, 1, room, &host, &device)
       || host || device) return 8;
   if (fastembedr_umap_pairs_pipeline(ctx, 340e6, 1, &host, &device)
       || host || device) return 9;
   if (fastembedr_umap_pairs_pipeline(ctx, 340e6, room, &host, &device)
       || !host || host > 340e6 || !device || device > room) return 10;
+  U64 held = 0;
+  if (fastembedr_massive_umap_cuda_cache_begin(ctx, arcs, 800e6 + 8. * n,
+      &held) != 1 || !held) return 13;
+  const auto covered = gpu.pin_triangle(ctx, held, batch);
+  if ((n > 65536 && arcs > 10000000 && !gpu.device_pairs()) ||
+      covered >= held) return 14;
   gpu.retain_cuda(340e6, 1.5e9, stem + "pairs.u64", 4, true);
+  std::cout << "Retained " << gpu.device_pairs() << " pairs on device.\n";
   if (gpu.gather_workers() > 4 || gpu.gather_workers() < 1) return 11;
   if (arcs > 10000000 && gpu.gather_workers() == 1) return 12;
   std::vector<unsigned> a(batch), b(batch), out(batch);

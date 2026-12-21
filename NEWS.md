@@ -1,5 +1,10 @@
 # fastEmbedR 0.1
 
+* When the graph exceeds the CUDA cache, file-backed fuzzy UMAP can
+  keep a block of reciprocal edges in GPU memory. The optimizer reads
+  each stored pair in both directions, reducing repeated transfers
+  within the existing memory budget.
+
 * CUDA UMAP now reports invalid coordinates instead of replacing them
   with zeros. Inputs that overflow the optimizer's single-precision
   range are rejected. The finite coordinate bounds are unchanged.

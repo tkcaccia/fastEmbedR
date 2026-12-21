@@ -6969,6 +6969,9 @@ struct MassiveUmapCudaContext {
   int* graph_cache = nullptr;
   std::size_t cache_capacity = 0;
   bool csr_cache = false;
+  int corner = 0;
+  std::uint64_t* triangle = nullptr;
+  std::uint64_t cells = 0, records = 0, filled = 0;
   std::size_t edges_uploaded = 0;
   std::vector<int> cached_batches;
 };
@@ -6976,7 +6979,8 @@ struct MassiveUmapCudaContext {
 // Keep the row keys in 16 bits. Endpoints remain 1-based, and the
 // high 32 bits of every record are the original float32 weight bits.
 __global__ void umap_pair_expand(const std::uint64_t* words,
-    const int* ends, int cells, int tile, int records,
+    const int* ends, int cells, int tile, int records, int sent, int corner,
+    const std::uint64_t* triangle, std::uint64_t prefix,
     std::uint16_t* keys, std::uint64_t* values) {
   const int j = blockIdx.x * blockDim.x + threadIdx.x;
   if (j >= records) return;
@@ -6986,7 +6990,16 @@ __global__ void umap_pair_expand(const std::uint64_t* words,
     if (ends[mid] <= j) lo = mid + 1;
     else hi = mid;
   }
-  const auto word = words[j];
+  std::uint64_t word;
+  if (j < sent) {
+    word = words[j];
+  } else {
+    const int row = min(tile, lo) - corner;
+    const int cell = row * (2 * (cells - corner) - row + 1) / 2 +
+      abs(tile - lo);
+    const auto from = triangle[cell] - triangle[0];
+    word = triangle[prefix + from + (j - ends[lo - 1])];
+  }
   const auto weight = word & 0xffffffff00000000ULL;
   const auto a = static_cast<unsigned>(word & 65535);
   const auto b = static_cast<unsigned>((word >> 16) & 65535);
@@ -7113,8 +7126,39 @@ extern "C" int fastembedr_umap_pairs_acquire(
   return 0;
 }
 
+extern "C" int fastembedr_umap_pairs_reserve(void* raw, int first,
+    const std::uint64_t* offsets, std::uint64_t length) {
+  auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
+  if (!ctx || !ctx->csr_cache || !ctx->graph_cache || !ctx->pairs.storage ||
+      !offsets || first < 1 || ctx->triangle || !length) return 1;
+  const auto side = (ctx->vertices - 1) / 65536 + 1 - first;
+  if (side < 1 || length != std::uint64_t(side) * (side + 1) / 2 + 1)
+    return 1;
+  const auto records = offsets[length - 1] - offsets[0];
+  if (length >= ctx->cache_capacity ||
+      records >= ctx->cache_capacity - length) return 1;
+  ctx->cache_capacity -= length + records;
+  ctx->triangle = reinterpret_cast<std::uint64_t*>(ctx->graph_cache) +
+    ctx->cache_capacity;
+  ctx->corner = first;
+  ctx->cells = length;
+  ctx->records = records;
+  return check_cuda(cudaMemcpy(ctx->triangle, offsets, 8 * length,
+      cudaMemcpyHostToDevice), "UMAP pair directory");
+}
+
+extern "C" int fastembedr_umap_pairs_fill(void* raw, std::uint64_t start,
+    std::uint64_t count, const void* data) {
+  auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
+  if (!ctx || !ctx->triangle || !data || start != ctx->filled ||
+      count > ctx->records - start) return 1;
+  ctx->filled += count;
+  return check_cuda(cudaMemcpy(ctx->triangle + ctx->cells + start,
+      data, 8 * count, cudaMemcpyHostToDevice), "UMAP pair records");
+}
+
 extern "C" int fastembedr_umap_pairs_decode(
-    void* raw, int tile, int size, int records, const int* ends,
+    void* raw, int tile, int size, int records, int sent, const int* ends,
     const std::uint64_t* words) {
   auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
   if (!ctx || !ends || !words || records < 1 || records > size) return 1;
@@ -7122,6 +7166,9 @@ extern "C" int fastembedr_umap_pairs_decode(
   const int cells = (ctx->vertices - 1) / 65536 + 1;
   if (size > s.capacity || tile < 0 || tile >= cells || ends[0] < 0 ||
       records != ends[cells - 1] || !std::is_sorted(ends, ends + cells) ||
+      ctx->filled != ctx->records ||
+      sent != (ctx->triangle && tile >= ctx->corner ?
+        ends[ctx->corner - 1] : records) ||
       records + ends[tile] - (tile ? ends[tile - 1] : 0) != size) {
     set_embedding_error("Invalid CUDA reciprocal tile");
     return 1;
@@ -7146,17 +7193,18 @@ extern "C" int fastembedr_umap_pairs_decode(
     if (check_cuda(cudaStreamWaitEvent(stream, consumed, 0),
           "UMAP wait for expansion") ||
         check_cuda(cudaMemcpyAsync(boundaries, ends,
-          4ull * cells + 8ull * records, cudaMemcpyHostToDevice, stream),
+          4ull * cells + 8ull * sent, cudaMemcpyHostToDevice, stream),
           "UMAP tile upload") ||
         check_cuda(cudaEventRecord(copied, stream), "UMAP tile copied") ||
         check_cuda(cudaStreamWaitEvent(nullptr, copied, 0),
           "UMAP wait for tile")) return 1;
   } else if (check_cuda(cudaMemcpy(boundaries, ends, 4ull * cells,
                cudaMemcpyHostToDevice), "CUDA pair boundaries") ||
-             check_cuda(cudaMemcpy(input, words, 8ull * records,
+             check_cuda(cudaMemcpy(input, words, 8ull * sent,
                cudaMemcpyHostToDevice), "CUDA pair records")) return 1;
   umap_pair_expand<<<(records + 255) / 256, 256>>>(input,
-    boundaries, cells, tile, records, s.keys[0], s.values[0]);
+    boundaries, cells, tile, records, sent, ctx->corner, ctx->triangle,
+    ctx->cells, s.keys[0], s.values[0]);
   cub::DoubleBuffer<UmapPairTile::Key> keys(s.keys[0], s.keys[1]);
   cub::DoubleBuffer<UmapPairTile::Value> values(s.values[0], s.values[1]);
   auto scratch = s.scratch;
