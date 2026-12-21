@@ -13,6 +13,10 @@
   decreases with the learning rate. The fit reports the phase count.
   File-backed CPU fits retain one synchronized update per epoch.
 
+* The 2D Metal UMAP optimizer now checks for simultaneous updates
+  from frequently sampled links as well as high vertex degree. It
+  protects affected vertices from stale updates in resident and
+  file-backed fits and reports their count in `metal_guarded_vertices`.
 * Resident CPU UMAP on a saved graph now batches spectral products
   within the memory budget. It preserves the summation order for each
   basis column. The fit reports the number of product columns used in

@@ -44,6 +44,26 @@ test_that("concurrent Metal edges cannot multiply a stale hub update", {
     expect_lt(max(abs(fit - init)), 32)
 })
 
+test_that("narrow Metal guards recurrent updates independently of degree", {
+    skip_if_not(embedding_metal_available_cpp())
+    n <- 25L
+    init <- matrix(64, n, 2L)
+    init[1L, 1L] <- 64 + 655 / 65536
+    offsets <- c(0L, n - 1L, (n - 1L) + seq_len(n - 1L))
+    ids <- c(seq_len(n - 1L), integer(n - 1L))
+    run <- function(strong) {
+        weights <- rep(c(rep(1, strong), rep(.5, n - strong - 1L)), 2L)
+        knn_embed_metal_csr_cpp(offsets, ids, weights, init,
+            2L, 5L, .25, .01, 1, 1, 42L, 3L)
+    }
+    expect_equal(attr(run(15L), "metal_guarded_vertices"), 0)
+    guarded <- run(16L)
+    expect_equal(attr(guarded, "metal_guarded_vertices"), 1)
+    expect_identical(attr(guarded, "metal_hub_guard"), "stale_step_cas")
+    expect_true(all(is.finite(guarded)))
+    expect_lt(max(abs(guarded - init)), 32)
+})
+
 test_that("resident 2D Metal never narrows a wide edge offset", {
     edges <- 2^31 + 123
     graph <- list(offset_dtype = "uint64", nnz = edges, max_weight = 1,
@@ -106,7 +126,8 @@ test_that("wide Metal respects sorted CSR row order and capacity", {
         2L, 0L, .1, .1, 1, 1, 42L, 3L)
     result <- wide()
     expect_null(attr(narrow, "metal_hub_guard"))
-    expect_identical(attr(result, "metal_hub_guard"), "stale_step_cas")
+    expect_identical(attr(result, "metal_hub_guard"), "none")
+    expect_identical(attr(result, "metal_guarded_vertices"), 0)
     expect_identical(as.numeric(result), as.numeric(narrow))
     expect_identical(attr(result, "metal_head_encoding"), "base_mask32")
     expect_identical(attr(result, "metal_active_edges"), as.double(n))
@@ -121,4 +142,19 @@ test_that("wide Metal respects sorted CSR row order and capacity", {
     off <- c(0, ceiling(seq_len(2L * n) / 2))
     ids <- seq(1L, 2L * n - 1L, by = 2L)
     expect_identical(attr(wide(), "metal_head_encoding"), "uint32")
+})
+
+test_that("wide Metal keeps its guard for infrequently sampled hubs", {
+    skip_if_not(embedding_metal_available_cpp())
+    leaves <- 64L
+    offsets <- c(0, leaves, leaves + seq_len(leaves))
+    ids <- c(seq_len(leaves), integer(leaves))
+    weights <- rep(c(1, rep(.5, leaves - 1L)), 2L)
+    fit <- umap_metal_compact_wide_cpp(offsets, ids, weights,
+        matrix(0, leaves + 1L, 2L), 4L, 5L, 1, .1, 1, 1, 42L, 2^30, 0)
+    expect_identical(attr(fit, "metal_guarded_vertices"), 1)
+    expect_identical(attr(fit, "metal_hub_guard"), "stale_step_cas")
+    layout <- 8 * (leaves + 1) + 4 * ceiling((leaves + 1) / 32)
+    expect_gte(attr(fit, "metal_allocated_bytes_observed"),
+        attr(fit, "metal_active_edge_bytes") + layout)
 })

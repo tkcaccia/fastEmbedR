@@ -788,6 +788,7 @@ record_metal_optimizer_policy <- function(cfg, layout) {
         cfg$gpu_epochs_per_command <- 16L
         cfg$metal_optimizer_seconds <- attr(layout, "metal_optimizer_seconds")
         cfg$optimization_elapsed_sec <- cfg$metal_optimizer_seconds
+        cfg$metal_guarded_vertices <- attr(layout, "metal_guarded_vertices")
         cfg$metal_hub_guard <- attr(layout, "metal_hub_guard")
         if (!is.null(cfg$metal_hub_guard)) {
             cfg$optimization_elapsed_sec <- sum(cfg$metal_optimizer_seconds)

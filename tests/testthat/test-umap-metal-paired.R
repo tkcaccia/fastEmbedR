@@ -55,12 +55,19 @@ test_that("file-backed Metal bounds concurrent steps on a dense hub", {
     on.exit(unlink(work, recursive = TRUE))
     prefix <- file.path(work, "star")
     n <- 100003L
-    offsets <- c(0L, n - 1L, (n - 1L) + seq_len(n - 1L))
-    ids <- c(2L:n, rep(1L, n - 1L))
+    # Include a weak hub below the threadgroup threshold. It needs
+    # protection when an increased learning rate lowers the Q16 margin.
+    first <- n - 25L - 129L
+    second <- first + 25L
+    offsets <- c(0L, cumsum(c(first - 1L, rep(1L, first - 1L),
+        24L, rep(1L, 24L), 128L, rep(1L, 128L))))
+    ids <- c(2L:first, rep(1L, first - 1L), (first + 2L):second,
+        rep(first + 1L, 24L), (second + 2L):n, rep(second + 1L, 128L))
     writeBin(as.integer(rbind(offsets, 0L)), paste0(prefix, ".offsets.u64"),
         size = 4L, endian = "little")
     writeBin(ids, paste0(prefix, ".indices.u32"), size = 4L, endian = "little")
-    writeBin(rep(1, length(ids)), paste0(prefix, ".weights.f32"),
+    w <- c(rep(1, length(ids) - 256L), rep(.5, 256L))
+    writeBin(w, paste0(prefix, ".weights.f32"),
         size = 4L, endian = "little")
     graph <- massive_csr_graph(prefix, n)
     saveRDS(list(version = 1L, method = "umap_fuzzy_union",
@@ -70,17 +77,19 @@ test_that("file-backed Metal bounds concurrent steps on a dense hub", {
         paste0(prefix, ".fuzzy.rds"))
     start <- file.path(work, "init.f32")
     xy <- matrix(64, n, 2L)
-    xy[1, 1] <- 64 + 655 / 65536
+    xy[c(1L, first + 1L), 1L] <- 64 + 655 / 65536
     writeBin(as.numeric(t(xy)), start, size = 4L, endian = "little")
-    fit <- massive_umap_optimize(massive_fuzzy_graph(prefix, n),
-        massive_matrix(start, n, 2L), file.path(work, "out.f32"),
-        backend = "metal", n_epochs = 2L, negative_sample_rate = 5L,
-        learning_rate = .25, memory_limit = 2^30)
+    run <- function(rate) massive_umap_optimize(massive_fuzzy_graph(prefix, n),
+        massive_matrix(start, n, 2L), file.path(work, paste0(rate, ".f32")),
+        backend = "metal", n_epochs = 3L, negative_sample_rate = 5L,
+        learning_rate = rate, memory_limit = 2^30)
+    fit <- run(.25)
     expect_identical(fit$optimizer, "metal_cached_compact_sgd")
-    expect_equal(fit$parameters$metal_guarded_vertices, 1)
+    expect_equal(fit$parameters$metal_guarded_vertices, 2)
     y <- readBin(fit$path, "numeric", 2L * n, 4L)
     expect_length(y, 2L * n)
     expect_true(all(is.finite(y)))
     expect_gt(max(abs(y - 64)), 0)
     expect_lt(max(abs(y - 64)), 64)
+    expect_equal(run(8)$parameters$metal_guarded_vertices, 3)
 })

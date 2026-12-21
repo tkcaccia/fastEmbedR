@@ -1563,7 +1563,7 @@ kernel void umap_epoch_compact_edges(
   constant uint& flags [[buffer(4)]],
   uint gid [[thread_position_in_grid]]
 ) {
-  // Only wide resident layouts include the bitmap after the coordinates.
+  // Guarded layouts include a bitmap after the coordinates.
   const bool packed_heads = (flags & 1u) != 0u;
   const uint guard_rows = (flags & 2u) ? p.n : 0u;
   // In each group of 32 ordered edges, one bit records each row change.
@@ -9028,34 +9028,43 @@ std::uint32_t run_compact_umap_csr_tail(MetalEmbeddingState& state,
   return params.n_epochs - 1;
 }
 
-// Count contiguous active heads before dispatching the compact graph.
-// The symmetric graph exposes both endpoints as heads. Reserve the
-// contention guard for vertices spanning at least one full SIMD group
-// and twice the mean graph degree. The bitmap costs one bit per point.
+// A reciprocal link supplies two positive updates to each endpoint.
+// Guard a SIMD group's worth of updates due every epoch and unusually
+// large rows spanning a full threadgroup of less frequent links.
+// Earlier bounds on high degree and Q16 movement take precedence.
 class MetalUmapHubMask {
  public:
   static std::size_t bytes(std::size_t n) {
     return (2 * n + (n + 31) / 32) * sizeof(std::uint32_t);
   }
   MetalUmapHubMask(void* contents, std::size_t n, std::size_t edges,
-                   std::size_t minimum = 32)
+                   id<MTLComputePipelineState> pipeline,
+                   std::size_t safety_limit)
       : bits_(static_cast<std::uint32_t*>(contents) + 2 * n),
-        threshold_(std::max(minimum, 2 * ((edges + n - 1) / n))) {
+        recurrent_((pipeline.threadExecutionWidth + 1) / 2),
+        threshold_(std::max<std::size_t>(
+          std::min<std::size_t>(bounded_threads(pipeline), safety_limit),
+          2 * ((edges + n - 1) / n))) {
     std::fill_n(bits_, (n + 31) / 32, 0u);
   }
-  void add(std::uint32_t head) {
-    if (head != previous_) run_ = 0;
-    previous_ = head;
-    if (++run_ == threshold_) {
-      bits_[head >> 5] |= 1u << (head & 31);
-      ++count_;
+  void add(std::uint32_t head, float period) {
+    if (head != previous_) {
+      previous_ = head;
+      run_ = strong_ = 0;
+    }
+    if (++run_ == threshold_ ||
+        (period == 1.0f && ++strong_ == recurrent_)) {
+      auto& word = bits_[head >> 5];
+      const auto mask = 1u << (head & 31);
+      count_ += (word & mask) == 0;
+      word |= mask;
     }
   }
   std::size_t count() const { return count_; }
  private:
   std::size_t count_ = 0;
   std::uint32_t* bits_;
-  std::size_t threshold_, run_ = 0;
+  std::size_t recurrent_, threshold_, run_ = 0, strong_ = 0;
   std::uint32_t previous_ = 0;
 };
 
@@ -9114,8 +9123,7 @@ Rcpp::RObject metal_umap_compact_fit(SEXP offsets,
   const auto packed_bytes = ((count + 31) / 32) * kMetalHeadBlockBytes;
   packed_heads = packed_heads && packed_bytes < raw_bytes;
   const auto edge_bytes = packed_heads ? packed_bytes : raw_bytes;
-  const auto layout_bytes = wide ? MetalUmapHubMask::bytes(n) :
-    static_cast<std::size_t>(n) * 2u * sizeof(std::int32_t);
+  const auto layout_bytes = MetalUmapHubMask::bytes(n);
   const bool float_init = metal_is_float32_s4(init);
   double budget = 0;
   if (wide) {
@@ -9150,8 +9158,8 @@ Rcpp::RObject metal_umap_compact_fit(SEXP offsets,
   if (graph == nil || layout == nil) {
     Rcpp::stop("Unable to allocate compact Metal UMAP buffers.");
   }
-  std::optional<MetalUmapHubMask> hubs;
-  if (wide) hubs.emplace([layout contents], n, nnz);
+  MetalUmapHubMask hubs([layout contents], n, nnz,
+    state.umap_compact_edge_pipeline, wide ? 32 : n + std::size_t{1});
   auto* edge = static_cast<FastembedrUmapCompactEdge*>([graph contents]);
   auto* words = static_cast<std::uint32_t*>([graph contents]);
   std::size_t cursor = 0;
@@ -9163,9 +9171,9 @@ Rcpp::RObject metal_umap_compact_fit(SEXP offsets,
       if (!active(row, i, w)) continue;
       const auto head = static_cast<std::uint32_t>(row);
       const auto tail = static_cast<std::uint32_t>(ids[i]);
-      if (hubs) hubs->add(head);
       const auto period = std::max(1.0f,
         params.max_weight / std::max(w, 1e-6f));
+      hubs.add(head, period);
       if (!packed_heads) {
         edge[cursor++] = {head, tail, period};
         continue;
@@ -9191,7 +9199,7 @@ Rcpp::RObject metal_umap_compact_fit(SEXP offsets,
   }
   const auto device_started = std::chrono::steady_clock::now();
   metal_umap_compact_epochs(state, layout, graph, count, params,
-    packed_heads, hubs.has_value());
+    packed_heads, hubs.count() > 0);
   const auto done = std::chrono::steady_clock::now();
   auto out = metal_umap_layout(n, 2, float_init, [&](int row, int col) {
     return coordinates[static_cast<std::size_t>(row) * 2 + col] / 65536.0f;
@@ -9199,9 +9207,10 @@ Rcpp::RObject metal_umap_compact_fit(SEXP offsets,
   out.attr("metal_optimizer") = "compact_edges_atomic_head_aggregated";
   out.attr("metal_graph_input") = "resident_compact_edges";
   out.attr("metal_head_encoding") = packed_heads ? "base_mask32" : "uint32";
-  if (hubs) {
+  out.attr("metal_guarded_vertices") = static_cast<double>(hubs.count());
+  if (wide || hubs.count()) {
     out.attr("metal_active_edges") = static_cast<double>(count);
-    out.attr("metal_hub_guard") = "stale_step_cas";
+    out.attr("metal_hub_guard") = hubs.count() ? "stale_step_cas" : "none";
   }
   out.attr("metal_active_edge_bytes") = static_cast<double>(edge_bytes);
   out.attr("metal_truncated_edges") = 0;
@@ -9304,24 +9313,21 @@ FastembedrUmapCompactResult fastembedr_massive_umap_metal_compact(
         Rcpp::stop("Insufficient disk space for the Metal UMAP layout.");
       stream_csr_tail = available - layout_bytes < bytes;
     }
-    // A high-degree point can receive many simultaneous steps from the
-    // same stale position. Screen for an epoch's worst-case movement on
-    // the Q16 grid. Each reciprocal link contributes two positive updates
-    // and up to negatives repulsions, each clipped at four before scaling.
-    // Keep the ordinary atomic path for low-contention vertices.
+    // On the Q16 grid, allow for both reciprocal positive updates and
+    // the negative samples at the largest admitted initial coordinate.
     const double moves = 4. * learning_rate * (2. + negatives);
-    const double margin = 32768. - 16000.;  // largest admitted initial value
     const auto unsafe = 1 + static_cast<std::size_t>(
-      std::min<double>(n, margin / moves));
+      std::min<double>(n, (32768. - 16000.) / moves));
     MetalUmapHubMask hubs([coords.get() contents], n, edge_bound,
-      std::max<std::size_t>(32, unsafe));
+      state.umap_compact_edge_pipeline, std::max<std::size_t>(32, unsafe));
     std::size_t cached = 0, spilled = 0;
     MetalUmapSpill spill(nullptr, &std::fclose);
     const auto append = [&](const FastembedrUmapCompactEdge* edges,
                             std::size_t count) {
       if (count > edge_bound - cached - spilled)
         Rcpp::stop("Metal UMAP active edges exceed the graph size.");
-      for (std::size_t j = 0; j < count; ++j) hubs.add(edges[j].head);
+      for (std::size_t j = 0; j < count; ++j)
+        hubs.add(edges[j].head, edges[j].period);
       const auto keep = std::min(count, cache_edges - cached);
       if (packed_heads) {
         auto* words = static_cast<std::uint32_t*>([cache.get() contents]);
