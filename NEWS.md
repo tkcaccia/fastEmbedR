@@ -8,6 +8,11 @@
   decreases with the learning rate. The fit reports the phase count.
   File-backed CPU fits retain one synchronized update per epoch.
 
+* Resident CPU UMAP on a saved graph now batches spectral products
+  within the memory budget. It preserves the summation order for each
+  basis column. The fit reports the number of product columns used in
+  `resources$resident_spectral_product_columns`.
+
 * The single-GPU CUDA optimizer for file-backed fuzzy UMAP can now
   prepare the next compressed graph tile while the GPU processes the
   current one. It uses the configured CPU worker limit and reserves two

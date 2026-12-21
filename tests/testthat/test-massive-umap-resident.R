@@ -228,13 +228,13 @@ test_that("resident UMAP computes exact CPU spectral initialization in RAM", {
     }
 })
 
-test_that("resident spectral tiles are exact with one or two products", {
+test_that("resident spectral tiles preserve coordinates across panel widths", {
     root <- tempfile("resident-umap-spectral-tiles-")
     dir.create(root)
     on.exit(unlink(root, recursive = TRUE))
     for (dims in 2:3) {
         work <- file.path(root, dims)
-        src <- resident_umap_fixture(work, dims, n = 12053L)
+        src <- resident_umap_fixture(work, dims, n = 33277L)
         graph <- src$graph
         cap <- 128 * 1024^2 + graph$n_edges * 4 + (src$n + 1) * 8 +
             src$n * (dims + 8) * 8
@@ -245,12 +245,22 @@ test_that("resident spectral tiles are exact with one or two products", {
             resident_graph = TRUE, resident_dimensions = dims)
         serial <- fit("serial", cap, 1L)
         single <- fit("single-column", cap, 2L)
-        batched <- fit("two-column", "512MB", 2L)
+        partial <- fit("partial", cap + src$n * 16, 2L)
+        two_pass <- fit("two-passes", cap + src$n * 48, 2L)
+        batched <- fit("all-columns", "512MB", 2L)
+        expect_equal(two_pass$resources$resident_spectral_product_columns,
+            ceiling((dims + 6L) / 2))
+        expect_identical(unname(tools::md5sum(two_pass$path)),
+            unname(tools::md5sum(serial$path)))
+        expect_equal(partial$resources$resident_spectral_product_columns, 3L)
+        expect_identical(unname(tools::md5sum(partial$path)),
+            unname(tools::md5sum(serial$path)))
         expect_equal(serial$resources$resident_spectral_workers, 1L)
         expect_equal(single$resources$resident_spectral_workers, 2L)
         expect_equal(single$resources$resident_spectral_product_columns, 1L)
         expect_equal(batched$resources$resident_spectral_workers, 2L)
-        expect_equal(batched$resources$resident_spectral_product_columns, 2L)
+        expect_equal(batched$resources$resident_spectral_product_columns,
+            dims + 6L)
         expect_lte(single$resources$resident_spectral_peak_bytes, cap)
         expect_gt(batched$resources$resident_spectral_reformat_seconds, 0)
         expect_identical(serial$updates, single$updates)
@@ -289,7 +299,7 @@ test_that("resident spectral initialization is bound to checkpoints", {
             checkpoint = checkpoint, checkpoint_every = 2L)
     }
     reference <- fit(file.path(root, "reference.f32"), checkpoint = FALSE)
-    expect_equal(reference$resources$resident_spectral_product_columns, 2L)
+    expect_equal(reference$resources$resident_spectral_product_columns, 8L)
     original <- fastEmbedR:::massive_umap_checkpoint_commit
     simulate_interrupt <- TRUE
     testthat::local_mocked_bindings(
@@ -329,7 +339,8 @@ test_that("both resident encodings share exact tiled CPU UMAP coordinates", {
         expect_equal(narrow$resources$resident_vertex_id_bits, 32L)
         expect_equal(wide$resources$resident_vertex_id_bits, 32L)
         expect_equal(wide$resources$resident_spectral_workers, 2L)
-        expect_equal(wide$resources$resident_spectral_product_columns, 2L)
+        expect_equal(wide$resources$resident_spectral_product_columns,
+            dims + 6L)
         expect_identical(narrow$updates, wide$updates)
         expect_identical(unname(tools::md5sum(narrow$path)),
             unname(tools::md5sum(wide$path)))

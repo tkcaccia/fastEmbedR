@@ -10383,11 +10383,36 @@ void spectral_stream_orthogonalize(std::vector<double>& q,
                                    const std::vector<double>& inv_degree,
                                    double inv_sqrt_volume,
                                    std::mt19937& rng,
-                                   SpectralProjection* pool = nullptr) {
+                                   SpectralProjection* pool = nullptr,
+                                   ParallelExecutor* team = nullptr,
+                                   double* pivot = nullptr) {
   SpectralProjection::Pass pass;
   const auto project = [&](int first, int last, auto unit, auto ref) {
     if constexpr (!ColumnMajor) {
       if (pool) return pool->project(pass, q, block, first, last, unit, ref);
+    } else if (team) {
+      // Preserve every FP64 sum in row order. Normalize the pivot once,
+      // then assign each entire remaining column to one worker.
+      auto prepare = [&](auto begin, auto end, int) {
+        for (auto row = begin; row < end; ++row) pivot[row] = unit(row);
+      };
+      team->run(n, team->max_threads(), prepare);
+      double norm = 0;
+      auto reduce = [&](auto begin, auto end, int) {
+        for (auto col = begin; col < end; ++col) {
+          auto* x = q.data() + (first + col) * n;
+          double dot = 0;
+          for (std::uint64_t row = 0; row < n; ++row)
+            dot += x[row] * pivot[row];
+          for (std::uint64_t row = 0; row < n; ++row)
+            x[row] -= pivot[row] * dot;
+          if (col == 0)
+            for (std::uint64_t row = 0; row < n; ++row)
+              norm += x[row] * x[row];
+        }
+      };
+      team->run(last - first, team->max_threads(), reduce);
+      return norm;
     }
     return spectral_stream_project<ColumnMajor>(
       q, n, block, first, last, unit, ref);
@@ -10578,7 +10603,7 @@ void spectral_layout_block(SpectralRows basis, std::uint64_t rows,
 template<class Scan>
 std::vector<float> massive_umap_spectral_fit(std::uint64_t n,
     int dimensions, int block, int seed, int chunk_rows, int products,
-    const Scan& scan) {
+    int workers, const Scan& scan) {
   std::mt19937 rng(static_cast<std::uint32_t>(seed));
   std::normal_distribution<double> normal(0.0, 1.0);
   std::vector<double> q(checked_product(n, block));
@@ -10603,43 +10628,64 @@ std::vector<float> massive_umap_spectral_fit(std::uint64_t n,
     for (std::uint64_t row = 0; row < n; ++row)
       for (int col = 0; col < block; ++col)
         q[col * n + row] = normal(rng);
-    spectral_stream_orthogonalize<true>(
-      q, n, block, inv_degree, inv_sqrt_volume, rng);
-    const auto multiply = [&](int col, int count) {
-      const double* basis = q.data() + col * n;
-      std::fill_n(product.begin(), n * count, 0.0);
-      // Each row receives lower then upper neighbors in increasing row order.
+    ParallelExecutor team(std::min(workers, block));
+    const auto orthogonalize = [&] {
+      spectral_stream_orthogonalize<true>(q, n, block, inv_degree,
+        inv_sqrt_volume, rng, nullptr, &team, product.data());
+    };
+    orthogonalize();
+    const auto multiply = [&](int col, int count, bool ritz) {
+      auto* columns = q.data() + col * n;
+      // Interleave columns for both endpoints during the scan. The last
+      // (Ritz) pass must leave the full basis in its original order.
+      auto interleave = [&](auto begin, auto end, int) {
+        for (auto row = begin; row < end; ++row)
+          for (int c = 0; c < count; ++c)
+            product[row * count + c] = columns[c * n + row];
+      };
+      if (!ritz) team.run(n, workers, interleave);
+      const auto* src = ritz ? columns : product.data();
+      auto* dst = ritz ? product.data() : columns;
+      const std::uint64_t step = ritz ? n : 1;
+      const int stride = ritz ? 1 : count;
+      std::fill_n(dst, n * count, 0.0);
       scan([&](std::uint64_t a, std::uint64_t b, float weight) {
         const double ab = weight * inv_degree[a] * inv_degree[b];
         const double ba = weight * inv_degree[b] * inv_degree[a];
-        product[a] += ab * basis[b];
-        product[b] += ba * basis[a];
-        if (count == 2) {
-          product[n + a] += ab * basis[n + b];
-          product[n + b] += ba * basis[n + a];
+        for (int c = 0; c < count; ++c) {
+          dst[a * count + c] += ab * src[b * stride + c * step];
+          dst[b * count + c] += ba * src[a * stride + c * step];
         }
       }, interrupt);
+      if (ritz) return;
+      auto restore = [&](auto begin, auto end, int) {
+        for (auto row = begin; row < end; ++row)
+          for (int c = 0; c < count; ++c)
+            product[c * n + row] = columns[row * count + c];
+      };
+      team.run(n, workers, restore);
+      if (count == block) {
+        q.swap(product);
+      } else {
+        auto copy = [&](auto begin, auto end, int) {
+          std::copy_n(product.data() + begin, end - begin, columns + begin);
+        };
+        team.run(n * count, workers, copy);
+      }
     };
     for (int iter = 0; iter < kResidentSpectralIterations; ++iter) {
-      for (int col = 0; col < block; col += products) {
-        const int count = std::min(products, block - col);
-        multiply(col, count);
-        std::copy_n(product.begin(), n * count, q.data() + col * n);
-      }
-      spectral_stream_orthogonalize<true>(
-        q, n, block, inv_degree, inv_sqrt_volume, rng);
+      for (int col = 0; col < block; col += products)
+        multiply(col, std::min(products, block - col), false);
+      orthogonalize();
     }
     for (int b = 0; b < block; b += products) {
       const int count = std::min(products, block - b);
-      multiply(b, count);
-      for (int c = 0; c < count; ++c) {
-        for (int a = 0; a <= b + c; ++a) {
-          const double* basis = q.data() + a * n;
-          double& dot = projected[a * block + b + c];
-          for (std::uint64_t row = 0; row < n; ++row)
-            dot += basis[row] * product[c * n + row];
-        }
-      }
+      multiply(b, count, true);
+      for (std::uint64_t row = 0; row < n; ++row)
+        for (int c = 0; c < count; ++c)
+          for (int a = 0; a <= b + c; ++a)
+            projected[a * block + b + c] +=
+              q[a * n + row] * product[row * count + c];
     }
   }
   std::vector<double> rotation;
@@ -10679,7 +10725,12 @@ ResidentSpectral massive_umap_resident_spectral(
     };
     if (workers > 1 && cap_peak(1) <= memory_limit) {
       result.workers = workers;
-      result.products = cap_peak(2) <= memory_limit ? 2 : 1;
+      // Use the fewest passes that fit, then the narrowest scratch panel
+      // giving that pass count. Eight columns in two passes need only four.
+      int width = block;
+      while (width > 1 && cap_peak(width) > memory_limit) --width;
+      const int passes = (block + width - 1) / width;
+      result.products = (block + passes - 1) / passes;
       result.peak_bytes = cap_peak(result.products);
       const auto convert_start = Clock::now();
       const auto interrupt = [] { Rcpp::checkUserInterrupt(); };
@@ -10688,7 +10739,8 @@ ResidentSpectral massive_umap_resident_spectral(
       result.reformat_seconds =
         std::chrono::duration<double>(Clock::now() - convert_start).count();
       result.layout = massive_umap_spectral_fit(n, dimensions, block, seed,
-        chunk_rows, result.products, [&](const auto& apply, const auto& stop) {
+        chunk_rows, result.products, workers,
+        [&](const auto& apply, const auto& stop) {
           tiled.visit(workers, apply, stop);
         });
       const auto restore_start = Clock::now();
@@ -10703,7 +10755,7 @@ ResidentSpectral massive_umap_resident_spectral(
   result.peak_bytes = graph.retained_bytes() +
     n * (block + 2) * sizeof(double) + kResidentUmapReserve;
   result.layout = massive_umap_spectral_fit(
-    n, dimensions, block, seed, chunk_rows, 1,
+    n, dimensions, block, seed, chunk_rows, 1, 1,
     [&](const auto& apply, const auto& stop) {
       graph.visit_weighted(apply, stop);
     });

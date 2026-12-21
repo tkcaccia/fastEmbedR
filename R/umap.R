@@ -411,7 +411,8 @@ umap_input_storage <- function(data, landmarks, massive, automatic,
 #'   The optimizer loads one copy of each reciprocal edge and retains the
 #'   graph and coordinates in RAM under `memory_limit`. When `init` is
 #'   omitted, independent FP64 spectral initialization uses the resident
-#'   graph and one or two product columns as scratch. This prepared graph
+#'   graph. It batches basis columns to minimize graph passes within the
+#'   memory budget, using one scratch column per product. This prepared graph
 #'   route accepts exact row counts through `2^32 - 1`.
 #'   For a validated [massive_knn_graph()], resident CPU UMAP reads the
 #'   neighbor IDs and distances into RAM, applies any saved corrections,
