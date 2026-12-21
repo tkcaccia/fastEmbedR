@@ -437,7 +437,7 @@ massive_umap_cuda_result <- function(result, plan, built,
     result$resources <- massive_umap_cuda_stream_resources(
         result$resources, stream, built$host_workspace_bytes_estimate)
     result$resources$device_step_timing_scope <-
-        if (is.null(plan$devices)) "kernel_wait" else
+        if (is.null(plan$devices)) "host_submission_and_wait" else
         "host_pack_copy_enqueue_and_slot_wait"
     if (is.null(plan$devices)) return(result)
     if (length(plan$devices) > 1L &&
@@ -819,6 +819,30 @@ massive_umap_pair_reader_bytes <- function(graph, owners) {
         4 * 1024^2 + ahead)
 }
 
+massive_umap_cuda_host_capacity <- function(graph, chunk_rows, bytes,
+        devices, csr) {
+    # Even one explicitly selected device uses the coordinated COO path.
+    n <- graph$n_vertices
+    if (!is.null(devices) || !csr) {
+        owners <- max(1L, length(devices))
+        offsets <- 8 * (min(chunk_rows, n, 65536) + 1)
+        per_edge <- if (is.null(devices)) 16 else 40
+        return((bytes / owners - offsets) / per_edge)
+    }
+    target <- if (identical(graph$index_dtype, "uint64")) 16 else 8
+    # Row ends take 12 bytes per min(chunk_rows, capacity), plus 8 bytes.
+    capacity <- function(room) {
+        min(room / 16, max((room - 8) / (target + 12),
+            (room - 8 - 12 * chunk_rows) / target))
+    }
+    plain <- capacity(bytes)
+    if (n <= 32 || chunk_rows <= 32 || plain <= 32) return(plain)
+    # Above 32 rows the native guard adds a target map and one byte
+    # per 16-row group. A batch of 32 still fits without either array.
+    guard <- min(n, 2^18) + ceiling(n / 16)
+    max(32, capacity(bytes - guard))
+}
+
 massive_umap_cuda_capacity <- function(graph, layout_bytes,
                                         chunk_rows, limit,
                                         dimensions, layout_storage,
@@ -843,18 +867,11 @@ massive_umap_cuda_capacity <- function(graph, layout_bytes,
     } else 0
     host_batches <- max(1L, length(devices))
     per_edge <- if (!is.null(devices)) 24 else 16
-    host_edge <- if (!is.null(devices)) 40 else 16
     host_bytes <- limit - 128 * 1024^2 - host_layout -
         massive_umap_pair_reader_bytes(graph, host_batches) -
         min(chunk_rows, 8192L) * dimensions * 4
-    host_capacity <- host_bytes / (host_edge * host_batches)
-    if (csr) {
-        target_bytes <- if (identical(graph$index_dtype, "uint64")) 16 else 8
-        csr_bytes <- host_bytes - 8
-        host_capacity <- min(host_capacity,
-            max(csr_bytes / (target_bytes + 12),
-                (csr_bytes - 12 * chunk_rows) / target_bytes))
-    }
+    host_capacity <- massive_umap_cuda_host_capacity(graph, chunk_rows,
+        host_bytes, devices, csr)
     capacity <- floor(min(graph$n_edges, max_batch, available / per_edge,
         host_capacity))
     if (!is.finite(capacity) || capacity < 1) {

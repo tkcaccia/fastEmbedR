@@ -84,6 +84,16 @@ extern "C" int fastembedr_umap_pairs_pipeline(
     std::size_t* host_bytes, std::size_t* device_bytes);
 extern "C" int fastembedr_umap_pairs_acquire(
     void* raw, int slot, int** ends, std::uint64_t** words);
+constexpr int kUmapDueTileRows = 65536;
+extern "C" int fastembedr_umap_hot_store(
+    void* raw, int first, int rows, const int* ends, const void* ids,
+    const void* weights, int edges, float threshold, std::uint64_t* stored);
+extern "C" int fastembedr_umap_due_buffer(
+    void* raw, int slot, int** ends, std::uint64_t** words);
+extern "C" int fastembedr_umap_due_upload(
+    void* raw, int slot, int tile, int count);
+extern "C" int fastembedr_umap_due_step(
+    void* raw, int slot, int first, int rows, int epoch, float cutoff);
 extern "C" int fastembedr_umap_pairs_reserve(void* raw, int first,
     const std::uint64_t* offsets, std::uint64_t length);
 extern "C" int fastembedr_umap_pairs_fill(void* raw, std::uint64_t start,

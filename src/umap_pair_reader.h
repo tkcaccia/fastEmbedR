@@ -406,16 +406,22 @@ class Reader {
   Count retain_cuda(double budget, double limit_bytes,
                     const std::string& path, int workers, bool pipeline) {
     hits = decoded = 0;
-    const auto room = cache_room(budget, limit_bytes);
+    // A scheduled reader reserved its workspace and cache in one pass.
+    // Its live buffers already contribute to RSS by this point.
+    const auto room = due ? due->room : cache_room(budget, limit_bytes);
     pinned = pipeline;
     if (!pinned) gpu_ends.resize(tiles);
     positioned = std::make_unique<PositionedGraphFile>(path, 4 * arcs);
     // Only the replay gather is parallel here. The CPU validation
     // reader and its checked single-tile workspace remain independent.
-    const auto threads = std::min<Count>({static_cast<Count>(workers),
+    const auto threads = std::min<Count>({due ? Count(due->lanes) : Count(workers),
       32, 1 + ordered.size() / 262144, 1 + Count(room) / (1 << 20)});
     gather = std::make_unique<ParallelExecutor>(threads);
     extra_bytes = (gather->max_threads() - 1) * (1u << 20);
+    if (due) {
+      extra_bytes += due->bytes;
+      check(extra_bytes <= room);
+    }
     const auto count = std::min<Count>((room - extra_bytes) / 8,
       arcs / 2 - resident_pairs);
     if (count) load_pairs(count);
@@ -490,6 +496,205 @@ class Reader {
     if (send) gather->run(send, gather->max_threads(), copy);
     return send;
   }
+
+  // Each worker selects records in a disjoint, contiguous column range.
+  // The original weight bits and both tile-local endpoints stay together.
+  struct Schedule {
+    float hot, maximum, cutoff;
+    int epochs, lanes;
+    Count bytes, sent = 0, records = 0, tiles = 0, uploads = 0;
+    double room;
+    std::vector<int> spans, ends, splits;
+    std::vector<Count> buffers;
+  };
+  std::unique_ptr<Schedule> due;
+
+  static bool active(Count word, const Schedule& s, int epoch) {
+    const Word bits = word >> 32;
+    float w;
+    std::memcpy(&w, &bits, 4);
+    if (w >= s.hot || w < s.cutoff) return false;
+    const float period = s.maximum / std::max(w, 1.e-6f);
+    return int(float(epoch) / period) > int(float(epoch - 1) / period);
+  }
+
+#ifdef FASTEMBEDR_UMAP_SYNC_AVX2_HOST
+  // Use division at each of the same three float32 rounding points as
+  // the CUDA schedule. Multiplying by the reciprocal changes edge dates.
+  __attribute__((target("avx2")))
+  static unsigned due_mask(const Count* src, const Schedule& s, int epoch) {
+    const auto* p = reinterpret_cast<const __m256i*>(src);
+    const auto low = _mm256_castsi256_ps(_mm256_loadu_si256(p));
+    const auto high = _mm256_castsi256_ps(_mm256_loadu_si256(p + 1));
+    const auto mix = _mm256_shuffle_ps(low, high, _MM_SHUFFLE(3, 1, 3, 1));
+    const auto w = _mm256_castpd_ps(_mm256_permute4x64_pd(
+      _mm256_castps_pd(mix), _MM_SHUFFLE(3, 1, 2, 0)));
+    const auto valid = _mm256_and_ps(
+      _mm256_cmp_ps(w, _mm256_set1_ps(s.hot), _CMP_LT_OQ),
+      _mm256_cmp_ps(w, _mm256_set1_ps(s.cutoff), _CMP_GE_OQ));
+    const auto period = _mm256_div_ps(_mm256_set1_ps(s.maximum),
+      _mm256_max_ps(w, _mm256_set1_ps(1.e-6f)));
+    const auto now = _mm256_cvttps_epi32(
+      _mm256_div_ps(_mm256_set1_ps(float(epoch)), period));
+    const auto prev = _mm256_cvttps_epi32(
+      _mm256_div_ps(_mm256_set1_ps(float(epoch - 1)), period));
+    return _mm256_movemask_ps(_mm256_and_ps(valid,
+      _mm256_castsi256_ps(_mm256_cmpgt_epi32(now, prev))));
+  }
+
+  // Dispatch once per block so constants stay in vector registers.
+  __attribute__((target("avx2")))
+  static Count select_vectors(const Count* src, Count n, const Schedule& s,
+                              int epoch, Count* out, int& pos) {
+    Count i = 0;
+    for (; i + 32 <= n; i += 32) {
+      unsigned mask = due_mask(src + i, s, epoch) |
+        (due_mask(src + i + 8, s, epoch) << 8) |
+        (due_mask(src + i + 16, s, epoch) << 16) |
+        (due_mask(src + i + 24, s, epoch) << 24);
+      while (mask) {
+        out[pos++] = src[i + __builtin_ctz(mask)];
+        mask &= mask - 1;
+      }
+    }
+    for (; i + 8 <= n; i += 8) {
+      auto mask = due_mask(src + i, s, epoch);
+      while (mask) {
+        out[pos++] = src[i + __builtin_ctz(mask)];
+        mask &= mask - 1;
+      }
+    }
+    return i;
+  }
+#endif
+
+  void select_block(const Count* src, Count n, int epoch, int& pos) {
+    Count i = 0;
+#ifdef FASTEMBEDR_UMAP_SYNC_AVX2_HOST
+    if (__builtin_cpu_supports("avx2"))
+      i = select_vectors(src, n, *due, epoch, ordered.data(), pos);
+#endif
+    for (; i < n; ++i)
+      if (active(src[i], *due, epoch)) ordered[pos++] = src[i];
+  }
+
+  Count due_cell(Count tile, Count col) const {
+    const auto lo = std::min(tile, col);
+    return lo * (2 * tiles - lo + 1) / 2 + std::max(tile, col) - lo;
+  }
+
+  void select_columns(Count t, int epoch, int lane) {
+    auto& s = *due;
+    auto* scratch = s.buffers.data() + lane * ahead;
+    int pos = s.spans[s.splits[lane]];
+    Count read_start = 0, read_end = 0;
+    for (int c = s.splits[lane]; c < s.splits[lane + 1]; ++c) {
+      const Count col = c;
+      const auto cell = due_cell(t, col);
+      Count p = index->starts[cell], stop = index->starts[cell + 1];
+      if (p < packed_end) {
+        const auto end = std::min(packed_end, stop);
+        select_block(packed.get() + p, end - p, epoch, pos);
+        p = end;
+      }
+      while (p < stop) {
+        // Earlier columns belong to separate rows of the triangle.
+        // From the diagonal onward, fill the same scratch buffer across
+        // adjacent cells, stopping at the end of this lane's strip.
+        if (p >= read_end) {
+          const auto bound = col < t ? stop :
+            index->starts[due_cell(t, s.splits[lane + 1] - 1) + 1];
+          read_start = p;
+          read_end = p + std::min(bound - p, ahead);
+          gather_records(col < t ? col : tiles, p, read_end - p, scratch);
+        }
+        const auto take = std::min(stop, read_end) - p;
+        select_block(scratch + (p - read_start), take, epoch, pos);
+        p += take;
+      }
+      s.ends[col] = pos;
+    }
+    check(pos <= s.spans[s.splits[lane + 1]]);
+  }
+
+ public:
+  bool admit_schedule(double budget, double limit_bytes, int workers,
+                      float hot, float maximum, int epochs) {
+    if (due || !(hot > 0 && hot <= maximum && maximum <= 1) ||
+        maximum < 1.e-6f || epochs < 2 || epochs > 1000000 ||
+        workers < 1 || !cuda_capacity()) return false;
+    const auto threads = std::min<Count>({Count(workers), 32, tiles,
+                                         1 + ordered.size() / 262144});
+    const auto bytes = 8 * tiles + 4 * (threads + 2) + threads * ahead * 8;
+    const auto room = cache_room(budget, limit_bytes);
+    if (room < bytes + (threads << 20)) return false;
+    auto s = std::make_unique<Schedule>();
+    s->room = room;
+    s->hot = hot;
+    s->maximum = maximum;
+    s->epochs = epochs;
+    s->cutoff = maximum / epochs;
+    s->lanes = static_cast<int>(threads);
+    s->bytes = bytes;
+    s->ends.resize(tiles);
+    s->spans.resize(tiles + 1);
+    s->splits.resize(threads + 1);
+    s->buffers.resize(threads * ahead);
+    due = std::move(s);
+    return true;
+  }
+
+  Count due_tile(Count t, int epoch, int* ends, Count* words) {
+    check(t < tiles && due && gather && epoch >= 0 && epoch < due->epochs);
+    auto& s = *due;
+    const auto lanes = s.lanes;
+    Count size = 0;
+    for (Count c = 0; c < tiles; ++c) {
+      const auto i = due_cell(t, c);
+      size += (c == t ? 2 : 1) * (index->starts[i + 1] - index->starts[i]);
+      check(size <= ordered.size());
+      s.spans[c + 1] = static_cast<int>(size);
+    }
+    check(size == index->base[t + 1] - index->base[t]);
+    for (int l = 1; l < lanes; ++l)
+      s.splits[l] = std::lower_bound(s.spans.begin(), s.spans.end(),
+        int(size * l / lanes)) - s.spans.begin();
+    s.splits[lanes] = static_cast<int>(tiles);
+    origin = limit = 0;
+    auto select = [&](int start, int end, int) {
+      for (int l = start; l < end; ++l) select_columns(t, epoch, l);
+    };
+    gather->run(lanes, lanes, select);
+    int records = 0;
+    for (int l = 0; l < lanes; ++l) {
+      const int first = s.splits[l], stop = s.splits[l + 1];
+      if (first == stop) continue;
+      const int base = s.spans[first];
+      const int count = s.ends[stop - 1] - base;
+      check(count >= 0 && Count(count) <= size - records);
+      std::memcpy(words + records, ordered.data() + base, 8ull * count);
+      for (int c = first; c < stop; ++c)
+        ends[c] = records + (s.ends[c] - base);
+      records += count;
+    }
+    // The GPU expands a diagonal pair twice after one transfer.
+    const int diagonal = ends[t] - (t ? ends[t - 1] : 0);
+    check(diagonal >= 0 && Count(diagonal) <= size - records);
+    ++s.tiles;
+    if (records) {
+      ++s.uploads;
+      gpu_bytes += 8ull * records + 4 * tiles;
+    }
+    s.sent += records + diagonal;
+    s.records += records;
+    gpu_edges += records + diagonal;
+    return records + diagonal;
+  }
+
+  Count scheduled_records() const { return due ? due->records : 0; }
+  Count scheduled_words() const { return due ? due->sent : 0; }
+  Count scheduled_tiles() const { return due ? due->tiles : 0; }
+  Count scheduled_uploads() const { return due ? due->uploads : 0; }
 
  public:
   // The CPU has validated every arc. Replay immutable triangular cells

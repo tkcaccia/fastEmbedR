@@ -86,3 +86,39 @@ test_that("CUDA handles long CSR rows without losing attraction pairs", {
         fit(4097L, dims, 1024L, 1)
     }
 })
+
+test_that("CUDA limits simultaneous updates to a common CSR target", {
+    skip_if_not(embedding_cuda_available_cpp())
+    old <- options(fastEmbedR.cuda_umap_csr_device_cache = TRUE)
+    on.exit(options(old), add = TRUE)
+    root <- tempfile("umap-incoming-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE), add = TRUE)
+    files <- file.path(root, c("row", "id", "weight", "xy"))
+    n <- 1025L
+    ends <- c(0L, 0:(n - 1L))
+    writeBin(as.integer(rbind(ends, 0L)), files[1], size = 4L)
+    writeBin(rep(1L, n - 1L), files[2], size = 4L)
+    writeBin(rep(1, n - 1L), files[3], size = 4L)
+    for (dims in 2:3) {
+        init <- matrix(0, n, dims)
+        init[1, dims] <- 0.1
+        writeBin(as.numeric(t(init)), files[4], size = 4L)
+        for (batch in c(255L, 8192L)) {
+            out <- tempfile(tmpdir = root)
+            run <- massive_umap_optimize_cuda_cpp(
+                files[1], files[2], files[3], n, files[4], "f32", out,
+                2L, 0L, 1, 0.1, 1, 42L, batch, 8192L, 512 * 1024^2,
+                dimensions = dims, cache_graph = TRUE,
+                device_memory_limit = 512 * 1024^2)
+            vals <- readBin(out, numeric(), n * dims, size = 4L)
+            expect_identical(run$graph_feeder, "cached_csr_device")
+            expect_gt(run$stream_resources$incoming_cuts, 0)
+            expect_equal(run$edge_visits, 2 * (n - 1))
+            expect_length(vals, n * dims)
+            expect_true(all(is.finite(vals)))
+            expect_lt(abs(sum(vals) - sum(init)), 1e-3)
+            expect_lt(max(abs(vals)), 16)
+        }
+    }
+})

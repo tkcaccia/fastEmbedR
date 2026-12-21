@@ -6848,6 +6848,7 @@ struct UmapPairTile {
   int* ends = nullptr;
   Key* keys[2]{};
   Value* values[2]{};
+  Key* heads = nullptr;
   Value* sorted = nullptr;
   std::size_t scratch = 0;
   int capacity = 0, size = 0;
@@ -6864,6 +6865,8 @@ struct UmapPairPipeline {
   std::uint64_t* device = nullptr;
   std::size_t stride = 0;
   int page = 0;
+  int due_tile[2]{-1, -1};
+  bool filling[2]{};
 
   ~UmapPairPipeline() {
     if (transfer.get()) {
@@ -6908,6 +6911,9 @@ struct MassiveUmapCudaContext {
   int* graph_cache = nullptr;
   std::size_t cache_capacity = 0;
   bool csr_cache = false;
+  int hot_rows = 0;
+  float hot_threshold = 0.0f;
+  std::uint64_t hot_count = 0;
   int corner = 0;
   std::uint64_t* triangle = nullptr;
   std::uint64_t cells = 0, records = 0, filled = 0;
@@ -6975,7 +6981,9 @@ extern "C" int fastembedr_umap_pairs_begin(
   auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
   if (!ctx || !bytes || capacity <= 0 || ctx->pairs.storage) return 1;
   *bytes = 0;
-  // Favor direct replay when a decoded CPU/GPU cache can hold the graph.
+  // Retain expanded edges when the small host remainder fits in the
+  // same space as the two pinned transfer slots. For larger spills,
+  // cache reciprocal pairs and expand both directions on the GPU.
   const double occupied = 4. * ctx->vertices * ctx->dimensions +
     16. * ctx->capacity;
   std::size_t free = 0, total = 0;
@@ -6983,7 +6991,9 @@ extern "C" int fastembedr_umap_pairs_begin(
     return 1;
   const auto held = umap_csr_cache_edges(edges, ctx->capacity, occupied,
                                          limit, free);
-  if (8. * (edges - held) <= host_room || held == edges) return 0;
+  const auto spill = edges - held;
+  if (!spill || (spill <= 2ull * capacity && 8. * spill <= host_room))
+    return 0;
   using Key = UmapPairTile::Key;
   using Value = UmapPairTile::Value;
   auto& s = ctx->pairs;
@@ -7014,12 +7024,15 @@ extern "C" int fastembedr_umap_pairs_pipeline(
     void* raw, double host_room, double device_room,
     std::size_t* host_bytes, std::size_t* device_bytes) {
   auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
-  if (!ctx || !host_bytes || !device_bytes || !ctx->pairs.storage ||
+  if (!ctx || !host_bytes || !device_bytes ||
       ctx->pipeline || ctx->graph_cache) return 1;
   *host_bytes = *device_bytes = 0;
   const int cells = (ctx->vertices - 1) / 65536 + 1;
   // Align the record payload after the cell boundaries in each slot.
-  const std::size_t stride = (cells + 1) / 2 + ctx->pairs.capacity;
+  // With a complete CSR cache only the small row-end table still moves.
+  // Reuse the same pinned pages without allocating any pair payload.
+  const std::size_t stride = ctx->pairs.storage ?
+    std::size_t(ctx->pairs.capacity) + (cells + 1) / 2 + kUmapDueTileRows : 0;
   const auto gpu = 2 * stride * sizeof(std::uint64_t);
   const auto ram = gpu + sizeof(int) * kUmapPairRowPages * kUmapPairPageRows;
   const double minimum = gpu + 256. * 1024 * 1024 + 8. * ctx->capacity;
@@ -7031,7 +7044,7 @@ extern "C" int fastembedr_umap_pairs_pipeline(
   auto p = std::make_unique<UmapPairPipeline>();
   p->stride = stride;
   auto status = cudaMallocHost(&p->host, ram);
-  if (status == cudaSuccess) status = cudaMalloc(&p->device, gpu);
+  if (status == cudaSuccess && gpu) status = cudaMalloc(&p->device, gpu);
   if (status == cudaErrorMemoryAllocation) {
     cudaGetLastError();
     return 0;
@@ -7054,7 +7067,8 @@ extern "C" int fastembedr_umap_pairs_pipeline(
 extern "C" int fastembedr_umap_pairs_acquire(
     void* raw, int slot, int** ends, std::uint64_t** words) {
   auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
-  if (!ctx || !ctx->pipeline || slot < 0 || slot > 1 || !ends || !words)
+  if (!ctx || !ctx->pipeline || !ctx->pipeline->stride ||
+      slot < 0 || slot > 1 || !ends || !words)
     return 1;
   auto& p = *ctx->pipeline;
   if (check_cuda(cudaEventSynchronize(p.copied[slot]), "UMAP slot reuse"))
@@ -7063,6 +7077,185 @@ extern "C" int fastembedr_umap_pairs_acquire(
   *words = p.host + slot * p.stride + (cells + 1) / 2;
   *ends = reinterpret_cast<int*>(*words) - cells;
   return 0;
+}
+
+// Keep frequently sampled directed edges on the device. The cache starts
+// with one cumulative uint64 end per row, followed by lossless records.
+extern "C" int fastembedr_umap_hot_store(
+    void* raw, int first, int rows, const int* ends, const void* ids,
+    const void* weights, int edges, float threshold, std::uint64_t* stored) {
+  auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
+  if (!ctx || !ctx->pipeline || !ctx->pipeline->stride ||
+      ctx->dimensions != 2 || !ctx->csr_cache || !ctx->graph_cache ||
+      ctx->triangle || ctx->edges_uploaded || !ends || !stored ||
+      first != ctx->hot_rows || rows < 1 || rows > kUmapDueTileRows ||
+      rows > ctx->vertices - first || edges < 0 ||
+      edges > ctx->pairs.capacity || ends[rows - 1] != edges ||
+      (edges && (!ids || !weights)) || !(threshold >= 0.0f) ||
+      !std::isfinite(threshold) || (first && threshold != ctx->hot_threshold) ||
+      ctx->cache_capacity < static_cast<std::size_t>(ctx->vertices)) {
+    set_embedding_error("Invalid CUDA UMAP hot graph batch");
+    return 1;
+  }
+  auto* offsets = ctx->pipeline->host;
+  auto* packed = offsets + rows;
+  const auto* targets = static_cast<const std::uint32_t*>(ids);
+  const auto* values = static_cast<const unsigned char*>(weights);
+  const auto space = ctx->cache_capacity - ctx->vertices - ctx->hot_count;
+  int at = 0, used = 0;
+  for (int i = 0; i < rows; ++i) {
+    if (ends[i] < at || ends[i] > edges) return 1;
+    std::uint32_t previous = 0;
+    for (; at < ends[i]; ++at) {
+      const auto id = targets[at];
+      std::uint32_t bits;
+      float weight;
+      std::memcpy(&bits, values + 4ull * at, sizeof(bits));
+      std::memcpy(&weight, &bits, sizeof(weight));
+      if (id <= previous || id > static_cast<unsigned>(ctx->vertices) ||
+          !(weight >= 0.0f) || !std::isfinite(weight)) return 1;
+      previous = id;
+      if (weight < threshold) continue;
+      if (static_cast<std::size_t>(used) >= space) {
+        set_embedding_error("CUDA UMAP hot graph exceeds the cache");
+        return 1;
+      }
+      packed[used++] = (std::uint64_t(bits) << 32) | id;
+    }
+    offsets[i] = ctx->hot_count + used;
+  }
+  auto* cache = reinterpret_cast<std::uint64_t*>(ctx->graph_cache);
+  if (check_cuda(cudaMemcpy(cache + first, offsets, 8ull * rows,
+        cudaMemcpyHostToDevice), "UMAP hot row ends") ||
+      (used && check_cuda(cudaMemcpy(cache + ctx->vertices + ctx->hot_count,
+        packed, 8ull * used, cudaMemcpyHostToDevice), "UMAP hot edges")))
+    return 1;
+  ctx->hot_rows += rows;
+  ctx->hot_threshold = threshold;
+  *stored = ctx->hot_count += used;
+  return 0;
+}
+
+static UmapPairPipeline* umap_due_slot(void* raw, int slot) {
+  auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
+  if (!ctx || ctx->hot_rows != ctx->vertices || slot < 0 || slot > 1)
+    return nullptr;
+  return ctx->pipeline.get();
+}
+
+// Bounded search in the stable, 16-bit head keys of the due subset.
+// The consumed input slot has space for the complete row-end directory.
+__global__ void umap_cold_ends(const std::uint16_t* keys, int count,
+                               int* ends) {
+  const int row = blockIdx.x * blockDim.x + threadIdx.x;
+  int lo = 0, hi = count;
+  while (lo < hi) {
+    const int mid = lo + (hi - lo) / 2;
+    if (keys[mid] <= row) lo = mid + 1;
+    else hi = mid;
+  }
+  ends[row] = lo;
+}
+
+extern "C" int fastembedr_umap_due_buffer(
+    void* raw, int slot, int** ends, std::uint64_t** words) {
+  auto* p = umap_due_slot(raw, slot);
+  if (!p || p->filling[slot] ||
+      fastembedr_umap_pairs_acquire(raw, slot, ends, words)) return 1;
+  p->filling[slot] = true;
+  return 0;
+}
+
+extern "C" int fastembedr_umap_due_upload(
+    void* raw, int slot, int tile, int count) {
+  auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
+  auto* p = umap_due_slot(raw, slot);
+  if (!p || !p->filling[slot] || tile < 0 ||
+      tile > (ctx->vertices - 1) / kUmapDueTileRows ||
+      count < 0 || count > ctx->pairs.capacity) return 1;
+  const int cells = (ctx->vertices - 1) / kUmapDueTileRows + 1;
+  auto* words = p->host + slot * p->stride + (cells + 1) / 2;
+  auto* ends = reinterpret_cast<int*>(words) - cells;
+  const int records = ends[cells - 1];
+  if (count) {
+    if (fastembedr_umap_pairs_decode(raw, tile, count, records, records,
+          ends, words)) return 1;
+  } else if (records || ends[0] < 0 || !std::is_sorted(ends, ends + cells)) {
+    return 1;
+  }
+  auto* out = reinterpret_cast<int*>(p->device + slot * p->stride);
+  umap_cold_ends<<<kUmapDueTileRows / 256, 256>>>(
+    ctx->pairs.heads, count, out);
+  if (check_cuda(cudaGetLastError(), "CUDA UMAP due row ends")) return 1;
+  // Both slots share one sorted payload. Only the newest tile is valid.
+  p->due_tile[1 - slot] = -1;
+  p->due_tile[slot] = tile;
+  p->filling[slot] = false;
+  return 0;
+}
+
+// Find the kth target without decoding either row. The search interval
+// contains at most min(na, nb) + 1 splits of the first k targets.
+// Only the low 32 bits are keys. Upper weight bits stay unchanged.
+static __host__ __device__ __forceinline__ std::uint64_t umap_due_rank(
+    const std::uint64_t* a, int na, const std::uint64_t* b, int nb, int k) {
+  if (!nb) return a[k];
+  if (!na) return b[k];
+  int lo = k > nb ? k - nb : 0, hi = k < na ? k : na;
+  while (lo < hi) {
+    const int i = lo + (hi - lo) / 2;
+    if (unsigned(a[i]) <= unsigned(b[k - i - 1])) lo = i + 1;
+    else hi = i;
+  }
+  const int j = k - lo;
+  return j == nb || (lo < na && unsigned(a[lo]) <= unsigned(b[j])) ?
+    a[lo] : b[j];
+}
+
+__global__ void umap_due_kernel(float* layout, const std::uint64_t* hot,
+    const int* ends, const std::uint64_t* cold, int first, int rows,
+    EmbedParams p,
+    unsigned epoch, float cutoff) {
+  const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  if (row >= rows) return;
+  const int head = first + row, local = head % kUmapDueTileRows;
+  const auto h = head ? hot[head - 1] : 0;
+  const int c = local ? ends[local - 1] : 0;
+  const int na = static_cast<int>(hot[head] - h), nb = ends[local] - c;
+  const auto* a = hot + p.n + h;
+  const auto* b = cold + c;
+  // A long row can repeatedly move its source before earlier moves
+  // become visible. Bound simultaneous interactions on such rows.
+  const int lane = threadIdx.x & 31;
+  const int group = na + nb > warpSize ? 8 : warpSize;
+  for (int start = 0; start < na + nb; start += group) {
+    if (lane < group && start + lane < na + nb) {
+      const auto word = umap_due_rank(a, na, b, nb, start + lane);
+      const int id = static_cast<int>(static_cast<unsigned>(word));
+      const float w = __uint_as_float(static_cast<unsigned>(word >> 32));
+      umap_edge_2d<true>(layout, head, 0, &id, &w, nullptr, p, epoch, cutoff);
+    }
+    if (start + group < na + nb) __syncwarp();
+  }
+}
+
+extern "C" int fastembedr_umap_due_step(
+    void* raw, int slot, int first, int rows, int epoch, float cutoff) {
+  auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
+  auto* p = umap_due_slot(raw, slot);
+  if (!p || first < 0 || rows < 1 || rows > ctx->vertices - first ||
+      first / kUmapDueTileRows != p->due_tile[slot] ||
+      rows > kUmapDueTileRows - first % kUmapDueTileRows ||
+      epoch < 0 || epoch >= ctx->params.n_epochs ||
+      !std::isfinite(cutoff) || cutoff < 0.0f) return 1;
+  umap_due_kernel<<<(rows + 7) / 8, 256>>>(ctx->layout,
+    reinterpret_cast<const std::uint64_t*>(ctx->graph_cache),
+    reinterpret_cast<const int*>(p->device + slot * p->stride),
+    ctx->pairs.sorted ? ctx->pairs.sorted : ctx->pairs.values[0],
+    first, rows, ctx->params, epoch, cutoff);
+  return check_cuda(cudaGetLastError(), "CUDA scheduled UMAP row step") ||
+    check_cuda(cudaEventRecord(p->consumed[slot], nullptr),
+               "CUDA scheduled UMAP tile consumed");
 }
 
 extern "C" int fastembedr_umap_pairs_reserve(void* raw, int first,
@@ -7108,7 +7301,7 @@ extern "C" int fastembedr_umap_pairs_decode(
       ctx->filled != ctx->records ||
       sent != (ctx->triangle && tile >= ctx->corner ?
         ends[ctx->corner - 1] : records) ||
-      records + ends[tile] - (tile ? ends[tile - 1] : 0) != size) {
+      ends[tile] - (tile ? ends[tile - 1] : 0) != size - records) {
     set_embedding_error("Invalid CUDA reciprocal tile");
     return 1;
   }
@@ -7154,6 +7347,7 @@ extern "C" int fastembedr_umap_pairs_decode(
         values, size, 0, 16), "CUDA stable pair sort")) return 1;
   s.size = size;
   s.sorted = values.Current();
+  s.heads = keys.Current();
   return 0;
 }
 
@@ -7411,22 +7605,6 @@ extern "C" int fastembedr_massive_umap_cuda_step(
   return 0;
 }
 
-// Rows with a block of full-weight edges are active in every epoch.
-// Process those rows in small groups during expansion. Mark the consumed
-// slots in the private head buffer, leaving graph IDs and weights intact.
-__device__ __forceinline__ bool umap_dense_row(
-    const float* weights, int begin, int end, int lane, float maximum) {
-  const auto width = static_cast<int>(blockDim.x);
-  if (end - begin < width) return false;
-  int strong = 0;
-  for (auto j = static_cast<unsigned>(begin) + lane;
-       j < static_cast<unsigned>(end); j += warpSize)
-    strong += weights[j] >= maximum;
-  for (int d = warpSize / 2; d; d /= 2)
-    strong += __shfl_down_sync(0xffffffffu, strong, d);
-  return __shfl_sync(0xffffffffu, strong, 0) >= width;
-}
-
 template <typename Index, typename Row>
 __global__ void massive_umap_expand_csr_heads(Index* heads,
     const int* ends, Row first, int rows, float* layout = nullptr,
@@ -7440,23 +7618,22 @@ __global__ void massive_umap_expand_csr_heads(Index* heads,
   const auto begin = static_cast<std::size_t>(row == 0 ? 0 : ends[row - 1]);
   const auto end = static_cast<std::size_t>(ends[row]);
   const auto head = static_cast<Index>(first + row);
+  // Signed 32-bit CSR uses one warp per row. Work directly from the
+  // row ends and refresh the coordinates once per group of 32 edges.
+  // Wide CSR uses a separate kernel and still needs the explicit heads.
   if constexpr (std::is_signed_v<Index>) {
-    if (umap_dense_row(weights, begin, end, lane, p.max_weight)) {
-      for (auto i = begin + lane; i < end; i += lanes) heads[i] = -1;
-      for (auto i = begin + lane; i < end; i += lanes) {
-        if (dimensions == 2) {
-          umap_edge_2d<true>(layout, head, i, tails, weights, nullptr,
-            p, epoch, min_weight);
-        } else {
-          umap_edge_3d<true>(layout, head, i, tails, weights, nullptr,
-            p, epoch, min_weight);
-        }
+    for (auto i = begin + lane; i < end; i += lanes) {
+      if (dimensions == 2) {
+        umap_edge_2d<true>(layout, head, i, tails, weights, nullptr,
+          p, epoch, min_weight);
+      } else {
+        umap_edge_3d<true>(layout, head, i, tails, weights, nullptr,
+          p, epoch, min_weight);
       }
-      return;
     }
+  } else {
+    for (auto i = begin + lane; i < end; i += lanes) heads[i] = head;
   }
-  for (auto edge = begin + lane; edge < end; edge += lanes)
-    heads[edge] = head;
 }
 
 extern "C" int fastembedr_massive_umap_cuda_step_csr(
@@ -7464,7 +7641,7 @@ extern "C" int fastembedr_massive_umap_cuda_step_csr(
     const void* weights, int edges, int epoch, float min_weight,
     std::uint64_t first_edge, bool prepared) {
   auto* ctx = static_cast<MassiveUmapCudaContext*>(raw);
-  const bool use_cache = ctx && ctx->csr_cache &&
+  const bool use_cache = ctx && !ctx->hot_rows && ctx->csr_cache &&
     umap_csr_cache_contains(ctx->cache_capacity, first_edge, edges);
   const bool upload = tails && weights;
   if (!ctx || (ctx->graph_cache && !ctx->csr_cache) || row_ends == nullptr ||
@@ -7508,9 +7685,7 @@ extern "C" int fastembedr_massive_umap_cuda_step_csr(
   massive_umap_expand_csr_heads<<<(rows - 1) / rows_per_block + 1, threads>>>(
     ctx->heads, ends, first, rows, ctx->layout, d_tails, d_weights,
     ctx->dimensions, ctx->params, epoch, min_weight);
-  return check_cuda(cudaGetLastError(), "CUDA UMAP CSR head expansion") ||
-    massive_umap_cuda_launch<true>(ctx, ctx->heads, d_tails, d_weights,
-      nullptr, edges, epoch, min_weight) ||
+  return check_cuda(cudaGetLastError(), "CUDA UMAP CSR row step") ||
     (!replay && check_cuda(cudaDeviceSynchronize(), "CUDA UMAP CSR step"));
 }
 

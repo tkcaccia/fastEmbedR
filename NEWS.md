@@ -1,5 +1,9 @@
 # fastEmbedR 0.99.18
 
+* File-backed 2D CUDA UMAP can retain frequently sampled edges in VRAM.
+  When the cache is small, CPU workers select the remaining pairs due
+  in each epoch. The GPU restores both directions and merges the selected
+  pairs with the cached rows. The fit reports the transfer volume.
 * The 2D resident CUDA optimizer reads the updated coordinates between
   interactions. This limits repeated moves from an outdated position,
   including on rows with many neighbors.

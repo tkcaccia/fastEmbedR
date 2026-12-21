@@ -1359,7 +1359,9 @@ class FixedCsrGraphSource {
     Id previous = 0;
     fastembedr_csr_edge_tiles(begin, end, tile_edges,
       [&](std::uint64_t block, std::uint32_t items) {
-      auto [ids, values] = edge_buffers(block, items, value_bytes);
+      const auto buffers = edge_buffers(block, items, value_bytes);
+      const auto ids = buffers.first;
+      const auto values = buffers.second;
       fastembedr_csr_row_fragments(cursor, row_offset, block, items,
         [&](std::uint32_t first_local, std::uint32_t length,
             std::uint64_t next_row) {
@@ -8498,15 +8500,29 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   // Each owner keeps one host batch, plus two pinned upload buffers.
   const double edge_bytes = (multi_device ?
     16. + 2. * kUmapCudaScheduleBytes : 16.) * edge_capacity * ranks;
+  // Each COO reader loads the entire offset window before limiting the
+  // batch by edge count. Bound the window even for very sparse graphs.
+  const int coo_rows = std::min(chunk_rows, static_cast<int>(
+    std::min<std::uint64_t>(graph.vertices(), 65536)));
   const double owner_workspace = reciprocal && multi_device ?
     (ranks - 1) * (graph.pair_workspace() -
       umap_pairs::directory_bytes(graph.vertices())) : 0;
   const double target_bytes = graph.stored_index_size() == 8 ? 16.0 : 8.0;
   const double csr_bytes = target_bytes * edge_capacity +
     12.0 * row_capacity + 8.0;
+  // The scan below already visits every directed edge. Each source row
+  // has distinct targets. End the launch after the 16-row group where
+  // any target reaches 17 links, so at most 32 can update it together.
+  // Hash collisions can split a batch early but cannot miss a hot target.
+  constexpr std::uint64_t group = 16;
+  const bool protect = direct_csr && row_capacity > 32 && graph.vertices() > 32;
+  const auto slots = protect ? std::min<std::uint64_t>(
+    graph.vertices(), 1u << 18) : 0;
+  const auto groups = protect ? (graph.vertices() + group - 1) / group : 0;
   auto host_bytes = 128.0 * 1024 * 1024 + graph.pair_workspace() +
-    owner_workspace + staging_bytes +
-    (direct_csr ? std::max(edge_bytes, csr_bytes) : edge_bytes) +
+    owner_workspace + staging_bytes + slots + groups +
+    (direct_csr ? std::max(edge_bytes, csr_bytes) :
+      edge_bytes + 8.0 * (coo_rows + 1) * ranks) +
     (layout_storage == "managed" ?
       static_cast<double>(graph.vertices()) * dimensions * 4 : 0);
   if (!std::isfinite(memory_limit_bytes) ||
@@ -8522,11 +8538,40 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   // reach weight one, so the validation pass also sizes the device caches.
   const bool owners = reciprocal && multi_device;
   std::vector<unsigned long long> eligible(owners ? ranks : 0);
+  // Count directed weights during the mandatory validation pass. A
+  // single cutoff selects complete frequency bins without dropping ties.
+  const bool plan = use_counts && reciprocal && dimensions == 2 &&
+    protect && row_capacity % group == 0 && kUmapDueTileRows % row_capacity == 0 &&
+    n_epochs - start_epoch > 1 && graph.pair_reader()->cuda_capacity() > 0 &&
+    graph.pair_reader()->cuda_capacity() <= edge_capacity;
+  std::array<std::uint64_t, 1025> frequency{};
+  std::uint64_t nonempty = 0, last_source = graph.vertices();
   float max_weight = 0.0f;
+  std::vector<unsigned char> stops(groups);
+  std::vector<unsigned char> incidences(slots);
+  std::uint64_t reset_at = 0, stops_count = 0;
   auto scan = [&](float cutoff) {
     massive_umap_scan(graph, std::min(staged_rows, edge_capacity),
-      edge_capacity, [&](std::uint64_t source, std::uint64_t, float weight,
+      edge_capacity, [&](std::uint64_t source, std::uint64_t target,
+                         float weight,
                         std::uint64_t) {
+        if (protect) {
+          if (source >= reset_at) {
+            std::fill(incidences.begin(), incidences.end(), 0);
+            reset_at = (source / row_capacity + 1) * row_capacity;
+          }
+          const auto bucket = target & ((1u << 18) - 1);
+          if (!stops[source / group] && ++incidences[bucket] == 17) {
+            stops[source / group] = 1;
+            reset_at = std::min(reset_at, (source / group + 1) * group);
+            ++stops_count;
+          }
+        }
+        if (plan) {
+          if (last_source != source) ++nonempty;
+          last_source = source;
+          ++frequency[static_cast<int>(std::min(1.f, weight) * 1024)];
+        }
         max_weight = std::max(max_weight, weight);
         if (owners && weight >= cutoff) ++eligible[source / owner_rows];
       });
@@ -8595,8 +8640,10 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
         memory_limit_bytes), &decode_bytes));
   }
   std::size_t pinned = 0, transfer = 0;
-  if (decode_bytes) {
-    host_bytes += end_bytes;
+  const bool replay_rows = want_csr_cache && !multi_device &&
+    n_epochs - start_epoch > 1 && host_bytes + metadata < memory_limit_bytes;
+  if (decode_bytes || replay_rows) {
+    if (decode_bytes) host_bytes += end_bytes;
     const auto spare = memory_limit_bytes - host_bytes - metadata;
     const auto device_room = device_limit - decode_bytes -
       4. * graph.vertices() * dimensions - 16. * edge_capacity;
@@ -8614,7 +8661,25 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   if (cache == 0) csr_prefix = 0;
   if (cache < 0) massive_umap_cuda_check(1);
   const auto allocated_csr = csr_prefix;
-  if (pinned && csr_prefix > static_cast<unsigned>(edge_capacity))
+  // Keep the complete directed path when all edges already fit. A cache
+  // holding most pairs can also replay both directions without host scans.
+  std::uint64_t hot_count = 0, hot_expected = 0;
+  float threshold = 0.f;
+  if (plan && pinned && decode_bytes && nonempty == graph.vertices() &&
+      csr_prefix > graph.vertices() && csr_prefix * 3 < graph.edges()) {
+    for (int bin = 1024; bin > 0; --bin) {
+      if (frequency[bin] > csr_prefix - graph.vertices() - hot_expected)
+        break;
+      if (frequency[bin]) threshold = float(bin) / 1024.f;
+      hot_expected += frequency[bin];
+    }
+  }
+  const bool scheduled = threshold > 0 && graph.pair_reader()->admit_schedule(
+    memory_limit_bytes - host_bytes - metadata, memory_limit_bytes,
+    cpu_workers, threshold, max_weight, n_epochs);
+  if (scheduled) csr_prefix = 0;
+  if (!scheduled && decode_bytes && pinned &&
+      csr_prefix > static_cast<unsigned>(edge_capacity))
     csr_prefix -= graph.pair_reader()->pin_triangle(context.get(),
       csr_prefix, edge_capacity);
   double pair_cache = decode_bytes ? graph.pair_reader()->retain_cuda(
@@ -8673,15 +8738,27 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     int eligible;
   };
   constexpr std::size_t count_limit = 4 * 1024 * 1024 / sizeof(TileCount);
-  const bool reuse_counts = use_counts && direct_csr && csr_prefix < graph.edges();
+  const bool reuse_counts = !scheduled && use_counts && direct_csr &&
+    csr_prefix < graph.edges();
   const auto count_capacity = reuse_counts ? static_cast<std::size_t>(
     std::min({static_cast<double>(count_limit),
       (memory_limit_bytes - host_bytes) / sizeof(TileCount),
       static_cast<double>(graph.vertices()) + graph.edges() / edge_capacity})) : 0;
   std::vector<TileCount> tile_counts;
   tile_counts.reserve(count_capacity);
+  // Retain exactly the same high-incidence cuts on every replay.
+  const auto protected_rows = [&](std::uint64_t row) {
+    auto limit = std::min<std::uint64_t>(row_capacity,
+                                         graph.vertices() - row);
+    if (protect) {
+      limit = std::min<std::uint64_t>(limit, row_capacity - row % row_capacity);
+      for (auto pos = row / group; (pos + 1) * group < row + limit; ++pos)
+        if (stops[pos]) return (pos + 1) * group - row;
+    }
+    return limit;
+  };
   const auto verify_identity = [&]() {
-    if (count_capacity && graph_identity() != identity) {
+    if ((scheduled || count_capacity) && graph_identity() != identity) {
       Rcpp::stop("CUDA UMAP CSR source changed during optimization.");
     }
   };
@@ -8699,14 +8776,14 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   double owner_wall_seconds = 0;
 #ifdef FASTEMBEDR_HAS_NCCL
   std::vector<std::unique_ptr<CsrGraphSource>> rank_graphs;
-  // A full row block consumes chunk_rows rows. Two adjacent blocks
+  // A full row block consumes coo_rows rows. Two adjacent blocks
   // separated by the edge cap contain more than edge_capacity edges.
   // Oversized individual rows add at most one batch per full edge cap.
   // Account for one final partial block per owner.
   std::vector<std::size_t> batch_bounds(eligible.size());
   double batch_bytes = 0;
   for (std::size_t r = 0; r < eligible.size(); ++r) {
-    const auto bound = 3 + owner_rows / chunk_rows +
+    const auto bound = 3 + owner_rows / coo_rows +
       3 * (graph.edges() / edge_capacity);
     batch_bounds[r] = std::min<std::uint64_t>(eligible[r], bound);
     batch_bytes += sizeof(int) * batch_bounds[r];
@@ -8767,7 +8844,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
             }
             auto& reader = rank ? *rank_graphs[rank - 1] : graph;
             return massive_umap_rank_epoch(reader,
-              context.get(), rank, owner_rows, chunk_rows,
+              context.get(), rank, owner_rows, coo_rows,
               edge_capacity, min_weight, max_weight, epoch);
           }));
       }
@@ -8796,7 +8873,38 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       Rcpp::checkUserInterrupt();
     } else
 #endif
-    if (cache && !csr_prefix && epoch > start_epoch) {
+    if (scheduled && epoch > start_epoch) {
+      verify_identity();
+      auto& reader = *graph.pair_reader();
+      for (std::uint64_t row = 0; row < graph.vertices();) {
+        const auto tile = static_cast<int>(row / kUmapDueTileRows);
+        const int slot = tile % 2;
+        if (!(row % kUmapDueTileRows)) {
+          const auto began = std::chrono::steady_clock::now();
+          int* ends = nullptr;
+          std::uint64_t* words = nullptr;
+          massive_umap_cuda_check(fastembedr_umap_due_buffer(
+            context.get(), slot, &ends, &words));
+          const auto due = reader.due_tile(tile, epoch, ends, words);
+          massive_umap_cuda_check(fastembedr_umap_due_upload(
+            context.get(), slot, tile, static_cast<int>(due)));
+          uploaded_edges += due;
+          graph_visit_seconds += std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - began).count();
+          Rcpp::checkUserInterrupt();
+        }
+        const auto rows = protected_rows(row);
+        const auto began = std::chrono::steady_clock::now();
+        massive_umap_cuda_check(fastembedr_umap_due_step(context.get(),
+          slot, static_cast<int>(row), static_cast<int>(rows), epoch,
+          min_weight));
+        device_step_seconds += std::chrono::duration<double>(
+          std::chrono::steady_clock::now() - began).count();
+        row += rows;
+      }
+      edge_visits += cached_edge_visits;
+      verify_identity();
+    } else if (cache && !csr_prefix && epoch > start_epoch) {
       const auto began = std::chrono::steady_clock::now();
       massive_umap_cuda_check(
         fastembedr_massive_umap_cuda_cache_replay(context.get(), epoch));
@@ -8809,7 +8917,8 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       for (std::uint64_t first = 1; first <= graph.vertices();) {
         const auto visit_started = std::chrono::steady_clock::now();
         const unsigned char* offsets = nullptr;
-        const auto rows = graph.bounded_rows(first, row_capacity,
+        const auto limit = protected_rows(first - 1);
+        const auto rows = graph.bounded_rows(first, limit,
                                              edge_capacity, true, &offsets);
         const auto before_steps = device_step_seconds;
         // A high-degree row can span batches and exhaust the count cache
@@ -8835,6 +8944,19 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
                   eligible = saved.eligible;
               }
               ++tile_index;
+            }
+            if (scheduled) {
+              const auto before = hot_count;
+              massive_umap_cuda_check(fastembedr_umap_hot_store(context.get(),
+                static_cast<int>(first - 1), static_cast<int>(rows),
+                row_ends.data(), ids, values, edges, threshold, &hot_count));
+              uploaded_bytes += 8. * (rows + hot_count - before);
+              uploaded_edges += hot_count - before;
+              cached_edge_visits += eligible;
+              if (epoch == 0) {
+                edge_visits += eligible;
+                return;
+              }
             }
             const bool keep = umap_csr_cache_contains(csr_prefix, block, edges);
             if (count_capacity && epoch == 0 && !keep) {
@@ -8879,13 +9001,15 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
         first += rows;
         Rcpp::checkUserInterrupt();
       }
+      if (scheduled && hot_count != hot_expected)
+        Rcpp::stop("CUDA UMAP scheduled cache count changed.");
       if (csr_prefix && epoch > start_epoch)
         edge_visits += cached_edge_visits;
       verify_identity();
     } else {
       const double before_visits = edge_visits;
       for (std::uint64_t first = 1; first <= graph.vertices();) {
-        const auto rows = graph.bounded_rows(first, chunk_rows,
+        const auto rows = graph.bounded_rows(first, coo_rows,
                                              edge_capacity, true);
         int active = 0;
         auto flush = [&]() {
@@ -8922,18 +9046,18 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       }
       if (cache) cached_edge_visits = edge_visits - before_visits;
     }
+    const auto finalizing = std::chrono::steady_clock::now();
     int epoch_status = 1;
 #ifdef FASTEMBEDR_HAS_NCCL
-    if (multi_device) {
-      const auto began = std::chrono::steady_clock::now();
+    if (multi_device)
       epoch_status = fastembedr_massive_umap_multigpu_finish_epoch(
         context.get());
-      finalization_block_seconds += std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - began).count();
-    } else
+    else
 #endif
       epoch_status = fastembedr_massive_umap_cuda_finish_epoch(
         context.get());
+    finalization_block_seconds += std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - finalizing).count();
     massive_umap_cuda_check(epoch_status);
     if (epoch == start_epoch && reciprocal)
       Rcpp::Rcout << "  CUDA UMAP completed epoch " << epoch + 1
@@ -8972,9 +9096,25 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     Rcpp::Named("cached_csr_edges") = static_cast<double>(csr_cached_used),
     Rcpp::Named("eligibility_metadata_bytes") =
       static_cast<double>(tile_counts.capacity()) * sizeof(TileCount));
+  if (direct_csr) {
+    stream_resources["incoming_cuts"] = static_cast<double>(stops_count);
+    stream_resources["row_page_bytes"] = static_cast<double>(pinned - transfer);
+  }
   if (!multi_device && reciprocal) graph.pair_stats(stream_resources);
   if (decode_bytes) {
     const auto& pairs = *graph.pair_reader();
+    if (scheduled) {
+      stream_resources["device_frequent_edges"] = double(hot_count);
+      stream_resources["frequent_weight_threshold"] = threshold;
+      stream_resources["scheduled_cold_edges"] =
+        double(pairs.scheduled_words());
+      stream_resources["scheduled_cold_records"] =
+        double(pairs.scheduled_records());
+      stream_resources["scheduled_tiles_processed"] =
+        double(pairs.scheduled_tiles());
+      stream_resources["scheduled_tile_uploads"] =
+        double(pairs.scheduled_uploads());
+    }
     stream_resources["device_cached_pairs"] =
       static_cast<double>(pairs.device_pairs());
     stream_resources["pair_gather_workers"] = pairs.gather_workers();
@@ -8997,10 +9137,10 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     Rcpp::Named("optimizer_row_bits") = 32,
     Rcpp::Named("endpoint_index_bits") = 32,
     Rcpp::Named("device_graph_cache_bytes") =
-      csr_prefix ? 8.0 * allocated_csr :
+      allocated_csr ? 8.0 * allocated_csr :
         cache ? 16.0 * graph.edges() : owner_device_bytes,
     Rcpp::Named("stream_resources") = stream_resources,
-    Rcpp::Named("graph_feeder") = csr_prefix ? "cached_csr_device" :
+    Rcpp::Named("graph_feeder") = allocated_csr ? "cached_csr_device" :
       (cache ? "cached_device" : multi_device ? "concurrent_owner" :
         direct_csr ? "csr_rows" : "serial"),
     Rcpp::Named("devices") = device_ids,

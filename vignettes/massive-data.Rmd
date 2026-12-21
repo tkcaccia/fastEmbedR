@@ -197,6 +197,24 @@ The phase count and update limit are independent of cache size.
 Use `fit$parameters$synchronized_clipping` to identify the rule. A
 resident fit and a file-backed fit can produce different layouts.
 
+For 2D file-backed UMAP on a single CUDA device, the optimizer can
+keep frequently sampled edges in VRAM when the full graph does not fit.
+During graph validation it counts the weights in each frequency range.
+The cache holds complete groups of weights within the memory budget.
+CPU workers scan the remaining pairs for each epoch and transfer only
+those due for an update. A pair within one tile travels once for both
+directions. The GPU orders the selected edges by source and merges them
+with the cached neighbors in target order. This preserves the fuzzy
+weights and sampling dates. Concurrent updates can give different
+coordinates even with the same seed.
+
+The fit reports the number of cached edges in
+`fit$resources$device_frequent_edges` when this strategy is active.
+`graph_upload_payload_bytes` counts host-to-device graph transfers.
+Operating-system caching determines how much of the graph must be
+read from disk. Compare elapsed time across runs because GPU execution
+overlaps with host preparation.
+
 Resident matrix and saved KNN fits need a fresh start after interruption.
 A resident CPU fit from a prepared fuzzy graph can checkpoint completed
 epochs and reload the graph on resume. The file-backed route also supports

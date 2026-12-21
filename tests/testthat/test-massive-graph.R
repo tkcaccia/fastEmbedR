@@ -3972,6 +3972,8 @@ test_that("coordinated UMAP budgets padded device layouts", {
         plan, built, "memory")
     expect_identical(single$resources$graph_feeder,
         "concurrent_owner")
+    expect_identical(single$resources$device_step_timing_scope,
+        "host_pack_copy_enqueue_and_slot_wait")
     expect_equal(single$resources$device_buffer_bytes, 3L * 156L + 5L * slots)
     expect_equal(single$resources$pinned_batch_bytes, 5L * slots)
     plan$devices <- NULL
@@ -3984,6 +3986,13 @@ test_that("coordinated UMAP budgets padded device layouts", {
             expect_identical(standard$resources$graph_feeder,
                 "serial")
             expect_identical(standard$gpu_devices, 1L)
+            built$stream_resources <- list(scheduled_tile_uploads = 3)
+            result <- list(nrow = 13L, ncol = 3L, resources = list(),
+                parameters = list(resumed_from_epoch = 25L))
+            resumed <- fastEmbedR:::massive_umap_cuda_result(
+                result, plan, built, "memory")
+            expect_identical(resumed$resources$device_step_timing_scope,
+                "host_submission_and_wait")
         },
         massive_cuda_memory_cpp = function() list(device = 1L),
         .package = "fastEmbedR"
@@ -4017,19 +4026,20 @@ test_that("coordinated UMAP budgets padded device layouts", {
         .package = "fastEmbedR"
     )
     graph$n_edges <- 1000L
+    # Each COO worker also holds the four offsets for its three rows.
     limit <- 128 * 1024^2 + 3 * 3 * 4 + 16 * 20
     with_mocked_bindings(
         {
             capacity <- fastEmbedR:::massive_umap_cuda_capacity
             expect_equal(capacity(graph, 156, 3L, limit,
-                3L, "memory", 0L), 8L)
+                3L, "memory", 0L), 7L)
             expect_equal(capacity(graph, 156, 3L, limit,
-                3L, "memory", 0:1), 4L)
+                3L, "memory", 0:1), 3L)
             expect_equal(capacity(graph, 156, 3L, limit,
-                3L, "memory", NULL), 20L)
+                3L, "memory", NULL), 18L)
             graph$max_degree <- 100L
             expect_equal(capacity(graph, 156, 3L, limit,
-                3L, "memory", 0L), 8L)
+                3L, "memory", 0L), 7L)
         },
         massive_auto_cuda_free = function(...) 1e12,
         massive_cuda_memory_cpp = function() list(free_bytes = 1e12),
@@ -4044,6 +4054,8 @@ test_that("CUDA UMAP reserves compressed readers before sizing batches", {
     # 16 tiles, 136 cells. Each owner needs 64 MiB plus 4 MiB of scratch.
     fixed <- 128 * mib + 8192 * 2 * 4 + 137 * 8
     owner <- 68 * mib
+    offsets <- 8 * (8192 + 1)
+    guard <- 2^18 + ceiling(graph$n_vertices / 16)
     capacity <- fastEmbedR:::massive_umap_cuda_capacity
     batch <- function(ram, devices)
         capacity(graph, 8e6, 8192L, ram, 2L, "memory", devices,
@@ -4051,16 +4063,20 @@ test_that("CUDA UMAP reserves compressed readers before sizing batches", {
     with_mocked_bindings(
         {
             expect_equal(batch(200 * mib, 0L),
-                floor((200 * mib - fixed - owner) / 40))
-            expect_equal(batch(fixed + 2 * owner + 80 * 100, 0:1), 100L)
-            expect_error(batch(fixed + 2 * owner + 79, 0:1), "budget")
-            expect_equal(batch(fixed + owner + 20 * 100 + 8, NULL), 100L)
+                floor((200 * mib - fixed - owner - offsets) / 40))
+            expect_equal(batch(fixed + 2 * (owner + offsets) +
+                80 * 100, 0:1), 100L)
+            expect_error(batch(fixed + 2 * (owner + offsets) +
+                79, 0:1), "budget")
+            expect_equal(batch(fixed + owner + guard + 20 * 100 +
+                8, NULL), 100L)
             expect_equal(batch(512 * mib, 0:1), 1000000L)
             expect_equal(batch(512 * mib, NULL), 1000000L)
             # A sparse tile directory also requires per-owner read-ahead.
             graph$n_edges <- 1e6
             sparse <- 8e6 + 4 * mib + 16 * 8 * (8192 + 2)
-            expect_equal(batch(fixed + 2 * sparse + 80, 0:1), 1L)
+            expect_equal(batch(fixed + 2 * (sparse + offsets) +
+                80, 0:1), 1L)
             graph$storage <- "csr"
             expect_equal(batch(200 * mib, 0L), 1000000L)
         },
@@ -4068,6 +4084,35 @@ test_that("CUDA UMAP reserves compressed readers before sizing batches", {
         massive_cuda_memory_cpp = function() list(free_bytes = 1e12),
         .package = "fastEmbedR"
     )
+})
+
+test_that("CUDA UMAP guards only CSR batches of more than 32 rows", {
+    local_mocked_bindings(
+        massive_auto_cuda_free = function(...) 1e12,
+        massive_cuda_memory_cpp = function() list(free_bytes = 1e12),
+        .package = "fastEmbedR")
+    fit <- function(bytes, n = 33, chunk = 64L, devices = NULL,
+            dtype = "uint32", csr = TRUE) {
+        graph <- list(n_vertices = n, n_edges = 1000, index_dtype = dtype)
+        limit <- 128 * 1024^2 + min(chunk, 8192) * 8 + bytes
+        fastEmbedR:::massive_umap_cuda_capacity(graph, 8 * n, chunk,
+            limit, 2L, "memory", devices, csr = csr)
+    }
+    # For 33 vertices, the map takes 33 bytes and the flags take three.
+    guard <- 33 + 3
+    expect_identical(fit(20 * 32 + 7), 31L)
+    expect_identical(fit(20 * 32 + 8), 32L)
+    expect_identical(fit(20 * 33 + 7 + guard), 32L)
+    expect_identical(fit(20 * 33 + 8 + guard), 33L)
+    expect_identical(fit(20 * 33 + 8, n = 32), 33L)
+    expect_identical(fit(8 * 33 + 12 * 32 + 8, chunk = 32L), 33L)
+    expect_identical(fit(28 * 33 + 8 + guard, dtype = "uint64"), 33L)
+    expect_identical(fit(16 * 100 + guard, chunk = 33L), 100L)
+    # The COO offset window is capped by both the graph and 65,536 rows.
+    expect_identical(fit(8 * 34 + 40, devices = 0L), 1L)
+    expect_error(fit(8 * 34 + 39, devices = 0L), "budget")
+    expect_identical(fit(8 * 65537 + 16, n = 1e9, chunk = 1e5,
+        csr = FALSE), 1L)
 })
 
 test_that("coordinated t-SNE budgets one edge buffer per device", {
