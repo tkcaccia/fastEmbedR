@@ -217,9 +217,12 @@ four and the number of blocks, recorded in
 the same coordinates. With multiple phases, the Euclidean length of
 each point's update is bounded per phase by the smaller of four times
 the current learning rate and 16 divided by the phase count.
-A single phase limits each update to length 16. File-backed CPU fits
-use one phase even when the graph fits in cache. The two schedules can
-yield different coordinates with the same seed.}
+File-backed CPU fits apply a single update per epoch, even if
+the graph fits in RAM. Above 1,024 rows its length is limited to
+the smaller of 16 and 16 times the current learning rate. This is
+the sum of the four phase limits. At most 1,024 rows use a single
+phase with a fixed limit of 16 on both storage routes. Different
+phase schedules can yield different coordinates with the same seed.}
 
 \item{ef_search}{CPU HNSW search effort for experimental massive landmark
 UMAP. Zero uses the faissR preset. A positive value requires CPU HNSW

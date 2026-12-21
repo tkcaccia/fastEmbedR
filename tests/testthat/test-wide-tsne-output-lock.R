@@ -53,7 +53,20 @@ test_that("wide t-SNE can reserve a prefix after a real process stops", {
     suppressWarnings(parallel::mccollect(worker))
     worker <- NULL
     expect_true(file.exists(lock))
-    retry <- full_backed_wide_tsne_lock(output)
+    # The worker pipe can close before the kernel releases its file
+    # lock. Wait only for this transient contention after SIGKILL.
+    deadline <- proc.time()[[3L]] + 2
+    repeat {
+        retry <- tryCatch(full_backed_wide_tsne_lock(output),
+            error = function(e) {
+                if (!grepl("may own this prefix", conditionMessage(e)))
+                    stop(e)
+                NULL
+            })
+        if (!is.null(retry) || proc.time()[[3L]] >= deadline) break
+        Sys.sleep(0.02)
+    }
+    expect_false(is.null(retry))
     expect_error(full_backed_wide_tsne_lock(output), "may own this prefix")
     wide_tsne_output_unlock_cpp(retry$lock)
     expect_false(file.exists(lock))

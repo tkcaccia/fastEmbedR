@@ -6855,14 +6855,15 @@ massive_umap_synchronized_phase(Graph& graph, int phase, int phases,
   parallel_rows(graph.vertices(), workers,
     [&](std::uint64_t begin, std::uint64_t end, int worker) {
       try {
+        std::uint64_t positive = 0, negative = 0;
         const auto update = [&](std::uint64_t head, std::uint64_t tail,
             int negatives, std::uint64_t sample_edge) {
           const int sampled = massive_umap_synchronized_edge(
             layout, delta, head, tail, dimensions, a, b, gamma,
             alpha, scale, negatives, graph.vertices(), seed,
             epoch, sample_edge);
-          ++counts[worker].first;
-          counts[worker].second += sampled;
+          ++positive;
+          negative += sampled;
         };
         const auto due = [&](float weight) {
           // Only positive, eligible weights reach this scheduler.
@@ -6876,7 +6877,7 @@ massive_umap_synchronized_phase(Graph& graph, int phase, int phases,
           std::uint64_t local_avx_batches = 0;
 #endif
           const auto apply_batch = [&] {
-            counts[worker].second += batch.flush(layout, delta, dimensions,
+            negative += batch.flush(layout, delta, dimensions,
               a, b, gamma, alpha, scale, graph.vertices(), seed, epoch
 #ifdef FASTEMBEDR_UMAP_SYNC_AVX2_HOST
               , kernel, local_avx_batches
@@ -6884,22 +6885,25 @@ massive_umap_synchronized_phase(Graph& graph, int phase, int phases,
               );
           };
           const auto visit =
-            [&](std::uint64_t head, std::uint64_t tail, float weight,
+            [&](std::uint64_t head, std::uint64_t tail, int negatives,
                 std::uint64_t forward, std::uint64_t reverse) {
-              const int negatives = due(weight);
-              if (negatives < 0) return;
               if (round_to_nearest) {
                 batch.enqueue(layout, dimensions, graph.vertices(), seed,
                   epoch, head, tail, negatives, forward, reverse);
                 if (batch.count == 12) apply_batch();
-                counts[worker].first += 2;
+                positive += 2;
               } else {
                 update(head, tail, negatives, forward);
                 update(tail, head, negatives, reverse);
               }
             };
-          if (phases == 1) {
-            graph.visit_active(begin, end, visit);
+          // The lower endpoint owns each reciprocal pair. Contiguous
+          // row ranges leave the last workers with far fewer pairs.
+          // Reuse resident stripes even for a single cached pass when
+          // every worker can receive at least one full stripe.
+          if (phases == 1 && (workers == 1 ||
+              graph.vertices() < kUmapStripeRows * workers)) {
+            graph.visit_active(begin, end, due, visit);
           } else {
             const auto span = kUmapStripeRows * phases;
             auto first = span * worker +
@@ -6907,7 +6911,7 @@ massive_umap_synchronized_phase(Graph& graph, int phase, int phases,
             for (; first < graph.vertices(); first += span * workers) {
               const auto last = std::min(first + kUmapStripeRows,
                 graph.vertices());
-              graph.visit_active(first, last, visit);
+              graph.visit_active(first, last, due, visit);
             }
           }
           apply_batch();
@@ -6933,6 +6937,7 @@ massive_umap_synchronized_phase(Graph& graph, int phase, int phases,
             first += rows;
           }
         }
+        counts[worker] = {positive, negative};
       } catch (...) {
         errors[worker] = std::current_exception();
       }
@@ -6953,8 +6958,10 @@ massive_umap_synchronized_phase(Graph& graph, int phase, int phases,
           if (phase + 1 < phases)
             delta[base + axis].store(0, std::memory_order_relaxed);
         }
-        // Shrink the total phase limit as the learning rate falls.
-        const double limit = phases == 1 ? 16.0 :
+        // A single streamed pass accumulates all four stripes. Allow
+        // the same total movement as four sequential resident steps.
+        const double limit = graph.vertices() <= kUmapStripeRows ? 16.0 :
+          phases == 1 ? std::min(16.0, 16.0 * alpha) :
           std::min(16.0 / phases, 4.0 * alpha);
         const double step = massive_umap_l2_coefficient(
           1.0, squared_step, limit);
@@ -7374,6 +7381,7 @@ List massive_umap_cpu_fit(Graph& graph, int row_bits,
     Rcpp::Named("synchronized_clipping") =
       cpu_update != "synchronized" ? "" :
       phases > 1 ? "l2_interaction_and_tapered_phase" :
+      graph.vertices() > kUmapStripeRows ? "l2_tapered_total" :
         "l2_interaction_and_epoch",
     Rcpp::Named("resident_update_strategy") =
       reciprocal && std::fegetround() == FE_TONEAREST ?
@@ -7390,8 +7398,8 @@ List massive_umap_cpu_fit(Graph& graph, int row_bits,
       cpu_cache;
     built["reciprocal_graph"] = true;
   }
+  if (cpu_update == "synchronized") built["synchronized_phases"] = phases;
   if constexpr (reciprocal) {
-    built["synchronized_phases"] = phases;
     built["synchronized_negative_force"] = avx_batches > 0 ? "avx2" : "scalar";
     built["synchronized_avx2_negative_batches"] =
       static_cast<double>(avx_batches);
@@ -10647,20 +10655,30 @@ std::vector<float> massive_umap_spectral_fit(std::uint64_t n,
       auto interleave = [&](auto begin, auto end, int) {
         for (auto row = begin; row < end; ++row)
           for (int c = 0; c < count; ++c)
-            product[row * count + c] = columns[c * n + row];
+            product[row * count + c] =
+              std::exchange(columns[c * n + row], 0.0);
       };
       if (!ritz) team.run(n, workers, interleave);
       const auto* src = ritz ? columns : product.data();
       auto* dst = ritz ? product.data() : columns;
       const std::uint64_t step = ritz ? n : 1;
       const int stride = ritz ? 1 : count;
-      std::fill_n(dst, n * count, 0.0);
+      if (ritz) std::fill_n(dst, n * count, 0.0);
       scan([&](std::uint64_t a, std::uint64_t b, float weight) {
         const double ab = weight * inv_degree[a] * inv_degree[b];
         const double ba = weight * inv_degree[b] * inv_degree[a];
-        for (int c = 0; c < count; ++c) {
-          dst[a * count + c] += ab * src[b * stride + c * step];
-          dst[b * count + c] += ba * src[a * stride + c * step];
+        if (count == 8 && !ritz) {
+          // Expose the complete 2D panel to the vectorizer. Arithmetic
+          // within each individual column stays in edge order.
+          for (int c = 0; c < 8; ++c) {
+            dst[a * 8 + c] += ab * src[b * 8 + c];
+            dst[b * 8 + c] += ba * src[a * 8 + c];
+          }
+        } else {
+          for (int c = 0; c < count; ++c) {
+            dst[a * count + c] += ab * src[b * stride + c * step];
+            dst[b * count + c] += ba * src[a * stride + c * step];
+          }
         }
       }, interrupt);
       if (ritz) return;

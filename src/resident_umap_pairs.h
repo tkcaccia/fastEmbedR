@@ -329,8 +329,8 @@ public:
         packed = true;
     }
 
-    template<class Fn>
-    void visit_active(Count first, Count end, Fn consume) const {
+    template<class Schedule, class Fn>
+    void visit_active(Count first, Count end, Schedule due, Fn consume) const {
         if (!packed || first > end || end > n)
             throw std::invalid_argument("Invalid active graph slice");
         Count overflow = std::lower_bound(overflow_pos.begin(),
@@ -355,8 +355,12 @@ public:
                 const float weight = codec.active_split() ?
                     bits_float(separate_weights[pos]) :
                     codec.active_weight(word);
-                consume(static_cast<Vertex>(a), b, weight, forward++,
-                        active_base[b] + rank);
+                // Only a scheduled edge needs the remote row offset.
+                const int draws = due(weight);
+                if (draws >= 0)
+                    consume(static_cast<Vertex>(a), b, draws, forward,
+                            active_base[b] + rank);
+                ++forward;
             }
         }
     }

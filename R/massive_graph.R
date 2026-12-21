@@ -901,7 +901,7 @@ massive_graph_sort_run <- function(x, plan, method, perplexity,
         plan, state, x$k, massive_graph_sort_record_bytes(x)) else NULL
     corrections <- embedding_graph_corrections(x)
     limit <- plan$limit
-    if (!is.null(corrections)) limit <- limit - object.size(corrections)
+    if (!is.null(corrections)) limit <- limit - utils::object.size(corrections)
     built <- massive_symmetrize_graph_cpp(x$indices_path,
         x$values_path, x$n_vertices, x$k, plan$prefix,
         as.double(limit), method, perplexity, workers, resume,

@@ -51,6 +51,9 @@
 #'   `"synchronized"` accumulates deterministic CPU updates. Resident graphs
 #'   use up to four phases per epoch, as described in [umap()].
 #'   File-backed graphs retain one update per epoch even when cached.
+#'   Above 1,024 rows this update has a length limit of 16 times the
+#'   current learning rate, capped at 16. Smaller graphs retain the
+#'   fixed limit of 16. The fit reports the phase count and rule.
 #' @param layout_storage `"memory"` (default), `"mmap"` for a writable
 #'   mapping, or `"managed"` for explicit CUDA unified memory. Managed
 #'   storage may page between host and GPU and requires a supporting GPU.
@@ -320,6 +323,8 @@ massive_umap_result <- function(plan, graph, init, built, saved,
 }
 
 massive_umap_backend_result <- function(result, plan, built, layout_storage) {
+    if (plan$backend == "cpu" && plan$cpu_update == "synchronized")
+        result$resources$synchronized_phases <- built$synchronized_phases
     if (plan$backend == "cpu" && isTRUE(built$reciprocal_graph)) {
         result$native_backend_used <- built$backend_used
         result$resources$effective_cpu_workers <- built$cpu_graph_workers
@@ -352,7 +357,7 @@ massive_umap_resident_result <- function(result, built) {
         "resident_spectral_basis_columns", "resident_spectral_iterations",
         "resident_spectral_product_columns", "resident_spectral_workers",
         "resident_spectral_reformat_seconds", "synchronized_negative_force",
-        "synchronized_avx2_negative_batches", "synchronized_phases")
+        "synchronized_avx2_negative_batches")
     result$resources <- c(result$resources, built[fields])
     result
 }

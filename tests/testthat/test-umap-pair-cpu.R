@@ -90,3 +90,41 @@ test_that("resident matrix UMAP retains each reciprocal CPU pair once", {
         pair$weights, 2L, 2L, .1, 5L, 1, 1, 3L, 1L, 1, 4L, FALSE,
         pairs = TRUE), "pair endpoints")
 })
+
+test_that("CPU single-pass updates agree across workers and graph caches", {
+    root <- tempfile("single-pass-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    n <- 4097L
+    knn <- cpu_pair_example(root, n)
+    pair <- umap_pair_graph(knn, file.path(root, "pair"), "available", 2L)
+    csr <- massive_umap_fuzzy_graph(knn, file.path(root, "csr"),
+        sort_method = "bucketed", memory_limit = "available", n.cores = 2L)
+    for (d in 2:3) {
+        path <- tempfile(tmpdir = root, fileext = ".f32")
+        set.seed(7L)
+        writeBin(stats::rnorm(n * d), path, size = 4L, endian = "little")
+        init <- massive_matrix(path, n, d)
+        fit <- function(g, cores, mode = "memory") {
+            out <- tempfile(tmpdir = root, fileext = ".f32")
+            z <- massive_umap_optimize(g, init, out,
+                n_epochs = 11L, n.cores = cores, chunk_rows = 401L,
+                memory_limit = "available", cpu_update = "synchronized",
+                seed = 27L, layout_storage = mode)
+            expect_identical(z$resources$synchronized_phases, 1L)
+            expect_identical(z$parameters$synchronized_clipping,
+                "l2_tapered_total")
+            if (identical(g$storage, "reciprocal") && mode == "memory") {
+                expect_identical(z$native_backend_used,
+                    "native_cpu_umap_reciprocal_cached")
+                expect_gt(z$resources$cpu_graph_cache_bytes, 0)
+            }
+            expect_equal(file.size(out), 4 * n * d)
+            list(z$updates, readBin(out, "raw", 4L * n * d))
+        }
+        control <- fit(csr, 2L)
+        expect_identical(fit(pair, 1L), control)
+        expect_identical(fit(pair, 3L), control)
+        expect_identical(fit(pair, 3L, "mmap"), control)
+    }
+})

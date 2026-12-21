@@ -188,7 +188,14 @@ Resident CPU UMAP with a saved graph and `cpu_update = "synchronized"`
 applies accumulated updates up to four times per epoch. The fit records
 the phase count in `fit$resources$synchronized_phases`. File-backed CPU
 fits with synchronized updates apply them once per epoch, even when the
-graph fits in cache. The layouts can therefore differ across routes.
+graph fits in cache. For more than 1,024 rows, the limit on the length
+of that single update decreases with the learning rate. This reduces
+late jumps by observations that receive many simultaneous updates.
+When a reciprocal graph fits in RAM, assigning successive blocks of
+rows to different workers helps distribute the pairs more evenly.
+The phase count and update limit are independent of cache size.
+Use `fit$parameters$synchronized_clipping` to identify the rule. A
+resident fit and a file-backed fit can produce different layouts.
 
 Resident matrix and saved KNN fits need a fresh start after interruption.
 A resident CPU fit from a prepared fuzzy graph can checkpoint completed

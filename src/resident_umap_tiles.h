@@ -4,11 +4,12 @@
  */
 #pragma once
 
-#include <condition_variable>
+#include <atomic>
 #include <exception>
 #include <mutex>
 #include <thread>
 
+#include "parallel_executor.h"
 #include "resident_umap_pairs.h"
 
 namespace resident_umap {
@@ -17,6 +18,7 @@ constexpr Count max_spectral_tile_rows = Count(1) << 16;
 
 struct SpectralTiles {
     Count rows, width, tiles, groups, pairs, stripe;
+    int stripe_workers;
 
     template<class Vertex>
     SpectralTiles(const ResidentPairsT<Vertex>& graph, int workers)
@@ -31,6 +33,11 @@ struct SpectralTiles {
             const auto last = std::min(rows, first + width);
             stripe = std::max(stripe, offsets[last] - offsets[first]);
         }
+        // Scratch arrays share the space normally occupied by one
+        // spectral column. A single large stripe is budgeted separately.
+        const Count slots = rows / (stripe + std::max(tiles, width));
+        stripe_workers = static_cast<int>(std::clamp<Count>(slots, 1,
+            std::min<Count>(workers, tiles)));
     }
 
     static Count triangular(Count n) {
@@ -52,42 +59,6 @@ struct SpectralTiles {
     }
 };
 
-class WaveBarrier {
-    std::mutex lock;
-    std::condition_variable changed;
-    const unsigned workers;
-    unsigned arrived = 0;
-    bool phase = false;
-    std::exception_ptr failure;
-
-public:
-    explicit WaveBarrier(unsigned count) : workers(count) {}
-
-    bool next() {
-        std::unique_lock<std::mutex> hold(lock);
-        if (failure) return false;
-        const bool previous = phase;
-        if (++arrived == workers) {
-            arrived = 0;
-            phase = !phase;
-            changed.notify_all();
-        } else {
-            changed.wait(hold, [&] { return failure || phase != previous; });
-        }
-        return !failure;
-    }
-
-    void cancel(std::exception_ptr error) {
-        std::lock_guard<std::mutex> hold(lock);
-        if (!failure) failure = error;
-        changed.notify_all();
-    }
-
-    void rethrow() const {
-        if (failure) std::rethrow_exception(failure);
-    }
-};
-
 template<class Vertex>
 class TiledWeights {
     SpectralTiles shape;
@@ -106,27 +77,42 @@ class TiledWeights {
         }
     }
 
+    template<class Work, class Interrupt>
+    void regroup(Count size, Work block, Interrupt interrupt) {
+        ParallelExecutor team(shape.stripe_workers);
+        auto task = [&](auto, auto, int rank) {
+            std::vector<Count> cursor(size), scratch(shape.stripe);
+            for (Count low = rank; low < shape.tiles;
+                 low += shape.stripe_workers) {
+                block(low, cursor, scratch);
+                if (!rank) interrupt();
+            }
+        };
+        team.run(shape.stripe_workers, shape.stripe_workers, task);
+    }
+
 public:
     // Source CSR has already passed the exact reciprocal audit.
-    // Stable regrouping rewrites one low-source tile at a time in place.
+    // Each worker stably regroups a disjoint stripe in place.
     template<class Interrupt>
     TiledWeights(SpectralTiles spec, WeightedRows raw, Interrupt interrupt)
         : shape(spec), codec(spec.rows), starts(spec.groups + 1),
           pairs(std::move(raw.pairs)) {
-        std::vector<Count> cursor(shape.tiles), scratch(shape.stripe);
-        for (Count low = 0; low < shape.tiles; ++low) {
+        starts.back() = shape.pairs;
+        regroup(shape.tiles, [&](Count low, auto& cursor, auto& scratch) {
             const Count first = low * shape.width;
             const Count last = std::min(shape.rows, first + shape.width);
             const Count begin = raw.offsets[first], end = raw.offsets[last];
             const Count group0 = shape.index(low, low);
             for (Count pos = begin; pos < end; ++pos) {
                 const Count high = codec.raw_target(pairs[pos]) / shape.width;
-                ++starts[group0 + (high - low) + 1];
+                ++starts[group0 + (high - low)];
             }
+            Count offset = begin;
             for (Count high = low; high < shape.tiles; ++high) {
                 const Count group = group0 + (high - low);
-                cursor[high] = starts[group] - begin;
-                starts[group + 1] += starts[group];
+                cursor[high] = offset - begin;
+                offset += std::exchange(starts[group], offset);
             }
             for (Count a = first; a < last; ++a) {
                 for (Count pos = raw.offsets[a]; pos < raw.offsets[a + 1];
@@ -141,25 +127,25 @@ public:
                 }
             }
             std::copy_n(scratch.begin(), end - begin, pairs.begin() + begin);
-            interrupt();
-        }
+        }, interrupt);
     }
 
     template<class Interrupt>
     WeightedRows restore(Interrupt interrupt) && {
         std::vector<Count> rows(shape.rows + 1);
-        std::vector<Count> cursor(shape.width), scratch(shape.stripe);
-        for (Count low = 0; low < shape.tiles; ++low) {
+        rows.back() = shape.pairs;
+        regroup(shape.width, [&](Count low, auto& cursor, auto& scratch) {
             const Count first = low * shape.width;
             const Count rows_here = std::min(shape.rows - first, shape.width);
             const Count group0 = shape.index(low, low);
             const Count begin = starts[group0];
             const Count end = starts[group0 + (shape.tiles - low)];
             for (Count pos = begin; pos < end; ++pos)
-                ++rows[first + static_cast<std::uint16_t>(pairs[pos]) + 1];
+                ++rows[first + static_cast<std::uint16_t>(pairs[pos])];
+            Count offset = begin;
             for (Count row = 0; row < rows_here; ++row) {
-                cursor[row] = rows[first + row] - begin;
-                rows[first + row + 1] += rows[first + row];
+                cursor[row] = offset - begin;
+                offset += std::exchange(rows[first + row], offset);
             }
             for (Count high = low; high < shape.tiles; ++high) {
                 const Count group = group0 + (high - low);
@@ -175,31 +161,53 @@ public:
                 }
             }
             std::copy_n(scratch.begin(), end - begin, pairs.begin() + begin);
-            interrupt();
-        }
+        }, interrupt);
         return {std::move(rows), std::move(pairs)};
     }
 
     template<class Apply, class Interrupt>
     void visit(int workers, const Apply& apply, Interrupt interrupt) const {
-        WaveBarrier barrier(workers);
-        const Count last = shape.tiles - 1;
-        // A tile sees other tiles in increasing order as low + high grows.
-        // Each wave has exclusive writers for both endpoints of every edge.
+        // Tile (a,b) depends only on (a,b-1) and (a-1,b). The first
+        // dependency is local, the second is published by the preceding
+        // lane. Each endpoint still visits its neighbors in CSR order.
+        struct alignas(64) Lane {
+            std::atomic<Count> next{0};
+        };
+        std::vector<Lane> lanes(workers);
+        std::atomic<bool> stop{false};
+        std::exception_ptr failure;
+        std::mutex lock;
+        const auto cancel = [&] {
+            std::lock_guard<std::mutex> hold(lock);
+            if (!failure) failure = std::current_exception();
+            stop.store(true);
+        };
         const auto task = [&](int rank) {
             try {
-                for (Count wave = 0; wave <= 2 * last; ++wave) {
-                    if (rank == 0 && (wave & 15) == 0) interrupt();
-                    const Count low = wave > last ? wave - last : 0;
-                    const Count length = wave / 2 + 1 - low;
-                    const Count from = low + length * rank / workers;
-                    const Count to = low + length * (rank + 1) / workers;
-                    for (Count a = from; a < to; ++a)
-                        visit_tile(a, wave - a, apply);
-                    if (!barrier.next()) return;
+                const auto& prior = lanes[(rank + workers - 1) % workers];
+                for (Count a = rank; a < shape.tiles; a += workers) {
+                    Count group = shape.index(a, a);
+                    Count needed = a ? shape.index(a - 1, a) + 1 : 0;
+                    for (Count b = a; b < shape.tiles; ++b) {
+                        if (stop.load(std::memory_order_relaxed)) return;
+                        if (rank == 0 && ((b - a) & 255) == 0) interrupt();
+                        if (a) {
+                            unsigned polls = 0;
+                            while (prior.next.load(std::memory_order_acquire)
+                                   < needed) {
+                                if (stop.load()) return;
+                                if (!(++polls & 127u))
+                                    std::this_thread::yield();
+                            }
+                            ++needed;
+                        }
+                        visit_tile(a, b, apply);
+                        lanes[rank].next.store(++group,
+                                               std::memory_order_release);
+                    }
                 }
             } catch (...) {
-                barrier.cancel(std::current_exception());
+                cancel();
             }
         };
         std::vector<std::thread> team;
@@ -208,10 +216,10 @@ public:
             for (int i = 1; i < workers; ++i) team.emplace_back(task, i);
             task(0);
         } catch (...) {
-            barrier.cancel(std::current_exception());
+            cancel();
         }
         for (auto& worker : team) worker.join();
-        barrier.rethrow();
+        if (failure) std::rethrow_exception(failure);
     }
 };
 

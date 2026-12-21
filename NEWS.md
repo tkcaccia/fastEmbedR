@@ -1,3 +1,14 @@
+# fastEmbedR 0.99.18
+
+* Resident CPU UMAP prepares spectral products in parallel. Independent
+  graph tiles can be processed together while preserving the order of
+  contributions to each observation.
+* File-backed CPU UMAP with synchronized updates still applies one update
+  per epoch. Above 1,024 rows, the maximum step length decreases with the
+  learning rate. The fit reports the phase count and step limit rule.
+* CPU workers share cached reciprocal pairs more evenly. The optimizer
+  skips unnecessary row lookups for pairs with no update in an epoch.
+
 # fastEmbedR 0.1
 
 * When the graph exceeds the CUDA cache, file-backed fuzzy UMAP can

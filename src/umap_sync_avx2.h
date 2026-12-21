@@ -152,6 +152,32 @@ FASTEMBEDR_SYNC_AVX2_TARGET inline LaneGradients gradients4(const float* layout,
     return result;
 }
 
+// Round each contribution away from zero at exact half-integers, just
+// like llround. Four integral terms of magnitude <= 2^50 sum exactly in
+// binary64. Larger or nonfinite terms use the checked scalar conversion.
+FASTEMBEDR_SYNC_AVX2_TARGET inline std::int64_t fixed_sum4(
+    const double* values, double scale) {
+    const auto x = _mm256_mul_pd(_mm256_load_pd(values), _mm256_set1_pd(scale));
+    const auto sign = _mm256_set1_pd(-0.0);
+    const auto mag = _mm256_andnot_pd(sign, x);
+    const auto safe = _mm256_cmp_pd(mag, _mm256_set1_pd(0x1p50), _CMP_LE_OQ);
+    if (_mm256_movemask_pd(safe) != 15) {
+        std::int64_t sum = 0;
+        for (int i = 0; i < 4; ++i)
+            sum += massive_umap_fixed_delta(values[i], scale);
+        return sum;
+    }
+    const auto whole = _mm256_floor_pd(mag);
+    const auto up = _mm256_cmp_pd(_mm256_sub_pd(mag, whole),
+                                  _mm256_set1_pd(0.5), _CMP_GE_OQ);
+    const auto rounded = _mm256_or_pd(_mm256_and_pd(x, sign),
+        _mm256_add_pd(whole, _mm256_and_pd(up, _mm256_set1_pd(1.0))));
+    const auto pair = _mm_add_pd(_mm256_castpd256_pd128(rounded),
+                                 _mm256_extractf128_pd(rounded, 1));
+    return static_cast<std::int64_t>(_mm_cvtsd_f64(
+        _mm_add_sd(pair, _mm_unpackhi_pd(pair, pair))));
+}
+
 template <int Dimensions>
 FASTEMBEDR_SYNC_AVX2_TARGET int avx_negatives(const float* layout,
     std::uint64_t head, int dimensions, double a, double b, double gamma,
@@ -176,6 +202,14 @@ FASTEMBEDR_SYNC_AVX2_TARGET int avx_negatives(const float* layout,
             sampled += massive_umap_pair_negatives(layout, head, dimensions,
                 a, b, gamma, alpha, scale, 4, vertices, seed, epoch, first,
                 channels, ids);
+            continue;
+        }
+        // Positive distances exclude self-samples, even for tied rows.
+        if (group.due == 15) {
+            for (int axis = 0; axis < Dimensions; ++axis)
+                channels[axis] += fixed_sum4(group.gradients[axis], scale);
+            sampled += 4;
+            ++vector_batches;
             continue;
         }
         bool applied = false;

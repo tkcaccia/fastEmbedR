@@ -93,7 +93,10 @@ route does not pool VRAM for inputs larger than one device.}
 \item{cpu_update}{\code{"sgd"} (default) retains ordered in-place updates;
 \code{"synchronized"} accumulates deterministic CPU updates. Resident graphs
 use up to four phases per epoch, as described in \code{\link[=umap]{umap()}}.
-File-backed graphs retain one update per epoch even when cached.}
+File-backed graphs retain one update per epoch even when cached.
+Above 1,024 rows this update has a length limit of 16 times the
+current learning rate, capped at 16. Smaller graphs retain the
+fixed limit of 16. The fit reports the phase count and rule.}
 
 \item{resident_graph}{Keep a validated reciprocal CPU graph in RAM.}
 
