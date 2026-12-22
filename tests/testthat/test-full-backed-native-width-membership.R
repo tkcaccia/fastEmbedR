@@ -12,6 +12,7 @@ write_width_pipeline_knn <- function(prefix, rows, k, wide) {
 test_that("one-call UMAP replays native wide memberships into sorting", {
     work <- tempfile("wide-umap-native-pipeline-")
     dir.create(work)
+    work <- normalizePath(work, mustWork = TRUE)
     on.exit(unlink(work, recursive = TRUE), add = TRUE)
     input <- file.path(work, "input.f32")
     output <- file.path(work, "fit.f32")
@@ -51,9 +52,12 @@ test_that("one-call UMAP replays native wide memberships into sorting", {
     marker <- "stop after native membership before global sort"
     expect_error(run(FALSE), marker)
     state <- readRDS(file.path(work, "fit.pipeline.rds"))
+    canonical <- function(paths) normalizePath(paths, winslash = "/",
+        mustWork = TRUE)
     expect_identical(state$stages$knn$identity$paths,
-        c(wide, paste0(prefix, ".distances.f32")))
-    expect_identical(state$stages$membership$identity$paths, c(wide, weight))
+        canonical(c(wide, paste0(prefix, ".distances.f32"))))
+    expect_identical(state$stages$membership$identity$paths,
+        canonical(c(wide, weight)))
     narrow <- paste0(prefix, ".indices.u32")
     expect_true(file.create(narrow))
     expect_error(run(TRUE), marker)

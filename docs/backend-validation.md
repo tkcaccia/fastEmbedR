@@ -15,7 +15,7 @@ CUDA use explicitly labelled self-hosted runners:
 The project-owned labels ensure that accelerator jobs are not scheduled on a
 machine without the requested hardware. Larger scientific benchmarks remain
 in the separate
-[`fastEmbedR-extra`](https://github.com/tkcaccia/fastEmbedR-extra)
+[`fastEmbed-extra`](https://github.com/tkcaccia/fastEmbed-extra)
 repository.
 
 Runner registration and custom labels follow GitHub's
@@ -31,16 +31,9 @@ Hardware statements use three non-interchangeable labels:
 | Hardware smoke/correctness testing | The exact commit builds, executes the requested backend without fallback, passes numerical checks, and completes package tests on the named device | Representative throughput or scalability |
 | Build-level architectural compatibility | The toolchain accepts the target and package plus linked libraries contain compatible device code | Successful execution, numerical correctness, or performance on that device |
 
-At the current manuscript freeze, Metal performance evidence is limited to
-seven datasets on one Apple M3 system. No performance claim is transferred to
-another Apple Silicon generation. Other Apple Silicon configurations meeting
-the documented macOS/Xcode contract are compatibility targets until strict
-device evidence is archived. For CUDA, the historical broad benchmark used an
-NVIDIA L40S (`sm_89`), and a current numerical diagnostic executed on an RTX
-5060 Ti (`sm_120`). User-selected `FASTEMBEDR_CUDA_ARCH` values and linked
-library architecture lists remain build-level claims until the corresponding
-GPU executes the strict workflow; scientific performance requires the full
-benchmark separately.
+A device listed in a build configuration still needs a successful run
+on that hardware. Each benchmark report identifies the processor or GPU
+model on which the timings were recorded.
 
 ## Evidence Contract
 

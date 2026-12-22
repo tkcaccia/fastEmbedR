@@ -132,7 +132,7 @@ massive_graph_publication_finish <- function(paths, state) {
     remove <- c(remain, owned, intersect(entries, paste0(staging, ".tmp")))
     if (length(remove) && !all(file.remove(remove))) stop(
         "Cannot retire graph publication staging files.", call. = FALSE)
-    if (dir.exists(paths$work) && !file.remove(paths$work))
+    if (dir.exists(paths$work) && !massive_graph_remove_empty_cpp(paths$work))
         stop("Cannot retire graph publication work directory.", call. = FALSE)
     massive_graph_publication_match(finals, expected)
     graph$file_identity <- massive_checkpoint_file_identity(paths$payload)

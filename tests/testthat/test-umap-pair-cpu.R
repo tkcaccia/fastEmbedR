@@ -30,16 +30,23 @@ test_that("paired CPU fits keep both SGD and synchronized update order", {
         fit <- function(g, sync, resident = FALSE, mode = "memory")
             massive_umap_optimize(g, ref$layout, out(), n_epochs = 13L,
                 seed = 42L, chunk_rows = 19L, memory_limit = "available",
-                backend = "cpu", n.cores = if (sync) 3L else 1L,
+                backend = "cpu", n.cores = if (sync) test_workers(3L) else 1L,
                 cpu_update = if (sync) "synchronized" else "sgd",
                 resident_graph = resident, layout_storage = mode)
         expect_identical(raw(fit(csr, FALSE)), raw(fit(paired, FALSE)))
         control <- fit(csr, TRUE)
-        for (candidate in list(fit(paired, TRUE), fit(paired, TRUE, TRUE),
-                fit(paired, TRUE, mode = "mmap"))) {
+        candidates <- list(fit(paired, TRUE), fit(paired, TRUE, TRUE))
+        if (.Platform$OS.type == "windows") {
+            expect_error(fit(paired, TRUE, mode = "mmap"),
+                "Writable UMAP mmap is unavailable")
+        } else {
+            candidates[[3L]] <- fit(paired, TRUE, mode = "mmap")
+        }
+        for (candidate in candidates) {
             expect_identical(raw(control), raw(candidate))
             expect_identical(control$updates, candidate$updates)
-            expect_equal(candidate$resources$effective_cpu_workers, 3L)
+            expect_equal(candidate$resources$effective_cpu_workers,
+                test_workers(3L))
             expect_gt(candidate$resources$cpu_graph_cache_bytes, 0)
         }
     }
@@ -124,7 +131,12 @@ test_that("CPU single-pass updates agree across workers and graph caches", {
         }
         control <- fit(csr, 2L)
         expect_identical(fit(pair, 1L), control)
-        expect_identical(fit(pair, 3L), control)
-        expect_identical(fit(pair, 3L, "mmap"), control)
+        expect_identical(fit(pair, test_workers(3L)), control)
+        if (.Platform$OS.type == "windows") {
+            expect_error(fit(pair, test_workers(3L), "mmap"),
+                "Writable UMAP mmap is unavailable")
+        } else {
+            expect_identical(fit(pair, test_workers(3L), "mmap"), control)
+        }
     }
 })

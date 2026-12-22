@@ -249,29 +249,9 @@ evaluation_reference_cache_path <- function(cache_dir,
 }
 
 evaluation_data_fingerprint <- function(x) {
-    nr <- nrow(x)
-    nc <- ncol(x)
-    rows <- unique(as.integer(round(seq.int(1L, nr, length.out = min(
-        17L,
-        nr
-    )))))
-    cols <- unique(as.integer(round(seq.int(1L, nc, length.out = min(
-        17L,
-        nc
-    )))))
-    payload <- list(
-        dim = c(nr, nc),
-        sample = as.numeric(x[rows, cols, drop = FALSE]),
-        row_sums = as.numeric(rowSums(x[rows, , drop = FALSE])),
-        col_sums = as.numeric(colSums(x[, cols, drop = FALSE]))
-    )
     path <- tempfile("fastembedr-eval-fingerprint-", fileext = ".bin")
     on.exit(unlink(path), add = TRUE)
-    con <- file(path, open = "wb")
-    tryCatch(
-        writeBin(serialize(payload, NULL, version = 2L), con),
-        finally = close(con)
-    )
+    saveRDS(x, path, compress = FALSE, version = 2L)
     as.character(unname(tools::md5sum(path)))
 }
 
@@ -310,17 +290,16 @@ get_or_compute_evaluation_reference <- function(x_high,
                                                 max_k,
                                                 dataset = "dataset",
                                                 use_cache = TRUE,
-                                                cache_dir = file.path(
-                                                    "results",
-                                                    "cache"
-                                                ),
+                                                cache_dir = tempdir(),
                                                 force_recompute = FALSE,
                                                 backend = "cpu",
                                                 n_threads = NULL) {
     max_k <- validate_evaluation_max_k(max_k, nrow(x_high))
-    cache_path <- evaluation_reference_path(
-        x_high, max_k, dataset, cache_dir, backend
-    )
+    cache_path <- if (isTRUE(use_cache)) {
+        evaluation_reference_path(x_high, max_k, dataset, cache_dir, backend)
+    } else {
+        NA_character_
+    }
     if (isTRUE(use_cache) && !isTRUE(force_recompute) && file.exists(
         cache_path
     )) {
@@ -415,7 +394,7 @@ global_metric_sample <- function(x_high, embedding, sample_size, seed) {
 
 global_metric_distances <- function(sample, seed, n_threads) {
     keep <- sample$keep
-    pair_total <- length(keep) * (length(keep) - 1L) / 2
+    pair_total <- as.double(length(keep)) * (length(keep) - 1L) / 2
     max_pairs <- min(pair_total, 250000L)
     if (pair_total <= max_pairs) {
         return(list(
@@ -559,7 +538,9 @@ local_density_radius_metrics <- function(high_distances,
 #' Trustworthiness and continuity use their standard rank-penalty definitions.
 #' Local rank metrics are computed exactly on a deterministic subsample so the
 #' function does not allocate all-pairs matrices for the complete dataset.
+#' Both queries and candidate neighbors come from the same local sample.
 #' Float32 inputs are sampled before conversion to a dense double matrix.
+#' Global correlations and stress use at most 250,000 pairs of sampled rows.
 #'
 #' @param x_high High-dimensional input, usually scaled data or PCA scores.
 #' @param embedding Low-dimensional embedding matrix.
@@ -568,17 +549,20 @@ local_density_radius_metrics <- function(high_distances,
 #' @param k Neighbor sizes used for structure metrics.
 #' @param primary_k Neighbor size used for scalar trustworthiness, continuity,
 #'   label accuracy, rare-class recall, density summaries, and rank-error
-#'   metrics. The default `NULL` preserves the historical k = 15 behavior when
-#'   possible.
+#'   metrics. The default is 15 or the largest requested size if smaller.
+#'   The reported `primary_k` also respects the rank limit of the local sample.
 #' @param reference_nn Optional precomputed high-dimensional nearest-neighbor
-#'   list. It may include a self-neighbor column.
+#'   list. It may include a self-neighbor column. When the local sample
+#'   excludes rows, neighbors are recomputed within that sample.
 #' @param sample_size_for_global_metrics Maximum deterministic subsample size
-#'   for all-pairs global distance metrics.
+#'   for global distance metrics.
 #' @param sample_size_for_local_metrics Maximum deterministic subsample size for
 #'   local trustworthiness, continuity, and neighbor preservation metrics.
+#'   The effective sample must contain 3 to 5,000 observations.
 #' @param use_cache Cache the high-dimensional reference neighbors used by
 #'   quality metrics.
-#' @param cache_dir Directory for quality-metric reference-neighbor cache files.
+#' @param cache_dir Directory for optional reference-neighbor cache files.
+#'   The default uses the temporary directory for this R session.
 #' @param force_recompute Ignore cached quality reference neighbors.
 #' @param seed Random seed recorded in the output and used for subsampling.
 #' @param method Method name recorded in the output.
@@ -588,6 +572,9 @@ local_density_radius_metrics <- function(high_distances,
 #' @param dataset Dataset name recorded in the output.
 #' @return A one-row data frame with local, global, label-aware, batch-aware,
 #'   and metadata columns. Per-class recall is also attached as an attribute.
+#'   A named preservation score is `NA` if the requested neighborhood is
+#'   too large for the local rank calculation, which requires
+#'   `3 * k < 2 * local_sample_size - 1`.
 #' @examples
 #' x <- scale(as.matrix(iris[, 1:4]))
 #' metrics <- evaluate_embedding(
@@ -595,8 +582,9 @@ local_density_radius_metrics <- function(high_distances,
 #'     labels = iris$Species, k = 5,
 #'     sample_size_for_local_metrics = 100,
 #'     sample_size_for_global_metrics = 100,
-#'     seed = 1
+#'     seed = 1, n.cores = 1
 #' )
+#' metrics[c("trustworthiness", "continuity", "knn_preservation_5")]
 #' @export
 evaluate_embedding <- function(x_high, embedding, labels = NULL,
                                 batch = NULL, k = c(15L, 30L, 50L),
@@ -608,7 +596,7 @@ evaluate_embedding <- function(x_high, embedding, labels = NULL,
                                     2000L, nrow(x_high)
                                 ),
                                 use_cache = FALSE,
-                                cache_dir = file.path("results", "cache"),
+                                cache_dir = tempdir(),
                                 force_recompute = FALSE, seed = NA_integer_,
                                 method = NA_character_, backend = NA_character_,
                                 n.cores = NULL, dataset = NA_character_) {
@@ -702,11 +690,10 @@ prepare_evaluation_sample <- function(input, k, primary_k,
                                         sample_size, seed) {
     k_state <- normalize_evaluation_k(k, primary_k)
     metric_seed <- if (is.na(seed)) 4L else as.integer(seed)
-    requested_size <- finite_sample_size(sample_size, nrow(input$x))
-    minimum_rows <- floor((3 * max(k_state$requested) + 1) / 2) + 1L
-    local_size <- min(
-        nrow(input$x), max(requested_size, minimum_rows)
-    )
+    local_size <- finite_sample_size(sample_size, nrow(input$x))
+    if (local_size < 3L || local_size > 5000L) {
+        stop("Local metrics require 3 to 5000 sampled rows.", call. = FALSE)
+    }
     keep <- sample_indices(nrow(input$x), local_size, metric_seed)
     local_x <- embedding_dense_double_matrix(
         input$x[keep, , drop = FALSE]
@@ -715,14 +702,11 @@ prepare_evaluation_sample <- function(input, k, primary_k,
         input$embedding[keep, , drop = FALSE]
     )
     max_standard_k <- floor((2L * nrow(local_x) - 2L) / 3L)
-    eval_k <- pmin(k_state$requested, max_standard_k)
-    names(eval_k) <- paste0("knn_preservation_", k_state$requested)
-    max_k <- max(eval_k)
-    primary <- if (is.null(k_state$primary)) {
-        min(15L, max_k)
-    } else {
-        min(as.integer(k_state$primary), max_k)
-    }
+    limit <- min(max_standard_k, max(k_state$requested))
+    primary <- min(k_state$primary %||% 15L, limit)
+    eval_k <- unique(c(k_state$requested, primary))
+    names(eval_k) <- paste0("knn_preservation_", eval_k)
+    max_k <- max(eval_k[eval_k <= limit])
     list(
         keep = keep, x = local_x, embedding = local_embedding,
         labels = if (is.null(input$labels)) NULL else input$labels[keep],
@@ -830,12 +814,13 @@ evaluation_label_state <- function(labels) {
 }
 
 evaluation_structure_metrics <- function(sample, neighbors) {
+    sizes <- sample$eval_k[sample$eval_k <= sample$max_k]
     by_k <- exact_structure_metrics_cpp(
-        sample$x, sample$embedding, as.integer(sample$eval_k),
+        sample$x, sample$embedding, as.integer(sizes),
         as.integer(neighbors$n_threads)
     )
-    primary_idx <- which.min(abs(sample$eval_k - sample$primary_k))
-    preservation <- by_k[, "knn_preservation"]
+    primary_idx <- match(sample$primary_k, sizes)
+    preservation <- by_k[match(sample$eval_k, sizes), "knn_preservation"]
     names(preservation) <- names(sample$eval_k)
     list(
         primary = by_k[primary_idx, , drop = TRUE],

@@ -52,25 +52,26 @@ test_that("preprocessing PCA uses package-native RSVD", {
 
 test_that("wide embedding PCA uses requested CPU cores", {
     set.seed(40)
+    workers <- test_workers(4L)
     x <- matrix(rnorm(80L * 300L), 80L, 300L)
     single <- fastEmbedR:::run_embedding_pca(x, 3L, "cpu", 40L, 1L)
-    parallel <- fastEmbedR:::run_embedding_pca(x, 3L, "cpu", 40L, 4L)
+    parallel <- fastEmbedR:::run_embedding_pca(x, 3L, "cpu", 40L, workers)
     expect_equal(single$n_threads, 1L)
-    expect_equal(parallel$n_threads, 4L)
+    expect_equal(parallel$n_threads, workers)
     expect_equal(parallel$scores, single$scores, tolerance = 1e-3)
 
     prepared <- fastEmbedR:::prepare_umap_matrix(
-        x, FALSE, 3L, 40L, "cpu", 4L
+        x, FALSE, 3L, 40L, "cpu", workers
     )
     expect_equal(ncol(prepared$prepared$data), 3L)
     expect_equal(prepared$prepared$preprocess$pca_backend, "cpu_rsvd")
 
     umap_fit <- umap(
-        x, n_neighbors = 10L, pca_dims = 3L, n.cores = 4L,
+        x, n_neighbors = 10L, pca_dims = 3L, n.cores = workers,
         backend = "cpu", seed = 40L
     )
     tsne_fit <- tsne(
-        x, perplexity = 10L, pca_dims = 3L, n.cores = 4L,
+        x, perplexity = 10L, pca_dims = 3L, n.cores = workers,
         backend = "cpu", seed = 40L,
         early_exaggeration_iter = 5L, n_iter = 10L
     )
@@ -80,7 +81,7 @@ test_that("wide embedding PCA uses requested CPU cores", {
     expect_true(all(is.finite(tsne_fit$layout)))
 
     unchanged <- fastEmbedR:::prepare_embedding_data(
-        x, FALSE, NULL, 40L, backend = "cpu", n.cores = 4L
+        x, FALSE, NULL, 40L, backend = "cpu", n.cores = workers
     )
     expect_true(is.na(unchanged$preprocess$pca_dims))
     expect_equal(dim(unchanged$data), dim(x))
@@ -88,16 +89,17 @@ test_that("wide embedding PCA uses requested CPU cores", {
 
 test_that("explicit PCA core counts are honored on Fashion-width input", {
     set.seed(401)
+    workers <- test_workers(16L)
     x <- matrix(rnorm(384L * 784L), 384L, 784L)
     single <- pca(
         x, ncomp = 2L, backend = "cpu", n.cores = 1L, seed = 401L
     )
     parallel <- pca(
-        x, ncomp = 2L, backend = "cpu", n.cores = 16L, seed = 401L
+        x, ncomp = 2L, backend = "cpu", n.cores = workers, seed = 401L
     )
-    expect_identical(parallel$n.cores_requested, 16L)
-    expect_identical(parallel$n.cores_effective, 16L)
-    expect_identical(parallel$n_threads, 16L)
+    expect_identical(parallel$n.cores_requested, workers)
+    expect_identical(parallel$n.cores_effective, workers)
+    expect_identical(parallel$n_threads, workers)
     expect_equal(parallel$scores, single$scores, tolerance = 1e-3)
 })
 
@@ -945,6 +947,7 @@ test_that("CPU UMAP and t-SNE return genuine three-dimensional layouts", {
 
 test_that("UMAP records the CPU request and the native optimizer team", {
     set.seed(911)
+    workers <- test_workers(40L)
     x <- matrix(rnorm(240 * 5), nrow = 240)
     d <- as.matrix(stats::dist(x))
     diag(d) <- Inf
@@ -956,12 +959,12 @@ test_that("UMAP records the CPU request and the native optimizer team", {
     )
     prepared <- prepare_umap_knn(
         indices, distances,
-        backend = "cpu", n.cores = 40,
+        backend = "cpu", n.cores = workers,
         graph_mode = "fuzzy"
     )
-    expect_identical(prepared$config$n.cores_requested, 40L)
-    expect_identical(prepared$config$n.cores_effective, 40L)
-    expect_identical(prepared$config$n_threads, 40L)
+    expect_identical(prepared$config$n.cores_requested, workers)
+    expect_identical(prepared$config$n.cores_effective, workers)
+    expect_identical(prepared$config$n_threads, workers)
 
     layout <- umap_knn(prepared, backend = "cpu", n.cores = 2L, seed = 911L)
     cfg <- attr(layout, "fastEmbedR_config")

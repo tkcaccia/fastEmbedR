@@ -12,24 +12,27 @@ test_that("Metal decodes reciprocal edges in spectral and optimizer order", {
     writeBin(rep(seq_len(k) / k, n), paste0(prefix, ".distances.f32"),
         size = 4L, endian = "little")
     x <- massive_knn_graph(prefix, n, k)
-    pair <- umap_pair_graph(x, file.path(root, "pair"), "1GB", 4L)
+    workers <- test_workers(4L)
+    # This fixture has three 32,768-row projection blocks.
+    projection_workers <- min(workers, 3L)
+    pair <- umap_pair_graph(x, file.path(root, "pair"), "1GB", workers)
     csr <- massive_umap_fuzzy_graph(x, file.path(root, "csr"),
-        sort_method = "bucketed", n.cores = 4L, memory_limit = "1GB")
+        sort_method = "bucketed", n.cores = workers, memory_limit = "1GB")
     expect_equal(pair$n_edges, csr$n_edges)
     start <- function(g, name, d, limit = 2^30) {
         massive_spectral_init_stream_cpp(g$offsets_path,
             g$indices_path, g$weights_path, n,
             file.path(root, paste0(name, d, "-start.f32")),
             d, 4L, 33L, 8192L, limit, use_metal = TRUE,
-            cpu_workers = if (name == "full") 4L else 1L,
+            cpu_workers = if (name == "full") workers else 1L,
             reciprocal = identical(g$storage, "reciprocal"))
     }
     for (d in 2:3) {
         raw <- start(csr, "raw", d)
         full <- start(pair, "full", d)
-        expect_equal(full$metal_projection_workers, 3L)
-        expect_equal(full$cpu_graph_workers, 4L)
-        expect_equal(full$metal_fill_workers, 3L)
+        expect_equal(full$metal_projection_workers, projection_workers)
+        expect_equal(full$cpu_graph_workers, workers)
+        expect_equal(full$metal_fill_workers, projection_workers)
         expect_true(full$metal_scaled_weights)
         expect_equal(full$metal_host_basis_bytes, n * (6 + d) * 8)
         expect_lte(full$metal_projection_scratch_bytes, 144 * 1024)

@@ -1,32 +1,29 @@
 Package: fastEmbedR
 Type: Package
-Title: Native Embeddings, PCA, and Graph Clustering
-Version: 0.99.21
-Authors@R: person(
-    given = "Stefano",
-    family = "Cacciatore",
-    role = c("aut", "cre"),
-    email = "tkcaccia@gmail.com",
-    comment = c(ORCID = "0000-0001-7052-7156")
+Title: Dimensionality Reduction and Graph Clustering
+Version: 0.99.22
+Authors@R: c(
+    person(
+        given = "Stefano", family = "Cacciatore", role = c("aut", "cre"),
+        email = "tkcaccia@gmail.com",
+        comment = c(ORCID = "0000-0001-7052-7156")
+    ),
+    person("Mohamed Amine", "Bergach", role = "cph",
+        comment = "AppleSiliconFFT adaptation, see inst/COPYRIGHTS")
     )
 Copyright: See inst/COPYRIGHTS and inst/NOTICE for source-level ownership,
     adapted components, and optional linked dependencies.
-Description: Native UMAP and interpolation-based t-SNE embeddings, PCA, and
-    Louvain and Leiden graph clustering for data matrices or
-    precomputed nearest-neighbor graphs. The 'faissR' package selects
-    and runs nearest-neighbor search for CPU, Apple Metal, and CUDA
-    workflows. Preprocessing, graph or affinity
-    construction, fixed-reference transforms, and optimizers report their
-    CPU, Metal, or CUDA execution backend. Experimental landmark and
-    file-backed routes address larger inputs with method-specific backend
-    limits. Selected resident and file-backed CUDA routes coordinate multiple
-    GPUs. UMAP exposes neighborhood, metric, graph mode, backend, seed, and
-    preprocessing controls; other optimizer settings follow a recorded
-    release policy.
+Description: Computes t-distributed stochastic neighbor embedding (t-SNE),
+    uniform manifold approximation and projection (UMAP), principal component
+    analysis (PCA), and Louvain or Leiden communities. Reuses nearest-neighbor
+    graphs across analyses and evaluates how well embeddings preserve local
+    neighborhoods and pairwise distances. Supports matrices in memory and
+    file-backed inputs, with CPU and optional 'CUDA' and 'Metal' backends.
+    Nearest-neighbor search is provided by 'faissR'.
 License: MIT + file LICENSE
 URL: https://github.com/tkcaccia/fastEmbedR,
     https://tkcaccia.github.io/fastEmbedR/,
-    https://github.com/tkcaccia/fastEmbedR-extra
+    https://github.com/tkcaccia/fastEmbed-extra
 BugReports: https://github.com/tkcaccia/fastEmbedR/issues
 Encoding: UTF-8
 Depends:
@@ -45,18 +42,16 @@ Suggests:
     knitr,
     RhpcBLASctl,
     rmarkdown,
-    testthat
+    testthat,
+    withr
 LinkingTo:
     faissR (>= 0.1.3),
     Rcpp (>= 1.0.13)
-SystemRequirements: C++17; FAISS CPU library for the imported faissR package.
-    Optional acceleration uses either the Apple SDK
-    Metal frameworks on Apple Silicon (macOS 14 or later and Xcode 15 or
-    later), or an NVIDIA CUDA Toolkit. RAPIDS RAFT/RMM is an optional
-    extension, not a core installation requirement. Full-graph multi-GPU
-    Leiden/Louvain use package-owned C++ and CUDA kernels.
+SystemRequirements: C++17, optional acceleration uses Apple Metal
+    (Apple Silicon, macOS 14 or later, Xcode 15 or later) or the NVIDIA
+    CUDA Toolkit. Multi-GPU CUDA requires NCCL. Optional CUDA features
+    can use RAPIDS RAFT and RMM, OpenSSL, LZ4 and zlib.
 VignetteBuilder: knitr
 Roxygen: list(markdown = TRUE)
-Config/roxygen2/version: 8.1.0
 Config/testthat/edition: 3
-RoxygenNote: 7.3.3
+Config/roxygen2/version: 8.0.0

@@ -1,22 +1,21 @@
 # Backend Installation and Validation
 
-This page defines the build contract for CPU, Metal, and CUDA installations.
-Backend names are strict: an unavailable requested accelerator raises an error
-and is never relabelled CPU work.
+This guide covers CPU, Metal and CUDA installations. If an explicitly
+requested accelerator is unavailable, fastEmbedR reports an error.
 
-For host GPU, driver, and toolkit diagnostics, use the separate `gpuinfo`
-package:
+The optional `gpuinfo` package reports the host GPU, driver and toolkit.
 
 ```r
-install.packages("gpuinfo")
 gpuinfo::gpu_sitrep()
 gpuinfo::has_cuda()
 gpuinfo::has_metal()
 ```
 
-These checks describe the host, not whether this installation of fastEmbedR
-contains working accelerator kernels. Verify package execution with an
-explicit backend request and the returned backend metadata below.
+To verify acceleration in fastEmbedR, request a specific backend and
+check the returned backend metadata as shown below.
+
+In the shell examples, set `archive` to your source archive as shown in
+the [source installation guide](installation.md).
 
 ## Diagnostic-only builds
 
@@ -24,7 +23,7 @@ The diagnostic-only build is intended for unavailable-backend error-path
 testing:
 
 ```sh
-FASTEMBEDR_DIAGNOSTIC_ONLY=1 R CMD INSTALL fastEmbedR_0.1.tar.gz
+FASTEMBEDR_DIAGNOSTIC_ONLY=1 R CMD INSTALL "$archive"
 ```
 
 It must not be used as evidence of CUDA or Metal functionality.
@@ -32,7 +31,7 @@ It must not be used as evidence of CUDA or Metal functionality.
 ## CPU-only build
 
 ```sh
-FASTEMBEDR_USE_CUDA=0 R CMD INSTALL --preclean fastEmbedR_0.1.tar.gz
+FASTEMBEDR_USE_CUDA=0 R CMD INSTALL --preclean "$archive"
 ```
 
 R supplies the BLAS, LAPACK, Fortran, OpenMP, and C++ runtime configuration.
@@ -47,7 +46,7 @@ the toolchain and installed result:
 ```sh
 xcode-select -p
 xcrun --find metal
-FASTEMBEDR_USE_CUDA=0 R CMD INSTALL --preclean fastEmbedR_0.1.tar.gz
+FASTEMBEDR_USE_CUDA=0 R CMD INSTALL --preclean "$archive"
 ```
 
 ```r
@@ -110,7 +109,7 @@ FASTEMBEDR_USE_CUDA=1 \
 FASTEMBEDR_CUDA_ARCH="80 86 89 90" \
 CUDA_HOME=/usr/local/cuda \
 CUDAHOSTCXX=/usr/bin/g++ \
-R CMD INSTALL --preclean fastEmbedR_0.1.tar.gz
+R CMD INSTALL --preclean "$archive"
 ```
 
 Strict mode fails configuration when native CUDA cannot be built. CUDA matrix

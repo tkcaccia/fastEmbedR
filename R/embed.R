@@ -1440,13 +1440,13 @@ print.fastEmbedR_embedding <- function(x, ...) {
 #'
 #' @param x A `fastEmbedR_embedding` object.
 #' @param labels Optional labels used to color plotted observations.
-#' @param pch Plotting symbol passed to [graphics::plot()].
+#' @param pch Plotting symbol passed to `graphics::plot()`.
 #' @param bg Point background colors. When `NULL`, integer colors are derived
 #'   from `labels`, or white is used when labels are absent.
 #' @param col Point border or foreground color.
 #' @param xlab,ylab Axis labels.
 #' @param main Plot title. `NULL` derives a title from the fitted method.
-#' @param ... Additional arguments passed to [graphics::plot()].
+#' @param ... Additional arguments passed to `graphics::plot()`.
 #' @return The input object, invisibly.
 #' @export
 plot.fastEmbedR_embedding <- function(x,

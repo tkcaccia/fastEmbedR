@@ -17,14 +17,25 @@ their affected backend and include evidence appropriate to that backend.
 
 ## Development checks
 
-For a CPU build:
+Install the dependencies in `DESCRIPTION` and the tools for vignettes and
+the PDF manual. The GitHub workflow pins the tested faissR revision. Before
+submitting to CRAN, install the required faissR version from a standard
+repository and repeat the checks in a clean library. Run these commands
+from a fresh checkout with no older source archive in its top directory.
 
 ```sh
+Rscript --vanilla tools/check_source_style.R
 R CMD build .
-R CMD check --as-cran --no-manual fastEmbedR_*.tar.gz
+Rscript --vanilla tools/check_source_archive.R fastEmbedR_*.tar.gz
+R CMD check --as-cran fastEmbedR_*.tar.gz
 ```
 
-Run the tests from an installed package, or during development with:
+Keep examples small and self-contained. Include regression tests for
+changes to public functions. Put manuscript workflows, benchmark
+launchers and measurements in the
+[companion repository](https://github.com/tkcaccia/fastEmbed-extra).
+
+To run the test suite during development, use
 
 ```sh
 Rscript -e 'testthat::test_local()'

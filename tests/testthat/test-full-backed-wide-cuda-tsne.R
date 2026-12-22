@@ -17,6 +17,7 @@ test_that("full-data wide CUDA t-SNE fits the saved KNN through packing", {
     skip_on_os("windows")
     work <- tempfile("wide-full-tsne-")
     dir.create(work)
+    work <- normalizePath(work, winslash = "/", mustWork = TRUE)
     on.exit(unlink(work, recursive = TRUE), add = TRUE)
     rows <- 2^32 + 1
     dtype <- "uint64"

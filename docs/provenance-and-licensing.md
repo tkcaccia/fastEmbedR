@@ -24,17 +24,13 @@ The source repository contains the following records:
 
 The machine-readable inventory records the upstream repository and pinned
 revision, maps adapted code to package and upstream files, identifies the SPDX
-license, and states whether source or binaries are redistributed. The release
-audit in `tools/check_provenance_inventory.R` fails when a required revision,
-file mapping, SPDX header, notice, or license copy is missing.
+license, and states whether source or binaries are redistributed.
 
 ## Adapted And Linked Components
 
-CPU and Metal nearest-neighbor implementations reside in faissR. The remaining
-native CUDA KNN adapter retains its faissR-derived notice. Reduced DLPack
-declarations and the AppleSiliconFFT-derived Stockham organization retain
-their upstream notices. The precise upstream commits and package-file mappings
-are recorded in the inventory and notice files above.
+Neighbor search runs in the installed faissR package. The package inventory
+identifies the public header and the corresponding bridge in fastEmbedR.
+The AppleSiliconFFT and fastPLS adaptations retain their upstream notices.
 
 CUDA libraries and Apple system frameworks are resolved from the build or
 runtime environment and are not redistributed as package binaries. Optional
@@ -44,18 +40,6 @@ their upstream licenses and remain subject to their respective platform terms.
 Software used only as a benchmark comparator or numerical reference remains
 outside the production call graph. Benchmark datasets retain their original
 licenses and access conditions. The separate
-[`fastEmbedR-extra`](https://github.com/tkcaccia/fastEmbedR-extra)
+[`fastEmbed-extra`](https://github.com/tkcaccia/fastEmbed-extra)
 repository licenses its scripts and documentation; it does not relicense
 third-party software or datasets.
-
-## Verification
-
-For a release audit, inspect the human-readable notice together with the SPDX
-inventory and run:
-
-```r
-Rscript tools/check_provenance_inventory.R
-```
-
-This page is a provenance summary, not legal advice. The installed license and
-notice files are the authoritative distribution records.

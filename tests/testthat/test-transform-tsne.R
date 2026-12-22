@@ -42,6 +42,7 @@ test_that(paste(
     "query-parallel threads"
 ), {
     set.seed(406)
+    workers <- test_workers(4L)
     n_ref <- 96L
     n_query <- 32L
     k <- 18L
@@ -66,24 +67,24 @@ test_that(paste(
         backend = "cpu",
         seed = 406L
     )
-    four_threads <- transform_tsne(
+    parallel_fit <- transform_tsne(
         reference_layout,
         knn = query_knn,
         perplexity = 5,
         n_iter = 5L,
         n_negatives = 12L,
         exact_repulsion_threshold = 8L,
-        n.cores = 4L,
+        n.cores = workers,
         backend = "cpu",
         seed = 406L
     )
 
-    expect_equal(dim(four_threads), dim(one_thread))
+    expect_equal(dim(parallel_fit), dim(one_thread))
     expect_equal(
-        as.numeric(four_threads), as.numeric(one_thread),
+        as.numeric(parallel_fit), as.numeric(one_thread),
         tolerance = 0
     )
-    expect_equal(attr(four_threads, "fastEmbedR_config")$n.cores, 4L)
+    expect_equal(attr(parallel_fit, "fastEmbedR_config")$n.cores, workers)
 })
 
 test_that("transform_tsne CPU batching preserves fixed-reference results", {
@@ -103,6 +104,7 @@ test_that("transform_tsne CPU batching preserves fixed-reference results", {
     )
 
     set.seed(407)
+    workers <- test_workers(4L)
     n_ref <- 80L
     n_query <- 30L
     k <- 15L
@@ -124,7 +126,7 @@ test_that("transform_tsne CPU batching preserves fixed-reference results", {
         n_iter = 4L,
         n_negatives = 10L,
         exact_repulsion_threshold = 8L,
-        n.cores = 4L,
+        n.cores = workers,
         backend = "cpu",
         seed = 407L
     )
@@ -137,7 +139,7 @@ test_that("transform_tsne CPU batching preserves fixed-reference results", {
         n_iter = 4L,
         n_negatives = 10L,
         exact_repulsion_threshold = 8L,
-        n.cores = 4L,
+        n.cores = workers,
         backend = "cpu",
         seed = 407L
     )

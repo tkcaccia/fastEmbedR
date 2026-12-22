@@ -687,11 +687,17 @@ coordinates fixed.
 
 # Measuring embedding quality
 
-`evaluate_embedding()` reports local, global, and label-aware metrics. For
-large datasets it uses deterministic subsamples rather than constructing a
-complete all-pairs distance matrix. Here all Iris observations are small enough
-to evaluate directly. Supplying `reference_nn` also avoids repeating the
-high-dimensional neighbor search.
+Here we score all 150 iris observations. On larger datasets,
+`evaluate_embedding()` computes exact neighborhood ranks within a
+sample of at most 5,000 observations. Compare layouts on the same rows
+using the same seed and sample size. The scalar scores refer to
+`primary_k`. An additional preservation score for a neighborhood too
+large for the sample is reported as `NA`.
+
+The optional `reference_nn` supplies neighbors for diagnostics that
+can reuse them. Local rank scores still compare the original features
+and layout within the evaluation sample. To measure the accuracy of
+a file-backed search, set `audit_rows` in `precompute_knn()`.
 
 ```{r quality}
 quality_umap <- evaluate_embedding(

@@ -2,31 +2,35 @@
 
 [Home](../README.md) |
 **Installation** |
-[Bioconductor](bioconductor.md) |
 [Implementation](implementation.md) |
 [Examples](examples.md) |
 [API](usage-api.md)
 
-## CPU
+## Install from a source archive
 
-A CPU build needs R 4.6 or later, Rcpp, faissR (including its FAISS
-dependency), and the C++17 toolchain configured for that R installation.
-This build uses faissR Flat and HNSW for resident CPU neighbor search.
+Install the versions of R, Rcpp and faissR required by the
+[package metadata](../DESCRIPTION). The faissR package supplies the
+nearest-neighbor search routines and the headers needed at build time.
+Follow its [installation guide][faiss] for the FAISS dependency. Use a
+C++17 compiler compatible with your R installation.
 
-Install faissR first, following its
-[installation guide](https://github.com/tkcaccia/faissR/blob/main/docs/installation.md).
-The development checks use
-[`72223c7`](https://github.com/tkcaccia/faissR/commit/72223c7995fa1a0ef0b74ef2ec8b2d2b14c8b1ec).
-For a matched installation, use the revision recorded in the analysis
-manifest.
+[faiss]: https://github.com/tkcaccia/faissR/blob/main/docs/installation.md
 
-The required faissR release must be available in the Bioconductor software
-repository or CRAN before submitting fastEmbedR to CRAN. A Bioconductor
-submission under review does not yet satisfy this requirement.
+Run the following commands from the directory containing a clean
+`fastEmbedR` checkout. Building the vignettes requires knitr, rmarkdown
+and Pandoc. For a downloaded source archive, skip the build and set
+`archive` to the path of the downloaded file.
 
 ```sh
-FASTEMBEDR_USE_CUDA=0 \
-R CMD INSTALL --preclean fastEmbedR_0.1.tar.gz
+R CMD build fastEmbedR
+version=$(Rscript -e 'cat(read.dcf("fastEmbedR/DESCRIPTION")[1, "Version"])')
+archive="fastEmbedR_${version}.tar.gz"
+```
+
+## CPU
+
+```sh
+FASTEMBEDR_USE_CUDA=0 R CMD INSTALL --preclean "$archive"
 ```
 
 CPU PCA uses the BLAS linked to R. On Linux, configuration tests whether
@@ -46,7 +50,7 @@ CPU backend.
 ```sh
 xcode-select -p
 xcrun --sdk macosx --show-sdk-path
-FASTEMBEDR_USE_CUDA=0 R CMD INSTALL --preclean fastEmbedR_0.1.tar.gz
+FASTEMBEDR_USE_CUDA=0 R CMD INSTALL --preclean "$archive"
 ```
 
 ## NVIDIA driver and CUDA toolkit
@@ -87,7 +91,7 @@ export FASTEMBEDR_CUDA_ARCH="89"
 
 PACKAGE_REQUIRE_CUDA=1 \
 FASTEMBEDR_USE_CUDA=1 \
-R CMD INSTALL --preclean fastEmbedR_0.1.tar.gz
+R CMD INSTALL --preclean "$archive"
 ```
 
 `PACKAGE_REQUIRE_CUDA=1` and its package-specific alias
@@ -102,7 +106,7 @@ build the optional packed-graph t-SNE route on Linux. Install the system
 route uses one CUDA device, a verified packed rank-30 graph, a file-backed
 2D initializer, at least three CPU workers, and explicit RAM and VRAM caps.
 The benchmark recipe and graph preparation tools are in the
-[fastEmbedR companion repository](https://github.com/tkcaccia/fastEmbedR-extra).
+[fastEmbedR companion repository](https://github.com/tkcaccia/fastEmbed-extra).
 
 ### One compressed graph for CUDA UMAP
 

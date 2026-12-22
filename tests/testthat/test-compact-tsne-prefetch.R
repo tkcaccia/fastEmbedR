@@ -17,7 +17,8 @@ test_that("prefetched CUDA compact IDs preserve the trajectory", {
     previous <- options(setNames(list(FALSE, NULL),
         c(option, workers_option)))
     on.exit(options(previous), add = TRUE)
-    run <- function(name, prefetch, workers = 4L, io_workers = NULL) {
+    budget <- test_workers(4L)
+    run <- function(name, prefetch, workers = budget, io_workers = NULL) {
         options(setNames(list(prefetch, io_workers),
             c(option, workers_option)))
         layout <- file.path(root, paste0(name, ".f32"))
@@ -32,7 +33,7 @@ test_that("prefetched CUDA compact IDs preserve the trajectory", {
     candidate <- run("read-ahead", TRUE)
     expect_identical(base$fit$backend_used, candidate$fit$backend_used)
     expect_equal(single$fit$compact_graph_io$workers, 1)
-    expect_equal(candidate$fit$compact_graph_io$workers, 3)
+    expect_equal(candidate$fit$compact_graph_io$workers, budget - 1L)
     expect_gt(candidate$fit$compact_graph_io$read_requests, 0)
     expect_equal(candidate$fit$compact_graph_io$read_requests,
         single$fit$compact_graph_io$read_requests)

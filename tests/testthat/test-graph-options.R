@@ -223,6 +223,7 @@ test_that("CUDA projection and nearest-core options retain CUDA clustering", {
 
 test_that("CPU graph restarts use requested workers and preserve selection", {
     graph <- three_clique_graph()
+    workers <- test_workers(3L)
     positional <- graph_cluster(graph, "leiden", "cpu", 1, 10L, 1L,
         4L, 17L, NULL, NULL, NULL)
     named <- graph_cluster(graph, method = "leiden", backend = "cpu",
@@ -232,11 +233,11 @@ test_that("CPU graph restarts use requested workers and preserve selection", {
         serial <- graph_cluster(graph, method = method, backend = "cpu",
             n_runs = 5L, n.cores = 1L, seed = 17L)
         parallel <- graph_cluster(graph, method = method, backend = "cpu",
-            n_runs = 5L, n.cores = 3L, seed = 17L)
+            n_runs = 5L, n.cores = workers, seed = 17L)
         expect_identical(parallel$membership, serial$membership)
         expect_identical(parallel$modularity, serial$modularity)
-        expect_identical(parallel$effective_cpu_workers, 3L)
-        expect_identical(parallel$parameters$n.cores, 3L)
+        expect_identical(parallel$effective_cpu_workers, workers)
+        expect_identical(parallel$parameters$n.cores, workers)
     }
     expect_error(graph_cluster(graph, n_runs = 2L, n.cores = 3L),
         "n_runs >= n.cores")
@@ -251,7 +252,7 @@ test_that("CPU graph restarts use requested workers and preserve selection", {
 test_that("CPU graph threads coordinate one partition in fit mode", {
     graph <- three_clique_graph()
     for (method in c("louvain", "leiden")) {
-        for (cores in c(2L, 4L)) {
+        for (cores in unique(c(2L, test_workers(4L)))) {
             fit <- graph_cluster(graph, method = method,
                 backend = "cpu", n_runs = 1L, n.cores = cores,
                 parallel.mode = "fit", seed = 17L)

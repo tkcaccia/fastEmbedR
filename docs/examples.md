@@ -1,262 +1,80 @@
-# Examples
+# Fit and evaluate two embeddings
 
-[Home](../README.md) |
-[Installation](installation.md) |
-[Bioconductor](bioconductor.md) |
-[Implementation](implementation.md) |
-**Examples** |
-[Benchmarks](benchmarks.md) |
-[API](usage-api.md) |
-[Reproducibility](reproducibility.md) |
-[References](references.md)
+The iris data ship with R. Use the four numeric features for both fits and
+reserve the species labels for plotting and evaluation.
 
-## Iris KNN-First Workflow
+## Reuse one neighbor search
 
 ```r
 library(fastEmbedR)
-
 x <- scale(as.matrix(iris[, 1:4]))
-labels <- iris$Species
-
-y_tsne <- fastEmbedR::tsne(
-  x, perplexity = 10, backend = "cpu", n.cores = 2, seed = 1
-)$layout
-y_umap <- fastEmbedR::umap(
-  x, n_neighbors = 15, backend = "cpu", n.cores = 2,
-  graph_mode = "fuzzy", seed = 1
-)$layout
-
-plot(y_tsne, pch = 21, bg = labels)
-plot(y_umap, pch = 21, bg = labels)
+knn <- precompute_knn(x, k = 30L, backend = "cpu", n.cores = 1L)
+u <- umap(knn, backend = "cpu", n.cores = 1L, seed = 4L)
+t <- tsne(
+    knn, perplexity = 30, init_data = x,
+    backend = "cpu", n.cores = 1L, seed = 4L
+)
+plot(u, labels = iris$Species)
+plot(t, labels = iris$Species)
 ```
 
-## Iris One-Call t-SNE
+Here t-SNE uses 30 neighbors and a perplexity of 30. UMAP uses fuzzy
+weights derived from the neighbor distances. Both fits reuse the search.
+The supplied data matrix lets t-SNE compute its PCA initialization.
+
+## Check the layouts
 
 ```r
-fit <- fastEmbedR::tsne(
-  x,
-  perplexity = 30,
-  backend = "cpu",
-  n.cores = 2,
-  seed = 1
-)
-
-plot(fit)
-fit$metrics
+score <- function(fit) {
+    evaluate_embedding(
+        x, fit$layout, labels = iris$Species,
+        k = 15L, seed = 4L, backend = "cpu", n.cores = 1L
+    )
+}
+quality <- rbind(UMAP = score(u), tSNE = score(t))
+quality[, c("trustworthiness", "continuity", "knn_preservation")]
 ```
 
-Use `backend = "metal"` on Apple Silicon or `backend = "cuda"` on a CUDA build.
-Explicit GPU requests fail clearly if the backend is unavailable.
-faissR chooses the neighbor search for matrix input based on the backend,
-data shape, storage route, metric, and recall tier. Inspect the fit's
-parameters or precompute neighbors explicitly to control the geometry and
-timing boundary.
-The default compact non-self
-affinity support is `ceiling(perplexity)`. The supplied KNN is trimmed to that
-width. Use `tsne_knn()` with a plain
-precomputed host KNN list when benchmarking another search implementation.
+Trustworthiness measures how well the layout avoids introducing false
+neighbors. Continuity measures how well it avoids separating neighbors
+in the original space. Neighbor preservation gives the fraction of the
+original neighbors recovered in the layout. Here all three scores use
+15 neighbors and all 150 observations. On larger inputs, inspect the
+sampling arguments in `?evaluate_embedding` before comparing results.
 
-## Iris One-Call UMAP
+## Interpret the scores
 
-Standard UMAP fuzzy weighting is the default:
+Keep an individual result to see per-class recall. For example, if a
+class contains few observations, a good overall classification score
+can mask poor recovery of that class.
 
 ```r
-fit <- fastEmbedR::umap(
-  x,
-  n_neighbors = 30,
-  backend = "cpu",
-  n.cores = 2,
-  seed = 1
-)
-
-plot(fit)
-fit$metrics
+checked <- score(u)
+attr(checked, "per_class_recall")
+checked[, c("primary_k", "local_sample_size", "global_pair_count",
+            "distance_spearman", "label_knn_accuracy")]
+summary(u)
 ```
 
-For matrix input, `umap()` uses the same fixed KNN policy as `tsne()`.
-Use `umap_knn()` when you want to reuse or benchmark a separately computed KNN
-object.
+Compare scalar neighborhood scores at the same `primary_k`. To view
+several neighborhood sizes, pass a vector such as `k = c(10L, 30L)`.
+The suffixed columns identify the neighborhood sizes. A missing value
+can mean that a size was not requested or that the local sample was too
+small. Each sampled row searches within the same sample for the rank
+scores. This differs from checking sampled queries against a full index.
 
-## MNIST 70k Benchmark Example
+The distance correlation checks whether pairwise distances tend to
+retain their ordering, using at most 250,000 pairs. It can disagree with
+local scores. Supply `labels` or `batch` only when these annotations help
+answer a specific scientific question. For example, mixing batches can
+erase real biological differences if each batch contains a different
+population. For file-backed KNN, use `precompute_knn(..., audit_rows = 32L)`
+to compare fixed queries against an exact search of the full reference.
+This extra search costs time and is disabled by default.
 
-The example below uses the full 70,000 MNIST observations as flattened 28x28
-images. CPU paths are requested with 4 threads. The result figure places
-t-SNE methods on the first row and UMAP methods on the second row.
+For a single analysis, pass the data matrix directly to `tsne()` or
+`umap()`. The [API guide](usage-api.md) describes other choices, including
+the CPU, CUDA and Metal backends. The [companion repository][worked] has
+a worked cytometry example with instructions for obtaining the input.
 
-```r
-library(fastEmbedR)
-library(Rtsne)
-library(uwot)
-
-Sys.setenv(
-  OMP_NUM_THREADS = "4",
-  OPENBLAS_NUM_THREADS = "4",
-  MKL_NUM_THREADS = "4",
-  RCPP_PARALLEL_NUM_THREADS = "4"
-)
-
-load("/path/to/MNIST.RData")          # classic object named dataset
-x_ref <- as.matrix(dataset$data)
-labels <- as.factor(dataset$labels)
-
-x_fast <- x_ref
-out_dir <- "mnist70k_fastembedr_example"
-dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
-
-k <- 30
-perplexity <- 15
-seed <- 4
-
-time_it <- function(expr) {
-  t0 <- proc.time()[["elapsed"]]
-  value <- force(expr)
-  list(value = value, sec = proc.time()[["elapsed"]] - t0)
-}
-
-layout_of <- function(obj) {
-  y <- obj$value
-  if (is.list(y) && !is.null(y$layout)) y <- y$layout
-  if (is.list(y) && !is.null(y$Y)) y <- y$Y
-  as.matrix(y)
-}
-
-run_method <- function(method, backend, expr) {
-  set.seed(seed)
-  ans <- tryCatch(time_it(expr), error = function(e) e)
-  if (inherits(ans, "error")) {
-    data.frame(method = method, backend = backend, total_sec = NA_real_,
-               status = "failed", error_message = conditionMessage(ans))
-  } else {
-    layouts[[method]] <<- layout_of(ans)
-    data.frame(method = method, backend = backend, total_sec = ans$sec,
-               status = "success", error_message = NA_character_)
-  }
-}
-
-layouts <- list()
-results <- list()
-
-results[[length(results) + 1L]] <- run_method(
-  "fastEmbedR t-SNE CPU", "cpu",
-  fastEmbedR::tsne(x_fast, perplexity = perplexity, backend = "cpu",
-                       n.cores = 4, seed = seed)
-)
-
-results[[length(results) + 1L]] <- run_method(
-  "fastEmbedR t-SNE CUDA", "cuda",
-  fastEmbedR::tsne(x_fast, perplexity = perplexity, backend = "cuda",
-                       n.cores = 4, seed = seed)
-)
-
-results[[length(results) + 1L]] <- run_method(
-  "Rtsne full", "cpu",
-  Rtsne::Rtsne(x_ref, perplexity = perplexity, check_duplicates = FALSE,
-               pca = TRUE, num_threads = 4)
-)
-
-results[[length(results) + 1L]] <- run_method(
-  "fastEmbedR UMAP CPU fuzzy", "cpu",
-  fastEmbedR::umap(x_fast, n_neighbors = k, backend = "cpu",
-                   graph_mode = "fuzzy", n.cores = 4, seed = seed)
-)
-
-results[[length(results) + 1L]] <- run_method(
-  "fastEmbedR UMAP CUDA fuzzy", "cuda",
-  fastEmbedR::umap(x_fast, n_neighbors = k, backend = "cuda",
-                   graph_mode = "fuzzy", n.cores = 4, seed = seed)
-)
-
-results[[length(results) + 1L]] <- run_method(
-  "uwot UMAP fast_sgd full", "cpu",
-  uwot::umap(x_ref, n_neighbors = k, fast_sgd = TRUE,
-             n_threads = 4, n_sgd_threads = 4, verbose = FALSE)
-)
-
-timing <- do.call(rbind, results)
-write.csv(timing, file.path(out_dir, "mnist70k_timing.csv"), row.names = FALSE)
-
-print(timing)
-
-ok <- timing$status == "success"
-png(file.path(out_dir, "mnist70k_time_barplot.png"), width = 1200, height = 700, res = 140)
-op <- par(mar = c(8, 4, 2, 1))
-barplot(timing$total_sec[ok], names.arg = timing$method[ok],
-        las = 2, ylab = "Total time (seconds)", col = "#4C78A8")
-par(op)
-dev.off()
-
-cols <- as.integer(labels)
-png(file.path(out_dir, "mnist70k_embeddings.png"), width = 2700, height = 1560, res = 150)
-par(mfrow = c(2, 3), mar = c(1, 1, 3, 1))
-for (nm in names(layouts)) {
-  y <- layouts[[nm]]
-  plot(y[, 1], y[, 2], pch = 16, cex = 0.22, col = cols,
-       axes = FALSE, xlab = "", ylab = "", main = nm)
-  box(col = "grey70")
-}
-dev.off()
-```
-
-The example compares:
-
-- `fastEmbedR::tsne()` on CPU, Metal, and/or CUDA;
-- `Rtsne::Rtsne()` as the full Rtsne baseline with its own internal KNN;
-- `fastEmbedR::umap(..., graph_mode = "fuzzy")` on CPU, Metal, and/or CUDA;
-- `uwot::umap(..., fast_sgd = TRUE)` as the full uwot baseline with its own
-  internal KNN.
-
-This run used:
-
-- Machine: `icgeb-bioinformatics-unit`
-- System: Linux 6.8.0-124-generic, x86_64
-- CPU: 13th Gen Intel(R) Core(TM) i7-13700
-- GPU: NVIDIA GeForce RTX 5060 Ti, driver 595.71.05, 16311 MiB
-- RAM: 31.02 GB
-- R: 4.5.3
-- fastEmbedR: 0.1.0
-- uwot: 0.2.4
-- Rtsne: 0.17
-- Requested benchmark threads: 4
-
-The benchmark intentionally does not show `graph_mode = "binary"`.
-
-### Historical MNIST 70k Results
-
-The following August 2026 presentation view is exploratory and does not
-measure the current package source. It reports median public-function
-runtime and interquartile range over three seeds on linear axes with a true
-zero baseline. Bar-end labels state how many times faster the fastest method
-in each panel was (`1x` marks the fastest method). CPU and CUDA measurements
-used an Intel Xeon Gold 6442Y and NVIDIA L40S; Metal measurements used an
-Apple M3 and are identified separately rather than treated as matched-machine
-comparisons.
-
-![MNIST 70k linear-scale runtime comparison with speed ratios](assets/mnist70k_presentation_runtime_20260801/mnist70k_runtime_linear_slide.png)
-
-Presentation assets:
-
-- [vector PDF](assets/mnist70k_presentation_runtime_20260801/mnist70k_runtime_linear_slide.pdf)
-- [plotted medians and IQRs](assets/mnist70k_presentation_runtime_20260801/mnist70k_runtime_linear_plot_data.csv)
-- [reproducible plotting script](https://github.com/tkcaccia/fastEmbedR-extra/blob/main/benchmarks/legacy/fastEmbedR-benchmark/tools/make_mnist70k_presentation_runtime_plot.R)
-
-The single-run example output below records the package build and R 4.5.3
-environment used for that run. It is not a measurement of the current
-R 4.6-or-later source.
-
-![MNIST 70k computational time](assets/mnist70k_cuda_codex_20260621_4threads/mnist70k_github_benchmark_time_barplot.png)
-
-| method | backend | total sec | trust | label KNN acc |
-| --- | --- | ---: | ---: | ---: |
-| fastEmbedR t-SNE CPU | CPU | 46.640 | 0.330 | 0.969 |
-| fastEmbedR t-SNE CUDA | CUDA | 5.286 | 0.332 | 0.965 |
-| Rtsne full | CPU | 94.131 | 0.323 | 0.972 |
-| fastEmbedR UMAP CPU fuzzy | CPU | 26.507 | 0.281 | 0.971 |
-| fastEmbedR UMAP CUDA fuzzy | CUDA | 4.397 | 0.278 | 0.970 |
-| uwot UMAP fast_sgd full | CPU | 47.866 | 0.279 | 0.970 |
-
-![MNIST 70k embeddings](assets/mnist70k_cuda_codex_20260621_4threads/mnist70k_github_benchmark.png)
-
-Source files:
-
-- [mnist70k_github_benchmark.csv](assets/mnist70k_cuda_codex_20260621_4threads/mnist70k_github_benchmark.csv)
-- [machine-specs.md](assets/mnist70k_cuda_codex_20260621_4threads/machine-specs.md)
+[worked]: https://github.com/tkcaccia/fastEmbed-extra/tree/main/benchmarks/worked-example-flow18

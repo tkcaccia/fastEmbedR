@@ -33,6 +33,8 @@ jobs:
         run: bash .github/scripts/test-configure-cuda.sh
       - name: Build source package
         run: R CMD build . --compact-vignettes=gs+qpdf
+      - name: Check source archive contents
+        run: Rscript --vanilla tools/check_source_archive.R fastEmbedR_*.tar.gz
       - name: Archive source package
         uses: actions/upload-artifact@v7
         with:

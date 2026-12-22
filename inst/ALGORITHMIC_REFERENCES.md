@@ -402,17 +402,11 @@ Implemented locations:
 - cuVS repository: <https://github.com/rapidsai/cuvs>
 - RAFT repository: <https://github.com/rapidsai/raft>
 - License: Apache-2.0
-- Current use in `fastEmbedR`: optional CUDA builds link directly to the cuVS
-  C API for exact and IVF-Flat KNN. RAFT TSVD is used as one branch of the
-  automatic CUDA PCA selector. fastEmbedR does not vendor RAPIDS source or call
-  cuML UMAP/t-SNE at runtime. The package does not link cuML.
-
-Implemented locations:
-
-- `src/native_knn_cuda_impl.cpp` calls the installed cuVS C API and owns the
-  resulting device buffers; fastEmbedR does not vendor RAPIDS source.
-- `src/embedding_cuda_impl.cpp` and `src/embedding_cuda_kernels.cpp`:
-  package-native CUDA UMAP and t-SNE kernels when CUDA support is compiled.
+- The installed `faissR` package provides optional cuVS neighbor search
+  through the interface called by `src/faissr_hnsw_bridge.cpp`.
+  The CUDA PCA implementation can use RAFT TSVD. The CUDA UMAP and
+  t-SNE kernels in `src/embedding_cuda_kernels.cpp` are native to
+  fastEmbedR. They do not call cuML.
 
 ## mlx-vis
 
@@ -448,15 +442,5 @@ Implemented location:
 ## Apple MPSGraph
 
 - Documentation: <https://developer.apple.com/documentation/metalperformanceshadersgraph>
-- Current use in `fastEmbedR`: diagnostic-only FFT and convolution comparison
-  for Metal t-SNE. It is not the default public t-SNE backend because the
-  MNIST 70k flattened-image benchmark showed only a small speed gain and a
-  small quality/plot shift compared with the package-native Metal FFT-grid
-  path.
-
-Implemented locations:
-
-- `src/embedding_metal_impl.mm::metal_mpsgraph_fft_diagnostic_impl`
-- `src/embedding_metal_impl.mm::metal_mpsgraph_convolution_diagnostic_impl`
-- [`tools/diagnose_mpsgraph_fft.R`](https://github.com/tkcaccia/fastEmbedR-extra/blob/main/benchmarks/legacy/fastEmbedR-benchmark/tools/diagnose_mpsgraph_fft.R)
-- [`tools/diagnose_mpsgraph_convolution.R`](https://github.com/tkcaccia/fastEmbedR-extra/blob/main/benchmarks/legacy/fastEmbedR-benchmark/tools/diagnose_mpsgraph_convolution.R)
+- The Metal implementation of 3D t-SNE uses MPSGraph for the forward
+  and inverse Fourier transforms in `src/tsne_fft_3d_metal.h`.

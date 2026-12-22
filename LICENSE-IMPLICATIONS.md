@@ -47,9 +47,8 @@ The detailed provenance log is in `inst/NOTICE` and
 | `Rtsne` | BSD-style | KNN-input t-SNE validation/reference behaviour | Compatible as reference; old Barnes-Hut C++ files are not vendored. |
 | FAISS | MIT | CPU HNSW and Metal IVF derivative | Compatible; exact derivative files and FAISS notice are retained. FAISS source/binaries are not bundled or linked. |
 | Faiss-mlx | Apache-2.0 | Metal fused list-scan/top-k derivative | Compatible; Apache-2.0 source-specific terms and notice remain in force. No MLX/Python runtime. |
-| `faissR` | MIT | Pinned source for the distilled native CUDA adapter | Compatible; `fastEmbedR` does not import, link, or call the `faissR` R package. |
-| RAPIDS cuVS | Apache-2.0 | Optional direct CUDA C API linkage | Compatible as an external linked dependency; source/binaries are not bundled. |
-| DLPack | Apache-2.0 | Reduced C ABI header redistributed for the cuVS bridge | Compatible with source header and complete notice retained. |
+| `faissR` | MIT | Required R dependency | Headers and registered routines come from the installed package. |
+| RAPIDS cuVS | Apache-2.0 | CUDA KNN via faissR | Supplied by the optional CUDA environment. |
 | openTSNE | BSD-3-Clause | Design reference for native openTSNE-style optimizer/transform | Compatible. Python/Cython source is not vendored or called. |
 | t-SNE-CUDA | BSD-3-Clause | GPU architecture and FFT-grid design reference | Compatible. Source is not vendored or called. |
 | AppleSiliconFFT | MIT | Adapted 512-point Stockham Metal organization | Compatible with source notice and complete MIT license retained. |

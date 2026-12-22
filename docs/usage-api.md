@@ -2,12 +2,9 @@
 
 [Home](../README.md) |
 [Installation](installation.md) |
-[Bioconductor](bioconductor.md) |
 [Implementation](implementation.md) |
 [Examples](examples.md) |
-[Benchmarks](benchmarks.md) |
 **API** |
-[Reproducibility](reproducibility.md) |
 [References](references.md)
 
 Start with `pca()`, `tsne()`, `umap()`, and `graph_cluster()`. These are the
@@ -32,7 +29,9 @@ clustering stages are internal.
 | You want NVIDIA GPU | build with CUDA/cuVS, then set embedding `backend = "cuda"` |
 | You want a fast approximation for very large data | set `landmarks` in `umap()` or `tsne()` and report it as landmarking |
 | Your float32 input exceeds RAM | describe it with `massive_matrix()`; choose `landmarks` when approximating |
-| You want quality metrics | `evaluate_embedding(x, layout)` |
+| Measure layout quality | [`evaluate_embedding(x, layout)`](examples.md) |
+| Check measured file-backed recall | `precompute_knn(x, audit_rows = 32L)` |
+| Inspect the backend and resources used | `summary(fit)` |
 | You want native graph communities | `graph_cluster(x, method = "leiden")` |
 | You want landmark clustering | `graph_cluster(x, landmarks = 0.1)` |
 | You want to inspect a file-backed result | `massive_read_rows(result)` |

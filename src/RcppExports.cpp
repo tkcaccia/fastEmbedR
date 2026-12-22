@@ -2660,6 +2660,17 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// massive_graph_remove_empty_cpp
+bool massive_graph_remove_empty_cpp(std::string directory);
+RcppExport SEXP _fastEmbedR_massive_graph_remove_empty_cpp(SEXP directorySEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< std::string >::type directory(directorySEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_graph_remove_empty_cpp(directory));
+    return rcpp_result_gen;
+END_RCPP
+}
 // massive_graph_publication_identity_cpp
 Rcpp::CharacterVector massive_graph_publication_identity_cpp(Rcpp::CharacterVector paths);
 RcppExport SEXP _fastEmbedR_massive_graph_publication_identity_cpp(SEXP pathsSEXP) {
@@ -3657,6 +3668,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_massive_umap_memberships_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_memberships_cpp, 12},
     {"_fastEmbedR_massive_umap_pair_build_cpp", (DL_FUNC) &_fastEmbedR_massive_umap_pair_build_cpp, 8},
     {"_fastEmbedR_massive_symmetrize_graph_cpp", (DL_FUNC) &_fastEmbedR_massive_symmetrize_graph_cpp, 19},
+    {"_fastEmbedR_massive_graph_remove_empty_cpp", (DL_FUNC) &_fastEmbedR_massive_graph_remove_empty_cpp, 1},
     {"_fastEmbedR_massive_graph_publication_identity_cpp", (DL_FUNC) &_fastEmbedR_massive_graph_publication_identity_cpp, 1},
     {"_fastEmbedR_massive_contract_louvain_cpp", (DL_FUNC) &_fastEmbedR_massive_contract_louvain_cpp, 11},
     {"_fastEmbedR_massive_coarse_csr_cpp", (DL_FUNC) &_fastEmbedR_massive_coarse_csr_cpp, 5},

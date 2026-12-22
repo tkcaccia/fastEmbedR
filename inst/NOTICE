@@ -21,39 +21,22 @@ The terms used below are deliberately distinct:
 * benchmark only: an optional package or program is used outside production
   code for comparison.
 
-Adapted or vendored source
---------------------------
+Required R dependency
+---------------------
 
-1. faissR
-
+faissR (MIT), copyright Stefano Cacciatore
    Repository: https://github.com/tkcaccia/faissR
-   Commit: f37ea97c5774200025b1480770b8ecbf1d2d7919
-   Version at commit: 0.99.15
-   License: MIT
-   Copyright: Stefano Cacciatore
-   Package file: src/native_knn_cuda_impl.cpp
-   Upstream files: src/nn_cuvs_impl.cpp, src/nn_cuda_impl.cpp,
-                   src/nn_cuda_kernels.cpp, src/nn_auto_select.cpp,
-                   src/nn_faiss_impl.cpp, src/nn_faiss_bridge.cpp,
-                   benchmark_scripts/
-   Boundary: CUDA adapter and buffer-ownership organization was distilled
-             into fastEmbedR. CPU Flat, CPU HNSW, Metal, and multi-GPU
-             FAISS KNN call the installed faissR package.
+   Tested version: 0.1.3 at 72223c7995fa1a0ef0b74ef2ec8b2d2b14c8b1ec
+   The installed package supplies the header faissR_api_v1.h and the
+   registered routines used by src/faissr_hnsw_bridge.cpp. The historical
+   adapter derived from f37ea97c5774200025b1480770b8ecbf1d2d7919 was
+   retired with the move to the faissR interface.
    License copy: LICENSES/FAISSR-LICENSE
 
-2. DLPack 1.0
+Adapted source
+--------------
 
-   Repository: https://github.com/dmlc/dlpack
-   Commit: bbd2f4d32427e548797929af08cfe2a9cbb3cf12
-   License: Apache-2.0
-   Copyright: DMLC contributors
-   Package file: src/dlpack/dlpack.h
-   Upstream file: include/dlpack/dlpack.h
-   Boundary: a reduced stable C ABI header is redistributed to pass dense
-             device matrices through the optional cuVS C API.
-   License copy: LICENSES/DLPACK-LICENSE
-
-3. fastPLS
+1. fastPLS
 
    Repository: https://github.com/tkcaccia/fastPLS
    Commit: 82bbc48a0d69e4bd0d7c261fdcc8e636694133b1
@@ -66,7 +49,7 @@ Adapted or vendored source
              fastPLS R package is not imported, linked, or called.
    License copy: LICENSES/FASTPLS-LICENSE
 
-4. AppleSiliconFFT
+2. AppleSiliconFFT
 
    Repository: https://github.com/aminems/AppleSiliconFFT
    Commit: 5d0d51dbd983691ee99822ed74bc3f9a47136511
@@ -96,8 +79,8 @@ shared libraries. configure enables them only when their installed headers and
 libraries are found or explicitly requested. Exact installed versions belong
 in the build and hardware-validation manifest.
 
-* RAPIDS cuVS (Apache-2.0): optional libcuvs_c/libcuvs linkage for CUDA
-  exact and IVF-Flat search. License copy: LICENSES/CUVS-LICENSE.
+* RAPIDS cuVS (Apache-2.0) can provide CUDA neighbor search through
+  faissR. License copy: LICENSES/CUVS-LICENSE.
 * RAPIDS RAFT (Apache-2.0): optional installed TSVD headers and runtime
   dependencies for resident CUDA PCA initialization.
 * RAPIDS RMM and rapids-logger (Apache-2.0): linked only with the optional
@@ -168,7 +151,7 @@ production dependencies. In particular, GPL-3.0-or-later uwot source is not
 copied, linked, translated, or required by fastEmbedR.
 
 The separate benchmark repository is
-https://github.com/tkcaccia/fastEmbedR-extra and is licensed under MIT.
+https://github.com/tkcaccia/fastEmbed-extra and is licensed under MIT.
 Its benchmark scripts do not relicense datasets or third-party programs;
 dataset-specific terms remain with the original providers.
 

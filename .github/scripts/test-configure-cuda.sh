@@ -265,7 +265,8 @@ fi
 grep -F "FASTEMBEDR_USE_FAISS_GPU is obsolete" "$TMP/obsolete-faiss.log"
 (
   cd "$OBSOLETE"
-  FASTEMBEDR_USE_CUDA=0 FASTEMBEDR_USE_CUVS=1 ./configure \
+  CUDAHOSTCXX="$TMP/missing-compiler" NVCC="$TOOLKIT/bin/nvcc" \
+    FASTEMBEDR_USE_CUDA=0 FASTEMBEDR_USE_CUVS=1 ./configure \
     > "$TMP/obsolete-cuvs.log" 2>&1
 )
 grep -F "FASTEMBEDR_USE_CUVS is obsolete" "$TMP/obsolete-cuvs.log"

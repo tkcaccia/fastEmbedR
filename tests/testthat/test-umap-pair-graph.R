@@ -85,14 +85,15 @@ test_that("paired storage is automatic only on qualified UMAP routes", {
         expect_false("spectral_compression" %in% names(formals(fn)))
     }
     memory <- list(ram = 16 * 2^30, vram = 12 * 2^30)
-    old <- options(backend = "cuda", n.cores = 8L, memory_limit = memory)
+    old <- options(backend = "cuda", n.cores = test_workers(8L),
+        memory_limit = memory)
     on.exit(options(old), add = TRUE)
     local_mocked_bindings(umap_pair_fit =
         function(data, output, plan, checkpoint, resume) {
             list(plan = plan, checkpoint = checkpoint, resume = resume)
         }, .package = "fastEmbedR")
     fit <- umap(x, output = file.path(root, "layout.f32"), checkpoint = TRUE)
-    expect_identical(fit$plan$workers, 8L)
+    expect_identical(fit$plan$workers, test_workers(8L))
     expect_equal(fit$plan$memory_limit, memory)
     expect_true(fit$checkpoint)
     expect_false(fit$resume)

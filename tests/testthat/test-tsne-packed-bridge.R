@@ -11,7 +11,8 @@ test_that("packed receipts bind both saved graph files", {
         source_sha256 = strrep("a", 64L), payload_sha256 = strrep("b", 64L),
         source_identity = graph$file_identity,
         packed_identity = massive_checkpoint_input_files_identity(packed))
-    expect_equal(massive_tsne_packed_receipt(graph)$path, normalizePath(packed))
+    expect_identical(massive_tsne_packed_receipt(graph)$path,
+        normalizePath(packed, winslash = "/", mustWork = TRUE))
     expect_identical(massive_tsne_graph_access(graph, "cuda", "auto",
         NULL, "available")$mode, "packed_direct")
     graph$packed_graph$source_identity <- NULL
@@ -119,6 +120,7 @@ test_that("public CUDA t-SNE reuses a complete wide pack after a retry", {
     skip_on_os("windows")
     work <- tempfile("public-wide-tsne-")
     dir.create(work)
+    work <- normalizePath(work, winslash = "/", mustWork = TRUE)
     on.exit(unlink(work, recursive = TRUE), add = TRUE)
     rows <- 2^32 + 1
     make_sparse <- function(path, bytes) {

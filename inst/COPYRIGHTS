@@ -1,20 +1,12 @@
 Source-file copyright and license map
 
-Files: src/native_knn_cuda_impl.cpp
+Files: src/faissr_hnsw_bridge.cpp
 Copyright: Stefano Cacciatore
 License: MIT
-Upstream: adapted from faissR commit
-          f37ea97c5774200025b1480770b8ecbf1d2d7919
+Comment: Calls registered routines from the installed faissR package.
+         The historical CUDA adapter derived from faissR commit
+         f37ea97c5774200025b1480770b8ecbf1d2d7919 has been retired.
 License file: LICENSES/FAISSR-LICENSE
-Comment: Calls installed cuVS libraries; those libraries are not redistributed
-         in the package.
-
-Files: src/dlpack/dlpack.h
-Copyright: DMLC contributors
-License: Apache-2.0
-Upstream: DLPack 1.0 commit
-          bbd2f4d32427e548797929af08cfe2a9cbb3cf12
-License file: LICENSES/DLPACK-LICENSE
 
 Files: src/pca_cuda_rsvd.cuh
 Copyright: Stefano Cacciatore

@@ -8,7 +8,6 @@
 ^SECURITY[.]md$
 ^LICENSE[.]md$
 ^LICENSE-IMPLICATIONS[.]md$
-^BENCHMARK_SUMMARY[.]md$
 ^cran-comments[.]md$
 ^_pkgdown[.]yml$
 ^\.codex_chiamaka_ed25519([.]pub)?$
@@ -51,3 +50,4 @@
 .*[.]log$
 .*[.]tmp$
 .*[.]bak$
+^src/Makevars$

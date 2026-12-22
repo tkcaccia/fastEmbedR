@@ -1,3 +1,20 @@
+# fastEmbedR 0.99.22
+
+* `evaluate_embedding()` now calculates scalar rank scores at the reported
+  `primary_k` even when that value is absent from `k`. Earlier scores in
+  this case may need recomputation. The fitted coordinates are unchanged.
+* Local quality checks respect the requested sample size. Named scores
+  outside the valid rank range return `NA`. Global pair counts no longer
+  overflow for samples above 46,341 rows.
+* Optional reference-neighbor caches use all sampled entries for the key
+  and default to the session temporary directory.
+* The source build resolves R's include directory through R and skips CUDA
+  compiler checks when CUDA is disabled. Unix builds generate Makevars.
+* Graph publication now retires an empty work directory on Windows.
+  It refuses to remove a directory that still contains files.
+* Manuscript examples and historical benchmark materials have moved to
+  the fastEmbed-extra companion repository.
+
 # fastEmbedR 0.99.21
 
 * File-backed 2D CUDA UMAP reuses space in the host graph cache for
@@ -485,7 +502,7 @@
   `options(fastEmbedR.backend = ...)`, and `FASTEMBEDR_BACKEND`. Explicit
   function arguments retain precedence and CPU remains the default.
 - Moves publication benchmark and validation workflows to the separate
-  `fastEmbedR-extra` repository, together with dataset acquisition and
+  `fastEmbed-extra` repository, together with dataset acquisition and
   restricted-data instructions. Raw benchmark data and manuscript files are
   not distributed in either GitHub repository.
 - Reduces the vignette-enabled source archive to approximately 1 MB by

@@ -4,44 +4,24 @@
 \name{fastEmbedR-package}
 \alias{fastEmbedR}
 \alias{fastEmbedR-package}
-\title{fastEmbedR: native embedding, PCA, and clustering}
+\title{Dimensionality reduction and graph clustering with fastEmbedR}
 \description{
-fastEmbedR provides an opinionated fixed-policy float32 UMAP implementation
-and a configurable native interpolation-based t-SNE implementation from
-data or
-precomputed nearest-neighbor matrices. Use \code{\link[=umap]{umap()}}, \code{\link[=tsne]{tsne()}}, or \code{\link[=pca]{pca()}}
-for everyday analysis. \code{\link[=precompute_knn]{precompute_knn()}} can run CPU, Metal, or CUDA
-search once; pass its result to \code{\link[=umap]{umap()}} or \code{\link[=tsne]{tsne()}} for reuse.
-Request
-\code{tsne_init = TRUE} when a t-SNE-ready initialization is needed.
-Use \code{\link[=graph_cluster]{graph_cluster()}} for resident or file-backed clustering;
-set \code{landmarks} for approximate all-row assignment.
-Score embeddings with \code{\link[=evaluate_embedding]{evaluate_embedding()}}. Precomputed KNN results can
-be passed directly to \code{\link[=umap]{umap()}} or \code{\link[=tsne]{tsne()}}; full file-backed fits also
-expose graph preparation helpers.
-Session defaults can be set with
-\code{options(backend = "cpu", n.cores = 4L, fastEmbedR.target_recall = 0.99)}; explicit function arguments take
-precedence over these options.
+Use \code{\link[=pca]{pca()}} for principal components, \code{\link[=tsne]{tsne()}} and \code{\link[=umap]{umap()}} for
+nonlinear embeddings, and \code{\link[=graph_cluster]{graph_cluster()}} for Louvain or Leiden
+communities. Use \code{\link[=precompute_knn]{precompute_knn()}} to share neighbors across fits.
 }
 \details{
-UMAP exposes neighborhood, metric, graph mode, preprocessing, backend, seed,
-output dimension, and CPU thread count. Epochs, minimum distance, spread,
-learning rate, repulsion strength, negative sampling, KNN index tuning, and
-optimizer mode follow the recorded package policy. Users requiring arbitrary
-sweeps of those controls should use a general-purpose UMAP implementation.
+\code{\link[=evaluate_embedding]{evaluate_embedding()}} compares an embedding with the input data.
+Specify the same evaluation rows and neighborhood sizes to compare fits.
+\link[=fastembedr_fit_summary]{summary()} reports the settings and backend.
 
-The package intentionally does not export the earlier legacy t-SNE,
-InfoTSNE, PaCMAP, TriMap, or LocalMAP reducers.
+For data stored on disk, see \code{\link[=massive_matrix]{massive_matrix()}} and \code{\link[=massive_read_rows]{massive_read_rows()}}.
+Set the backend and worker limit in each call or through
+\code{options(backend = "cpu", n.cores = 2L)}. Explicit arguments take
+precedence over session options.
 }
 \seealso{
-Useful links:
-\itemize{
-  \item \url{https://github.com/tkcaccia/fastEmbedR}
-  \item \url{https://tkcaccia.github.io/fastEmbedR/}
-  \item \url{https://github.com/tkcaccia/fastEmbedR-extra}
-  \item Report bugs at \url{https://github.com/tkcaccia/fastEmbedR/issues}
-}
-
+\code{\link[=knn_graph]{knn_graph()}}, \code{\link[=transform_tsne]{transform_tsne()}}, \code{\link[=select_landmarks]{select_landmarks()}}
 }
 \author{
 \strong{Maintainer}: Stefano Cacciatore \email{tkcaccia@gmail.com} (\href{https://orcid.org/0000-0001-7052-7156}{ORCID})
@@ -49,6 +29,11 @@ Useful links:
 Authors:
 \itemize{
   \item Stefano Cacciatore \email{tkcaccia@gmail.com} (\href{https://orcid.org/0000-0001-7052-7156}{ORCID})
+}
+
+Other contributors:
+\itemize{
+  \item Mohamed Amine Bergach (AppleSiliconFFT adaptation, see inst/COPYRIGHTS) [copyright holder]
 }
 
 }

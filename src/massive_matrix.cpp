@@ -6154,6 +6154,17 @@ std::string graph_file_identity(const std::string& path, bool input) {
 
 }  // namespace
 
+// file.remove() cannot retire directories on Windows. Never use recursive
+// removal here: another process may have added files since the ownership check.
+// [[Rcpp::export]]
+bool massive_graph_remove_empty_cpp(std::string directory) {
+  namespace fs = std::filesystem;
+  const auto path = fs::u8path(directory);
+  std::error_code error;
+  return fs::is_directory(fs::symlink_status(path, error)) &&
+    fs::remove(path, error);
+}
+
 // [[Rcpp::export]]
 Rcpp::CharacterVector massive_graph_publication_identity_cpp(
     Rcpp::CharacterVector paths) {

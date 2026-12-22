@@ -72,8 +72,9 @@ test_that("wide KNN checkpoints seal and replay the actual index", {
     stage <- run(f$state)
     saved <- readRDS(f$paths$checkpoint)
     expect_identical(stage$object$indices_path, alternate)
+    files <- c(stage$object$indices_path, stage$object$values_path)
     expect_identical(saved$stages$knn$identity$paths,
-        c(stage$object$indices_path, stage$object$values_path))
+        normalizePath(files, winslash = "/", mustWork = TRUE))
     narrow <- paste0(f$paths$knn, ".indices.u32")
     file.create(narrow)
     expect_identical(run(saved), stage)
@@ -102,8 +103,9 @@ test_that("graph recovery uses each manifest and width from its stage", {
                 expect_false(resume)
                 width_mock_csr(f$paths$graph, suffix, wide)
             })
+            files <- full_backed_artifact_paths(f$paths$graph, suffix, wide)
             expect_identical(fit$state$stages$graph$identity$paths,
-                full_backed_artifact_paths(f$paths$graph, suffix, wide))
+                normalizePath(files, winslash = "/", mustWork = TRUE))
             resumed <- readRDS(f$paths$checkpoint)
             expect_identical(run(resumed, never_build), fit)
             unlink(fit$object$indices_path)

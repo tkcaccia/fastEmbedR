@@ -2,13 +2,9 @@
 
 [Home](../README.md) |
 [Installation](installation.md) |
-[Bioconductor](bioconductor.md) |
 **Implementation** |
-[Performance Engineering](backend-performance-engineering.md) |
 [Examples](examples.md) |
-[Benchmarks](benchmarks.md) |
 [API](usage-api.md) |
-[Reproducibility](reproducibility.md) |
 [References](references.md)
 
 `fastEmbedR` implements two nonlinear embedding families: UMAP and an
@@ -74,32 +70,16 @@ The benchmark reproducibility bundle records the resolved `R CMD config`
 values, generated `src/Makevars`, compiler versions, Xcode/Metal or
 CUDA/NVCC versions, and relevant environment flags.
 
-## Native Implementation Validation
+## Checking an embedding
 
-Because fastEmbedR implements the embedding path natively rather than calling
-Python openTSNE, the package includes a small reference-validation workflow.
-The script
-[`tools/validate_reference_implementations.R`](https://github.com/tkcaccia/fastEmbedR-extra/blob/main/benchmarks/legacy/fastEmbedR-benchmark/tools/validate_reference_implementations.R)
-uses exact KNN on iris, fixes the random seed, and compares package-native
-outputs with established R references.
+Use `evaluate_embedding()` to assess a layout against its original input.
+Compare local rank scores and neighbor overlap on the same observations
+and with the same neighborhood sizes. When class labels are available,
+pass them to the evaluator separately. The [examples](examples.md) show
+how to evaluate two fits built from a shared graph. The companion
+repository documents the [numerical comparison with other software][audit].
 
-For t-SNE, the validation compares `tsne_knn()` with
-`Rtsne::Rtsne_neighbors()` from the same exact KNN matrix and PCA
-initialization. It records trustworthiness, nearest-neighbor preservation,
-embedding-space KNN label accuracy, the final KL/cost value where exposed, and
-Procrustes-aligned similarity between the two embeddings [1-4,11]. On a small
-dataset the script uses the exact negative-gradient diagnostic path rather
-than the large-data FFT-grid approximation, because this isolates objective
-correctness from interpolation-grid engineering.
-
-For UMAP, the validation compares `umap_knn(..., graph_mode = "fuzzy")` with
-`uwot::umap()` and compares the sparse graph returned by
-`prepare_umap_knn()` with `uwot::similarity_graph()` [7,10,13]. The graph check
-reports edge overlap and Spearman correlation of common-edge weights. These
-checks are intended to show behavioural agreement, not bitwise identity:
-stochastic optimizers, spectral initialization details, and parallel floating
-point reductions can legitimately rotate, reflect, scale, or slightly deform
-the final layout.
+[audit]: https://github.com/tkcaccia/fastEmbed-extra/blob/main/benchmarks/numerical-validation.md
 
 ## Nearest-Neighbor Layer
 
@@ -438,9 +418,9 @@ library handles and cuFFT plans, and captures chunks of 25 unchanged t-SNE
 iterations in CUDA Graphs. CUDA UMAP captures its complete epoch sequence.
 One-call CUDA t-SNE also reuses the feature matrix retained for KNN as its PCA
 input. These are implementation-only optimizations: they do not reduce
-perplexity, grid size, epochs, or iteration counts. Their profiling results,
-output-agreement gates, rejected experiments, and benchmark artifacts are in
-[Backend Performance Engineering](backend-performance-engineering.md).
+perplexity, grid size, epochs, or iteration counts. See the
+[companion repository](https://github.com/tkcaccia/fastEmbed-extra) for
+the benchmark protocols and measured outcomes.
 
 ## Landmarking
 

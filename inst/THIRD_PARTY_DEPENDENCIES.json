@@ -1,18 +1,18 @@
 {
   "schema_version": "1.0.0",
-  "generated_on": "2026-08-25",
+  "generated_on": "2026-12-22",
   "package": {
     "name": "fastEmbedR",
     "license_spdx": "MIT",
     "repository": "https://github.com/tkcaccia/fastEmbedR",
     "license_files": [
       "LICENSE",
-      "LICENSE.md",
       "inst/LICENSES/FASTEMBEDR-LICENSE"
     ]
   },
   "classification_definitions": {
     "adapted_source": "Package source contains a permissively licensed derivative; upstream notice and license are retained.",
+    "required_r_dependency": "Runtime package and headers provided by an installed R package.",
     "vendored_header": "A reduced or unmodified upstream header is redistributed in the source package.",
     "optional_link_dependency": "Detected at configure time and linked from the user's build environment; source and binaries are not bundled.",
     "optional_runtime_dependency": "Invoked only for an explicitly requested route from the user's environment; source and binaries are not bundled or linked.",
@@ -65,41 +65,25 @@
     {
       "id": "faissr",
       "name": "faissR",
-      "classification": "adapted_source",
+      "classification": "required_r_dependency",
       "repository": "https://github.com/tkcaccia/faissR",
-      "revision": "f37ea97c5774200025b1480770b8ecbf1d2d7919",
-      "version": "0.99.15",
+      "revision": "72223c7995fa1a0ef0b74ef2ec8b2d2b14c8b1ec",
+      "version": "0.1.3",
       "license_spdx": "MIT",
       "copyright": "Stefano Cacciatore",
       "redistributed_source": false,
       "redistributed_binary": false,
       "linked": false,
-      "linkage": "The native CUDA adapter organization was distilled into package-owned code. The required faissR package is called at runtime for CPU, Metal, and resident FAISS CUDA KNN; its shared object is not linked at build time.",
-      "package_files": ["src/native_knn_cuda_impl.cpp"],
+      "linkage": "Imports and LinkingTo supply registered routines and headers for neighbor search. No faissR library is linked directly.",
+      "package_files": [
+        "DESCRIPTION",
+        "src/faissr_hnsw_bridge.cpp",
+        "src/graph_clustering.cpp"
+      ],
       "upstream_files": [
-        "src/nn_cuvs_impl.cpp",
-        "src/nn_cuda_impl.cpp",
-        "src/nn_cuda_kernels.cpp"
+        "inst/include/faissR_api_v1.h"
       ],
       "license_file": "inst/LICENSES/FAISSR-LICENSE",
-      "notice_file": "inst/NOTICE"
-    },
-    {
-      "id": "dlpack",
-      "name": "DLPack",
-      "classification": "vendored_header",
-      "repository": "https://github.com/dmlc/dlpack",
-      "revision": "bbd2f4d32427e548797929af08cfe2a9cbb3cf12",
-      "version": "1.0",
-      "license_spdx": "Apache-2.0",
-      "copyright": "DMLC contributors",
-      "redistributed_source": true,
-      "redistributed_binary": false,
-      "linked": false,
-      "linkage": "Reduced stable C ABI declarations used by the cuVS bridge.",
-      "package_files": ["src/dlpack/dlpack.h"],
-      "upstream_files": ["include/dlpack/dlpack.h"],
-      "license_file": "inst/LICENSES/DLPACK-LICENSE",
       "notice_file": "inst/NOTICE"
     },
     {
@@ -162,7 +146,7 @@
     {
       "id": "cuvs",
       "name": "RAPIDS cuVS",
-      "classification": "optional_link_dependency",
+      "classification": "optional_runtime_dependency",
       "repository": "https://github.com/rapidsai/cuvs",
       "revision": "a34df35976c1cc2ec3a797f3af1060c893a90f1c",
       "version": "build-resolved",
@@ -170,9 +154,11 @@
       "copyright": "NVIDIA Corporation",
       "redistributed_source": false,
       "redistributed_binary": false,
-      "linked": true,
-      "linkage": "Optional libcuvs_c/libcuvs linkage selected by configure; exact build version belongs in the hardware-validation manifest.",
-      "package_files": ["configure", "src/native_knn_cuda_impl.cpp"],
+      "linked": false,
+      "linkage": "CUDA search through the installed faissR package when built with cuVS support.",
+      "package_files": [
+        "src/faissr_hnsw_bridge.cpp"
+      ],
       "upstream_files": [],
       "license_file": "inst/LICENSES/CUVS-LICENSE",
       "notice_file": "inst/NOTICE"
@@ -278,7 +264,7 @@
       "classification": "design_reference",
       "repository": "https://github.com/pavlin-policar/openTSNE",
       "revision": "12b8b7bec3d96ee0bc8930c3c45449a5209ed3e0",
-      "version": "revision inspected 2026-08-25",
+      "version": "revision inspected 2026-12-22",
       "license_spdx": "BSD-3-Clause",
       "copyright": "openTSNE contributors",
       "redistributed_source": false,
@@ -297,7 +283,7 @@
       "classification": "design_reference",
       "repository": "https://github.com/KlugerLab/FIt-SNE",
       "revision": "47ff14f1defc1ff3a8065c8b7baaf45c33e7e0b2",
-      "version": "revision inspected 2026-08-25",
+      "version": "revision inspected 2026-12-22",
       "license_spdx": "LicenseRef-FIt-SNE-Mixed",
       "copyright": "FIt-SNE contributors",
       "redistributed_source": false,
@@ -335,7 +321,7 @@
       "classification": "design_reference",
       "repository": "https://github.com/lmcinnes/umap",
       "revision": "f6dcf3e261bcf78aa3366d60c2a8fc4b75bf58c4",
-      "version": "revision inspected 2026-08-25",
+      "version": "revision inspected 2026-12-22",
       "license_spdx": "BSD-3-Clause",
       "copyright": "umap-learn contributors",
       "redistributed_source": false,
@@ -354,7 +340,7 @@
       "classification": "design_reference",
       "repository": "https://github.com/omiq-ai/Multicore-opt-SNE",
       "revision": "c6d15e3d4c0372ea8e7f652014819c98354a3325",
-      "version": "revision inspected 2026-08-25",
+      "version": "revision inspected 2026-12-22",
       "license_spdx": "BSD-3-Clause",
       "copyright": "Multicore-opt-SNE contributors",
       "redistributed_source": false,
@@ -373,7 +359,7 @@
       "classification": "design_reference",
       "repository": "https://github.com/hanxiao/mlx-vis",
       "revision": "06c8a75ad007820b35185937f83c03e09ab6bd5b",
-      "version": "revision inspected 2026-08-25",
+      "version": "revision inspected 2026-12-22",
       "license_spdx": "Apache-2.0",
       "copyright": "Han Xiao and mlx-vis contributors",
       "redistributed_source": false,
@@ -392,7 +378,7 @@
       "classification": "design_reference",
       "repository": "https://github.com/jean-pierreBoth/annembed",
       "revision": "eceda8368d69e8c8790285312a974a865d063a07",
-      "version": "revision inspected 2026-08-25",
+      "version": "revision inspected 2026-12-22",
       "license_spdx": "MIT OR Apache-2.0",
       "copyright": "Jean-Pierre Both and annembed contributors",
       "redistributed_source": false,
@@ -463,11 +449,11 @@
       "notice_file": "inst/NOTICE"
     },
     {
-      "id": "fastembedr-extra",
-      "name": "fastEmbedR-extra",
+      "id": "fastembed-extra",
+      "name": "fastEmbed-extra",
       "classification": "benchmark_only",
-      "repository": "https://github.com/tkcaccia/fastEmbedR-extra",
-      "revision": "d43e0cac6cd1244ec013cc785350e9cd345a898a",
+      "repository": "https://github.com/tkcaccia/fastEmbed-extra",
+      "revision": "25e779f54154a357ae319275fbb9f67697baf04e",
       "version": "revision audited locally",
       "license_spdx": "MIT",
       "copyright": "Stefano Cacciatore and fastEmbedR contributors",
@@ -478,7 +464,7 @@
       "package_files": ["DESCRIPTION"],
       "upstream_files": [],
       "license_file": null,
-      "license_url": "https://github.com/tkcaccia/fastEmbedR-extra/blob/d43e0cac6cd1244ec013cc785350e9cd345a898a/LICENSE",
+      "license_url": "https://github.com/tkcaccia/fastEmbed-extra/blob/25e779f54154a357ae319275fbb9f67697baf04e/LICENSE",
       "notice_file": "inst/NOTICE"
     }
   ]

@@ -194,13 +194,13 @@ test_that("file-backed Leiden contracts and preserves original rows", {
         chunk_rows = 64L, memory_limit = "128MB")
     parallel <- massive_leiden(graph,
         file.path(directory, "leiden-parallel.u32"), seed = 4L,
-        chunk_rows = 64L, memory_limit = "128MB", n.cores = 4L)
+        chunk_rows = 64L, memory_limit = "128MB", n.cores = test_workers(4L))
     labels <- massive_read_leiden_rows(fit, 1L, n)
     expect_identical(massive_read_leiden_rows(parallel, 1L, n),
         labels)
     expect_equal(parallel$modularity_final, fit$modularity_final)
-    expect_identical(parallel$cpu_workers, 4L)
-    expect_identical(parallel$cpu_workers_effective, 4L)
+    expect_identical(parallel$cpu_workers, test_workers(4L))
+    expect_identical(parallel$cpu_workers_effective, test_workers(4L))
     expect_gt(length(fit$levels), 1L)
     expect_identical(length(labels), n)
     expect_identical(sort(unique(labels)),

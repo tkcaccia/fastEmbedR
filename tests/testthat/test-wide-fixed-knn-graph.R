@@ -223,6 +223,8 @@ test_that("bucketed UMAP writes 32-bit IDs for a small graph", {
 })
 
 test_that("one-call CPU UMAP preserves spectral fits across CSR widths", {
+    # Test width parity independently of memory held by preceding tests.
+    # tests/umap-cpu-cap.R checks the hard cap in a fresh R process.
     work <- tempfile("umap-wide-spectral-")
     dir.create(work)
     on.exit(unlink(work, recursive = TRUE), add = TRUE)
@@ -248,7 +250,7 @@ test_that("one-call CPU UMAP preserves spectral fits across CSR widths", {
             umap(source, n_neighbors = k, n_components = dims,
                 backend = "cpu", n.cores = 2L, seed = 19L,
                 keep_knn = TRUE, output = output, storage = "file_backed",
-                memory_limit = "512MB", chunk_rows = 4L),
+                memory_limit = "available", chunk_rows = 4L),
             precompute_knn = function(...) graph, .package = "fastEmbedR"))
     }
     for (dims in 2:3) {

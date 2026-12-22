@@ -633,7 +633,7 @@ test_that("streamed PCA agrees with an independent dense SVD", {
         massive = "out_of_core", output = output), "already exists")
 })
 
-test_that("streamed PCA preserves scores with 32 CPU workers", {
+test_that("streamed PCA preserves scores across worker counts", {
     set.seed(932)
     x <- matrix(rnorm(512L * 6L), ncol = 6L)
     raw <- make_massive_fixture(x)
@@ -646,12 +646,12 @@ test_that("streamed PCA preserves scores with 32 CPU workers", {
         backend = "cpu", n.cores = workers,
         massive = "out_of_core", output = path,
         chunk_rows = 256L, memory_limit = "256MB")
-    eight <- run(8L, paths[[1L]])
-    many <- run(32L, paths[[2L]])
-    expect_identical(many$n_threads, 32L)
-    expect_equal(many$singular_values, eight$singular_values,
+    few <- run(if (test_workers(8L) > 2L) 8L else 1L, paths[[1L]])
+    many <- run(test_workers(32L), paths[[2L]])
+    expect_identical(many$n_threads, test_workers(32L))
+    expect_equal(many$singular_values, few$singular_values,
         tolerance = 1e-4)
-    expect_equal(as.matrix(many$scores), as.matrix(eight$scores),
+    expect_equal(as.matrix(many$scores), as.matrix(few$scores),
         tolerance = 1e-4)
     expect_equal(file.info(paths)$size, rep(nrow(x) * 3L * 4L, 2L))
 })
@@ -1824,7 +1824,7 @@ test_that("scaled PCA agrees across workers and file access modes", {
         n.cores = 1L, massive = "out_of_core", center = TRUE,
         scale = TRUE, output = single_path, chunk_rows = 11L)
     parallel <- pca(mapped, ncomp = 3L, backend = "cpu",
-        n.cores = 3L, massive = "out_of_core", center = TRUE,
+        n.cores = test_workers(3L), massive = "out_of_core", center = TRUE,
         scale = TRUE, output = parallel_path, chunk_rows = 13L)
     dense <- stats::prcomp(x, center = TRUE, scale. = TRUE)
     expect_equal(single$singular_values, parallel$singular_values,

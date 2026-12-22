@@ -38,7 +38,7 @@ test_that("3D FFT near correction stays accurate on large grids", {
     for (spread in c(1, 10, 50)) {
         layout <- matrix(rnorm(n * 3L, sd = spread), n, 3L)
         result <- fastEmbedR:::tsne_fft_3d_force_diagnostic_cpp(
-            indices, distances, layout, 5, 1, 64L, 4L)
+            indices, distances, layout, 5, 1, 64L, test_workers(4L))
         error <- sqrt(sum((result$repulsive_fft -
             result$repulsive_exact)^2)) /
             sqrt(sum(result$repulsive_exact^2))
@@ -58,7 +58,7 @@ test_that("large-grid 3D forces remain accurate after the cost gate", {
     for (spread in c(1, 25, 50, 100)) {
         layout <- matrix(rnorm(n * 3L, sd = spread), n, 3L)
         result <- fastEmbedR:::tsne_fft_3d_force_diagnostic_cpp(
-            indices, distances, layout, 5, 1, 128L, 4L)
+            indices, distances, layout, 5, 1, 128L, test_workers(4L))
         error <- sqrt(sum((result$repulsive_fft -
             result$repulsive_exact)^2)) /
             sqrt(sum(result$repulsive_exact^2))
@@ -79,7 +79,7 @@ test_that("large resident CPU 3D fits select the finer FFT grid", {
     fit <- tsne_knn(indices, distances, n_components = 3L,
         perplexity = 5, Y_init = init,
         early_exaggeration_iter = 0L, n_iter = 1L,
-        n.cores = 4L, seed = 42L)
+        n.cores = test_workers(4L), seed = 42L)
     expect_identical(dim(fit), c(n, 3L))
     expect_true(all(is.finite(fit)))
     expect_identical(attr(fit, "fastEmbedR_config")$fft_grid_size,

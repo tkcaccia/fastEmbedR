@@ -1,0 +1,3 @@
+#!/bin/sh
+# configure generates a machine-specific Makevars on Unix.
+rm -f src/Makevars

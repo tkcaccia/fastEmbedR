@@ -91,9 +91,15 @@ test_that("physical postings accept fbin and mmap without changing rows", {
     writeBin(as.vector(t(values)), con, size = 4L,
         endian = "little")
     close(con)
-    source <- massive_matrix(input, access = "mmap")
-    index <- massive_coarse_postings(source, centers, tempfile(),
+    build <- function(access) massive_coarse_postings(
+        massive_matrix(input, access = access), centers, tempfile(),
         chunk_rows = 3L, n.cores = 2L, memory_limit = "128MB")
+    if (.Platform$OS.type == "windows") {
+        expect_error(build("mmap"), "Posting mmap input is unavailable")
+        index <- build("stream")
+    } else {
+        index <- build("mmap")
+    }
     observed <- lapply(seq_len(index$nlist), function(bucket) {
         massive_read_posting(index, bucket, n = index$counts[[bucket]])
     })

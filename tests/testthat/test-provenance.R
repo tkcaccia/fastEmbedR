@@ -15,9 +15,18 @@ test_that("installed provenance inventory is machine readable", {
     ids <- vapply(inventory$components, `[[`, character(1L), "id")
     expect_false(anyDuplicated(ids) > 0L)
     expect_true(all(c(
-        "faiss", "faiss-mlx", "faissr", "dlpack", "applesiliconfft",
+        "faiss", "faiss-mlx", "faissr", "fastembed-extra", "applesiliconfft",
         "cuvs", "raft", "cuda-toolkit", "apple-frameworks"
     ) %in% ids))
+
+    expect_identical(
+        inventory$components[[match("faissr", ids)]]$classification,
+        "required_r_dependency"
+    )
+    expect_identical(
+        inventory$components[[match("fastembed-extra", ids)]]$repository,
+        "https://github.com/tkcaccia/fastEmbed-extra"
+    )
 
     relationships <- vapply(
         inventory$components,

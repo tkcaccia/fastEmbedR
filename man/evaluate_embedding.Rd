@@ -15,7 +15,7 @@ evaluate_embedding(
   sample_size_for_global_metrics = min(5000L, nrow(x_high)),
   sample_size_for_local_metrics = min(2000L, nrow(x_high)),
   use_cache = FALSE,
-  cache_dir = file.path("results", "cache"),
+  cache_dir = tempdir(),
   force_recompute = FALSE,
   seed = NA_integer_,
   method = NA_character_,
@@ -37,22 +37,25 @@ evaluate_embedding(
 
 \item{primary_k}{Neighbor size used for scalar trustworthiness, continuity,
 label accuracy, rare-class recall, density summaries, and rank-error
-metrics. The default \code{NULL} preserves the historical k = 15 behavior when
-possible.}
+metrics. The default is 15 or the largest requested size if smaller.
+The reported \code{primary_k} also respects the rank limit of the local sample.}
 
 \item{reference_nn}{Optional precomputed high-dimensional nearest-neighbor
-list. It may include a self-neighbor column.}
+list. It may include a self-neighbor column. When the local sample
+excludes rows, neighbors are recomputed within that sample.}
 
 \item{sample_size_for_global_metrics}{Maximum deterministic subsample size
-for all-pairs global distance metrics.}
+for global distance metrics.}
 
 \item{sample_size_for_local_metrics}{Maximum deterministic subsample size for
-local trustworthiness, continuity, and neighbor preservation metrics.}
+local trustworthiness, continuity, and neighbor preservation metrics.
+The effective sample must contain 3 to 5,000 observations.}
 
 \item{use_cache}{Cache the high-dimensional reference neighbors used by
 quality metrics.}
 
-\item{cache_dir}{Directory for quality-metric reference-neighbor cache files.}
+\item{cache_dir}{Directory for optional reference-neighbor cache files.
+The default uses the temporary directory for this R session.}
 
 \item{force_recompute}{Ignore cached quality reference neighbors.}
 
@@ -70,12 +73,17 @@ nearest-neighbor searches. Ignored by native GPU metric backends.}
 \value{
 A one-row data frame with local, global, label-aware, batch-aware,
 and metadata columns. Per-class recall is also attached as an attribute.
+A named preservation score is \code{NA} if the requested neighborhood is
+too large for the local rank calculation, which requires
+\code{3 * k < 2 * local_sample_size - 1}.
 }
 \description{
 Trustworthiness and continuity use their standard rank-penalty definitions.
 Local rank metrics are computed exactly on a deterministic subsample so the
 function does not allocate all-pairs matrices for the complete dataset.
+Both queries and candidate neighbors come from the same local sample.
 Float32 inputs are sampled before conversion to a dense double matrix.
+Global correlations and stress use at most 250,000 pairs of sampled rows.
 }
 \examples{
 x <- scale(as.matrix(iris[, 1:4]))
@@ -84,6 +92,7 @@ metrics <- evaluate_embedding(
     labels = iris$Species, k = 5,
     sample_size_for_local_metrics = 100,
     sample_size_for_global_metrics = 100,
-    seed = 1
+    seed = 1, n.cores = 1
 )
+metrics[c("trustworthiness", "continuity", "knn_preservation_5")]
 }

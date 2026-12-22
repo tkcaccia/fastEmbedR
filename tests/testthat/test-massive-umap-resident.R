@@ -247,7 +247,7 @@ test_that("resident spectral tiles preserve coordinates across panel widths", {
         single <- fit("single-column", cap, 2L)
         partial <- fit("partial", cap + src$n * 16, 2L)
         two_pass <- fit("two-passes", cap + src$n * 48, 2L)
-        batched <- fit("all-columns", "512MB", 3L)
+        batched <- fit("all-columns", "512MB", test_workers(3L))
         expect_equal(two_pass$resources$resident_spectral_product_columns,
             ceiling((dims + 6L) / 2))
         expect_identical(unname(tools::md5sum(two_pass$path)),
@@ -258,7 +258,8 @@ test_that("resident spectral tiles preserve coordinates across panel widths", {
         expect_equal(serial$resources$resident_spectral_workers, 1L)
         expect_equal(single$resources$resident_spectral_workers, 2L)
         expect_equal(single$resources$resident_spectral_product_columns, 1L)
-        expect_equal(batched$resources$resident_spectral_workers, 3L)
+        expect_equal(batched$resources$resident_spectral_workers,
+            test_workers(3L))
         expect_equal(batched$resources$resident_spectral_product_columns,
             dims + 6L)
         expect_lte(single$resources$resident_spectral_peak_bytes, cap)
@@ -448,7 +449,7 @@ test_that("resident phase updates are reproducible across workers", {
             resident_graph = resident)
         control <- fit(2L, FALSE)
         serial <- fit(1L)
-        parallel <- fit(3L)
+        parallel <- fit(test_workers(3L))
         expect_identical(control$resources$synchronized_phases, 1L)
         expect_identical(parallel$resources$synchronized_phases, 4L)
         expect_identical(parallel$parameters$synchronized_clipping,
@@ -541,7 +542,7 @@ test_that("partial CPU stripes retain every scheduled interaction", {
         fit <- function(resident) massive_umap_optimize(
             src$graph, src$initial, tempfile(tmpdir = root, fileext = ".f32"),
             n_epochs = 5L, seed = 27L, memory_limit = "512MB",
-            n.cores = 3L, cpu_update = "synchronized",
+            n.cores = test_workers(3L), cpu_update = "synchronized",
             resident_graph = resident)
         result <- fit(TRUE)
         expect_identical(result$resources$synchronized_phases,

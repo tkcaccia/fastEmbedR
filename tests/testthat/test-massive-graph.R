@@ -1235,7 +1235,7 @@ test_that("full graph import streams existing files without copying", {
     expect_identical(streamed$distance_dtype, "float32")
     expect_identical(streamed$backend, "external")
     expect_identical(mapped$validation_access, "stream")
-    expect_identical(streamed$indices_path,
+    expect_identical(normalizePath(streamed$indices_path, mustWork = TRUE),
         normalizePath(paths[[1L]], mustWork = TRUE))
     expected <- list(from = rep(3:5, each = 3),
         to = as.integer(t(indices[3:5, ])),
@@ -1377,8 +1377,8 @@ test_that("directed UMAP memberships stream without changing KNN IDs", {
     knn <- massive_knn_graph(prefix, 8L, 3L, access = "mmap")
     weighted <- massive_umap_memberships(knn)
     parallel <- massive_umap_memberships(
-        massive_knn_graph(parallel_prefix, 8L, 3L), n.cores = 4L)
-    expect_identical(parallel$n.cores, 4L)
+        massive_knn_graph(parallel_prefix, 8L, 3L), n.cores = test_workers(4L))
+    expect_identical(parallel$n.cores, test_workers(4L))
     expect_identical(readBin(paths[[3L]], "raw", n = 96L),
         readBin(parallel_paths[[3L]], "raw", n = 96L))
     expect_identical(weighted$weight_method,
@@ -1461,8 +1461,8 @@ test_that("directed memberships resume a committed output block", {
     expect_error(massive_umap_memberships(graph, checkpoint = TRUE,
         resume = TRUE, checkpoint_every = 2L), "does not match")
     weighted <- massive_umap_memberships(graph, checkpoint = TRUE,
-        resume = TRUE, checkpoint_every = 1L, n.cores = 4L)
-    expect_identical(weighted$n.cores, 4L)
+        resume = TRUE, checkpoint_every = 1L, n.cores = test_workers(4L))
+    expect_identical(weighted$n.cores, test_workers(4L))
     expect_false(file.exists(paths[[4L]]))
     expect_false(file.exists(paths[[5L]]))
     expect_equal(file.info(paths[[3L]])$size, rows * 3L * 4L)
@@ -1786,6 +1786,20 @@ test_that("graph sorting resumes committed pair runs", {
         ".sort-checkpoint.rds")))
 })
 
+test_that("graph publication retires only empty work directories", {
+    work <- tempfile("graph-publication-")
+    dir.create(work)
+    on.exit(unlink(work, recursive = TRUE))
+    other <- file.path(work, "unowned")
+    writeBin(as.raw(1:4), other)
+    expect_false(massive_graph_remove_empty_cpp(work))
+    expect_false(massive_graph_remove_empty_cpp(other))
+    expect_identical(readBin(other, "raw", 4L), as.raw(1:4))
+    expect_true(file.remove(other))
+    expect_true(massive_graph_remove_empty_cpp(work))
+    expect_false(dir.exists(work))
+})
+
 test_that("graph sorting resumes a checkpoint without a work directory", {
     source <- tempfile()
     output <- tempfile()
@@ -1845,12 +1859,12 @@ test_that("bucketed fuzzy sort matches the global graph byte for byte", {
     weighted <- massive_umap_memberships(knn)
     reference <- massive_umap_fuzzy_graph(weighted, global, "64MB")
     compact <- massive_umap_fuzzy_graph(knn, bucketed, "64MB",
-        sort_method = "bucketed", n.cores = 4L)
+        sort_method = "bucketed", n.cores = test_workers(4L))
     expect_identical(unname(tools::md5sum(paste0(global, suffix))),
         unname(tools::md5sum(paste0(bucketed, suffix))))
     expect_identical(compact$n_edges, reference$n_edges)
     expect_identical(compact$sort_method, "bucketed")
-    expect_equal(compact$membership_workers, 4)
+    expect_equal(compact$membership_workers, test_workers(4L))
     expect_identical(compact$row_merge, "outgoing_incoming_row_blocks")
     expect_lte(compact$sort_resources$peak_payload_bytes,
         compact$sort_resources$budget_bytes)
@@ -1994,9 +2008,9 @@ test_that("disk-backed t-SNE affinities match native float32 affinities", {
     graph <- massive_tsne_affinities(knn, 2.5, output,
         memory_limit = "64MB")
     graph4 <- massive_tsne_affinities(knn, 2.5, output4,
-        memory_limit = "64MB", n.cores = 4L)
+        memory_limit = "64MB", n.cores = test_workers(4L))
     expect_identical(graph$n.cores, 1L)
-    expect_identical(graph4$n.cores, 4L)
+    expect_identical(graph4$n.cores, test_workers(4L))
     expect_identical(unname(tools::md5sum(outputs)),
         unname(tools::md5sum(outputs4)))
     restored <- massive_affinity_graph(output, 8L)
@@ -2079,7 +2093,7 @@ test_that("bucketed t-SNE affinities match the global graph bytes", {
     knn <- massive_knn_graph(source, n, k)
     reference <- massive_tsne_affinities(knn, 5, global, "64MB")
     compact <- massive_tsne_affinities(knn, 5, bucketed, "64MB",
-        n.cores = 4L, sort_method = "bucketed")
+        n.cores = test_workers(4L), sort_method = "bucketed")
     expect_identical(unname(tools::md5sum(paste0(global, suffix))),
         unname(tools::md5sum(paste0(bucketed, suffix))))
     expect_identical(compact$n_edges, reference$n_edges)
@@ -2595,8 +2609,8 @@ test_that("file-backed t-SNE attraction scales without changing rows", {
         n_iter = 0L, learning_rate = 1, memory_limit = "1GB",
         n.cores = workers)
     single <- fit(1L, outputs[[1L]])
-    multi <- fit(4L, outputs[[2L]])
-    expect_identical(multi$resources$effective_cpu_workers, 4L)
+    multi <- fit(test_workers(4L), outputs[[2L]])
+    expect_identical(multi$resources$effective_cpu_workers, test_workers(4L))
     expect_true(all(is.finite(unlist(multi$stage_seconds))))
     expect_true(all(unlist(multi$stage_seconds) >= 0))
     expect_equal(massive_read_rows(multi, 1L, n),
@@ -2609,7 +2623,7 @@ test_that("file-backed t-SNE attraction scales without changing rows", {
         graph$offsets_path, graph$indices_path, graph$weights_path,
         "stream", init_path, tempfile(fileext = ".f32"),
         n, 2L, 0L, 1L, 12, 1, 1, FALSE, 0.8, 0.8,
-        0.01, Inf, 4L), "invalid targets")
+        0.01, Inf, test_workers(4L)), "invalid targets")
 })
 
 test_that("four CUDA devices coordinate one t-SNE fit", {
@@ -3646,14 +3660,15 @@ test_that("synchronized CPU UMAP is explicit and worker-invariant", {
         memory_limit = "256MB", cpu_update = "synchronized",
         n.cores = workers)
     one <- fit(1L, "one.f32")
-    four <- fit(4L, "four.f32")
-    many <- fit(32L, "many.f32")
+    workers <- test_workers(4L)
+    four <- fit(workers, "four.f32")
+    many <- fit(test_workers(32L), "many.f32")
     expected <- massive_read_rows(one, 1L, nrow(x))
     expect_identical(massive_read_rows(four, 1L, nrow(x)), expected)
     expect_identical(massive_read_rows(many, 1L, nrow(x)), expected)
     expect_true(all(is.finite(expected)))
     expect_identical(four$optimizer, "synchronized_cpu_fixed_point")
-    expect_identical(four$resources$effective_cpu_workers, 4L)
+    expect_identical(four$resources$effective_cpu_workers, workers)
     expect_equal(four$resources$delta_ram_bytes, nrow(x) * 16)
     expect_equal(four$updates, one$updates)
     expect_gt(abs(mean(expected[1:64, 1L]) -
@@ -3661,7 +3676,7 @@ test_that("synchronized CPU UMAP is explicit and worker-invariant", {
     resumed_path <- file.path(root, "resumed.f32")
     plan <- fastEmbedR:::massive_umap_optimize_plan(graph,
         source, resumed_path, 30L, 2L, 0.05, 0.1, 1,
-        1L, 8192L, "256MB", "cpu", 4L,
+        1L, 8192L, "256MB", "cpu", workers,
         cpu_update = "synchronized")
     saved <- fastEmbedR:::massive_umap_checkpoint_prepare(
         plan, TRUE, FALSE, 5L)
@@ -3674,21 +3689,21 @@ test_that("synchronized CPU UMAP is explicit and worker-invariant", {
         graph$weights_path, graph$n_vertices,
         input, "f32", 2L, resumed_path, 30L, 2L,
         0.05, 0.1, 1, 1L, 8192L, plan$limit,
-        0L, 0, 0, 5L, interrupt, "memory", 4L,
+        0L, 0, 0, 5L, interrupt, "memory", workers,
         "synchronized"), "simulated synchronized interruption")
     resumed <- massive_umap_optimize(graph, source,
         resumed_path, n_epochs = 30L, negative_sample_rate = 2L,
         learning_rate = 0.05, memory_limit = "256MB",
-        cpu_update = "synchronized", n.cores = 4L,
+        cpu_update = "synchronized", n.cores = workers,
         checkpoint = TRUE, resume = TRUE, checkpoint_every = 5L)
     expect_identical(massive_read_rows(resumed, 1L, nrow(x)),
         massive_read_rows(four, 1L, nrow(x)))
     expect_error(massive_umap_optimize(graph, source,
-        file.path(root, "invalid.f32"), n.cores = 4L),
+        file.path(root, "invalid.f32"), n.cores = workers),
         "explicit")
     expect_error(massive_umap_optimize(graph, source,
         file.path(root, "small.f32"), cpu_update = "synchronized",
-        n.cores = 4L, memory_limit = "64MB"), "memory_limit")
+        n.cores = workers, memory_limit = "64MB"), "memory_limit")
     bad <- file(graph$indices_path, "r+b")
     seek(bad, file.info(graph$indices_path)$size - 4L)
     writeBin(0L, bad, size = 4L, endian = "little")
@@ -3698,7 +3713,7 @@ test_that("synchronized CPU UMAP is explicit and worker-invariant", {
         graph$weights_path, graph$n_vertices,
         input, "f32", 2L, file.path(root, "bad.f32"),
         2L, 2L, 0.05, 0.1, 1, 1L, 8192L,
-        256 * 1024^2, n_threads = 4L,
+        256 * 1024^2, n_threads = workers,
         cpu_update = "synchronized"), "invalid targets")
 })
 

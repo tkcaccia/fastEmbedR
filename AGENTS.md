@@ -20,7 +20,7 @@ validates a saved KNN graph and computes attraction during optimization.
   change. Do not retain speculative, experimental, or compatibility code.
 - Do not add commented-out implementations, one-off benchmark logic, or
   generated build artifacts to the package source.
-- Keep benchmark campaigns and publication outputs in `fastEmbedR-extra`, not
+- Keep benchmark campaigns and publication outputs in `fastEmbed-extra`, not
   in this package repository.
 
 ## No hidden execution paths

@@ -31,22 +31,25 @@ reference:
       - tsne
       - umap
       - graph_cluster
-      - evaluate_embedding
   - title: Prepare and reuse inputs
     desc: Work with neighbors, landmarks, and file-backed data.
     contents:
       - knn_graph
       - precompute_knn
-      - repair_embedding_neighbors
       - open_umap_spectral_archive
       - select_landmarks
       - project_landmark_model
       - transform_tsne
       - massive_matrix
       - massive_read_rows
+  - title: Check quality and inspect fits
+    desc: Compare layouts, inspect execution details and check neighbors.
+    contents:
+      - evaluate_embedding
+      - fastembedr_fit_summary
+      - repair_embedding_neighbors
   - title: Object methods
     contents:
-      - fastembedr_fit_summary
       - plot.fastEmbedR_embedding
       - print.fastEmbedR_embedding
       - print.fastEmbedR_graph

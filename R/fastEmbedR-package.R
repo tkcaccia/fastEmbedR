@@ -1,32 +1,20 @@
-#' fastEmbedR: native embedding, PCA, and clustering
+#' Dimensionality reduction and graph clustering with fastEmbedR
 #'
-#' fastEmbedR provides an opinionated fixed-policy float32 UMAP implementation
-#' and a configurable native interpolation-based t-SNE implementation from
-#' data or
-#' precomputed nearest-neighbor matrices. Use [umap()], [tsne()], or [pca()]
-#' for everyday analysis. [precompute_knn()] can run CPU, Metal, or CUDA
-#' search once; pass its result to [umap()] or [tsne()] for reuse.
-#' Request
-#' `tsne_init = TRUE` when a t-SNE-ready initialization is needed.
-#' Use [graph_cluster()] for resident or file-backed clustering;
-#' set `landmarks` for approximate all-row assignment.
-#' Score embeddings with [evaluate_embedding()]. Precomputed KNN results can
-#' be passed directly to [umap()] or [tsne()]; full file-backed fits also
-#' expose graph preparation helpers.
-#' Session defaults can be set with
-#' `options(backend = "cpu", n.cores = 4L,
-#' fastEmbedR.target_recall = 0.99)`; explicit function arguments take
-#' precedence over these options.
+#' Use [pca()] for principal components, [tsne()] and [umap()] for
+#' nonlinear embeddings, and [graph_cluster()] for Louvain or Leiden
+#' communities. Use [precompute_knn()] to share neighbors across fits.
 #'
-#' UMAP exposes neighborhood, metric, graph mode, preprocessing, backend, seed,
-#' output dimension, and CPU thread count. Epochs, minimum distance, spread,
-#' learning rate, repulsion strength, negative sampling, KNN index tuning, and
-#' optimizer mode follow the recorded package policy. Users requiring arbitrary
-#' sweeps of those controls should use a general-purpose UMAP implementation.
+#' @details
+#' [evaluate_embedding()] compares an embedding with the input data.
+#' Specify the same evaluation rows and neighborhood sizes to compare fits.
+#' [summary()][fastembedr_fit_summary] reports the settings and backend.
 #'
-#' The package intentionally does not export the earlier legacy t-SNE,
-#' InfoTSNE, PaCMAP, TriMap, or LocalMAP reducers.
+#' For data stored on disk, see [massive_matrix()] and [massive_read_rows()].
+#' Set the backend and worker limit in each call or through
+#' `options(backend = "cpu", n.cores = 2L)`. Explicit arguments take
+#' precedence over session options.
 #'
+#' @seealso [knn_graph()], [transform_tsne()], [select_landmarks()]
 #' @keywords internal
 "_PACKAGE"
 

@@ -617,6 +617,10 @@ massive_symmetrize_graph_cpp <- function(indices_path, values_path, n_vertices, 
     .Call(`_fastEmbedR_massive_symmetrize_graph_cpp`, indices_path, values_path, n_vertices, k, output_prefix, memory_limit_bytes, method, perplexity, n_threads, resume, completed_rows, resume_runs, resume_phase, resume_mass, checkpoint_every, progress, release_input, defer_publication, corrections)
 }
 
+massive_graph_remove_empty_cpp <- function(directory) {
+    .Call(`_fastEmbedR_massive_graph_remove_empty_cpp`, directory)
+}
+
 massive_graph_publication_identity_cpp <- function(paths) {
     .Call(`_fastEmbedR_massive_graph_publication_identity_cpp`, paths)
 }

@@ -240,7 +240,8 @@ if [ -z "$cuda_host_cxx" ]; then
   fi
 fi
 
-if [ -n "$cuda_host_cxx" ] && [ ! -x "$cuda_host_cxx" ]; then
+if [ "$use_cuda" != 0 ] && [ -n "$nvcc" ] && \
+   [ -n "$cuda_host_cxx" ] && [ ! -x "$cuda_host_cxx" ]; then
   resolved_host=$(command -v "$cuda_host_cxx" 2>/dev/null || true)
   [ -n "$resolved_host" ] || \
     fatal "CUDAHOSTCXX is not an executable compiler: $cuda_host_cxx"
@@ -282,7 +283,7 @@ EOF_SGEMM
   r_ldflags=$("$r_binary" CMD config LDFLAGS)
   r_blas_libs=$("$r_binary" CMD config BLAS_LIBS)
   r_flibs=$("$r_binary" CMD config FLIBS)
-  r_include="$("$r_binary" RHOME)/include"
+  r_include=$("$rscript_binary" --vanilla -e 'cat(R.home("include"))')
   if $r_cxx17 $r_cxx17flags -std=c++17 -I"$r_include" \
       "$blas_probe_dir/sgemm.cpp" $r_ldflags $r_blas_libs $r_flibs \
       -o "$blas_probe_dir/sgemm" > "$blas_probe_dir/probe.log" 2>&1 && \
@@ -298,13 +299,19 @@ if is_true "$diagnostic_only"; then
   build_mode=diagnostic_only
 fi
 
-if [ "$os_name" = "Darwin" ] && ! is_true "$diagnostic_only"; then
-  metal_enabled=1
+if [ "$os_name" = "Darwin" ]; then
+  libs="$libs -framework Accelerate"
+  r_arch=$("$rscript_binary" --vanilla -e 'cat(R.version$arch)')
+  case "$r_arch" in
+    arm64|aarch64) is_true "$diagnostic_only" || metal_enabled=1 ;;
+  esac
+fi
+if [ "$metal_enabled" = 1 ]; then
   metal_objects="embedding_metal_bridge.o embedding_metal_impl.o"
   metal_objects="$metal_objects graph_clustering_metal_impl.o"
   cppflags="$cppflags -DHAVE_METAL=1"
   objcxxflags='$(CXXFLAGS) -pthread'
-  libs="-pthread -framework Foundation -framework Accelerate"
+  libs="$libs -framework Foundation"
   libs="$libs -framework Metal -framework MetalPerformanceShaders"
   libs="$libs -framework MetalPerformanceShadersGraph"
   build_mode=metal
