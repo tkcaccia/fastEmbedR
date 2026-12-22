@@ -1,3 +1,19 @@
+# fastEmbedR 0.99.21
+
+* File-backed 2D CUDA UMAP reuses space in the host graph cache for
+  the next sampling dates of edges that stay on the host. This index
+  supports schedules of up to 256 epochs. Other schedules use the
+  existing float32 calculation on each pass.
+* During setup, CPU workers validate separate row ranges and pack
+  the graph cache directly from the decoded tile. Each worker keeps
+  the original limits on simultaneous updates to a common neighbor.
+  With the complete packed graph in RAM, spare memory can hold separate
+  decode windows for the workers without increasing GPU storage.
+* For eligible edges the optimizer sends the two local endpoints and
+  an exact negative sample count in five bytes. The GPU can expand
+  and sort the next tile while it updates the current tile. The fit
+  reports the number of indexed pairs and bytes per scheduled record.
+
 # fastEmbedR 0.99.20
 
 * For file-backed CUDA UMAP, the optimizer can size its edge cache

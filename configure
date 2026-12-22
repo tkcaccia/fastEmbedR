@@ -619,6 +619,7 @@ CUDA_NVCCFLAGS = -std=c++17 -x cu --extended-lambda --expt-relaxed-constexpr -DN
 
 embedding_cuda_bridge.o massive_matrix.o: massive_umap_cuda.h
 massive_matrix.o: umap_pair_reader.h positioned_graph_file.h parallel_executor.h
+massive_matrix.o embedding_cuda_kernels.o: umap_due_compact.h
 
 embedding_cuda_kernels.o: embedding_cuda_kernels.cpp massive_umap_cuda.h embedding_cuda_umap_3d.cuh \
   spectral_pair_cuda.cuh wide-csr-cuda-build.cuh wide-csr-cuda-diffusion.cuh \

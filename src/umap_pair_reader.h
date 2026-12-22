@@ -10,6 +10,7 @@ namespace umap_pairs {
 using Count = std::uint64_t;
 using Word = std::uint32_t;
 constexpr Count width = 65536;
+constexpr Count incidence_slots = 1u << 18;
 
 inline Count directory_bytes(Count rows) {
   if (rows < 2 || rows > INT32_MAX)
@@ -453,8 +454,8 @@ class Reader {
     pinned = pipeline;
     if (!pinned) gpu_ends.resize(tiles);
     positioned = std::make_unique<PositionedGraphFile>(path, 4 * arcs);
-    // Only the replay gather is parallel here. The CPU validation
-    // reader and its checked single-tile workspace remain independent.
+    // Validation and replay share a worker pool. Only the caller reads
+    // uncached records from the reciprocal file.
     const auto threads = std::min<Count>({due ? Count(due->lanes) : Count(workers),
       32, 1 + ordered.size() / 262144, 1 + Count(room) / (1 << 20)});
     gather = std::make_unique<ParallelExecutor>(threads);
@@ -465,6 +466,19 @@ class Reader {
     }
     const auto count = std::min<Count>((room - extra_bytes) / 8,
       arcs / 2 - resident_pairs);
+    // Give priority to the packed graph. If it fits completely, use
+    // spare host memory for independent scatter windows during setup.
+    // Never increase the amount staged on the GPU.
+    if (due && count == arcs / 2 && threads > 1) {
+      const auto lane = 8 * ordered.size() + 16 * width;
+      const auto spare = room - extra_bytes - 8 * count;
+      lanes += std::min<Count>(threads - 1, spare / lane);
+      extra_bytes += lane * (lanes - 1);
+      if (lanes > 1) {
+        cursors.resize(lanes * width);
+        ordered.resize(lanes * ordered.size());
+      }
+    }
     if (count) load_pairs(count);
     return 8 * count + extra_bytes;
   }
@@ -540,11 +554,15 @@ class Reader {
 
   // Each worker selects records in a disjoint, contiguous column range.
   // The original weight bits and both tile-local endpoints stay together.
+  // Per worker, reuse the incidence table for SSD reads after staging.
+  static constexpr Count scratch_words = std::max(ahead, incidence_slots / 8);
   struct Schedule {
     float hot, maximum, cutoff;
-    int epochs, lanes;
+    int epochs, lanes, negatives;
     Count bytes, sent = 0, records = 0, tiles = 0, uploads = 0;
     double room;
+    Count filtered = 0, kept = 0, indexed = 0;
+    unsigned char* dates = nullptr;
     std::vector<int> spans, ends, splits;
     std::vector<Count> buffers;
   };
@@ -619,6 +637,62 @@ class Reader {
       if (active(src[i], *due, epoch)) ordered[pos++] = src[i];
   }
 
+  // The next visit is the first integer epoch whose float32 quotient
+  // reaches the next integer sample. Correct the product estimate using
+  // the original division, including weights exactly on a boundary.
+  static unsigned char next_date(Count word, const Schedule& s, int last) {
+    const Word bits = word >> 32;
+    float w;
+    std::memcpy(&w, &bits, 4);
+    const float period = s.maximum / std::max(w, 1.e-6f);
+    const int next = int(float(last) / period) + 1;
+    int d = int(float(next) * period);
+    if (float(d) / period < next) ++d;
+    if (d > last + 1 && float(d - 1) / period >= next) --d;
+    return d < s.epochs ? d : 0;
+  }
+
+#ifdef FASTEMBEDR_UMAP_SYNC_AVX2_HOST
+  __attribute__((target("avx2")))
+  Count dated_vectors(Count i, Count end, int epoch, int& pos, bool advance) {
+    auto& s = *due;
+    const auto target = _mm256_set1_epi8(static_cast<char>(epoch));
+    for (; i + 32 <= end; i += 32) {
+      const auto p = reinterpret_cast<const __m256i*>(s.dates + i);
+      const auto eq = _mm256_cmpeq_epi8(_mm256_loadu_si256(p), target);
+      unsigned mask = _mm256_movemask_epi8(eq);
+      while (mask) {
+        const auto j = i + __builtin_ctz(mask);
+        const auto word = packed[j];
+        ordered[pos++] = word;
+        if (advance) s.dates[j] = next_date(word, s, epoch);
+        mask &= mask - 1;
+      }
+    }
+    return i;
+  }
+#endif
+
+  // The lower endpoint's tile visits a pair first. Only the other
+  // endpoint (or the single diagonal visit) advances its date.
+  void indexed_cell(Count cell, int epoch, int& pos, bool advance) {
+    auto& s = *due;
+    Count i = index->starts[cell];
+    const auto end = cell + 1 == s.filtered ? s.kept :
+      index->starts[cell + 1];
+    const auto stop = std::min(end, s.indexed);
+#ifdef FASTEMBEDR_UMAP_SYNC_AVX2_HOST
+    if (__builtin_cpu_supports("avx2"))
+      i = dated_vectors(i, stop, epoch, pos, advance);
+#endif
+    for (; i < stop; ++i) {
+      if (s.dates[i] != epoch) continue;
+      ordered[pos++] = packed[i];
+      if (advance) s.dates[i] = next_date(packed[i], s, epoch);
+    }
+    if (i < end) select_block(packed.get() + i, end - i, epoch, pos);
+  }
+
   Count due_cell(Count tile, Count col) const {
     const auto lo = std::min(tile, col);
     return lo * (2 * tiles - lo + 1) / 2 + std::max(tile, col) - lo;
@@ -626,12 +700,17 @@ class Reader {
 
   void select_columns(Count t, int epoch, int lane) {
     auto& s = *due;
-    auto* scratch = s.buffers.data() + lane * ahead;
+    auto* scratch = s.buffers.data() + lane * scratch_words;
     int pos = s.spans[s.splits[lane]];
     Count read_start = 0, read_end = 0;
     for (int c = s.splits[lane]; c < s.splits[lane + 1]; ++c) {
       const Count col = c;
       const auto cell = due_cell(t, col);
+      if (cell < s.filtered) {
+        indexed_cell(cell, epoch, pos, col <= t);
+        s.ends[col] = pos;
+        continue;
+      }
       Count p = index->starts[cell], stop = index->starts[cell + 1];
       if (p < packed_end) {
         const auto end = std::min(packed_end, stop);
@@ -660,13 +739,14 @@ class Reader {
 
  public:
   bool admit_schedule(double budget, double limit_bytes, int workers,
-                      float hot, float maximum, int epochs) {
+                      float hot, float maximum, int epochs, int negatives) {
     if (due || !(hot > 0 && hot <= maximum && maximum <= 1) ||
         maximum < 1.e-6f || epochs < 2 || epochs > 1000000 ||
         workers < 1 || !cuda_capacity()) return false;
     const auto threads = std::min<Count>({Count(workers), 32, tiles,
                                          1 + ordered.size() / 262144});
-    const auto bytes = 8 * tiles + 4 * (threads + 2) + threads * ahead * 8;
+    const auto bytes = 8 * tiles + 4 * (threads + 2) +
+      threads * scratch_words * 8;
     const auto room = cache_room(budget, limit_bytes);
     if (room < bytes + (threads << 20)) return false;
     auto s = std::make_unique<Schedule>();
@@ -675,28 +755,155 @@ class Reader {
     s->maximum = maximum;
     s->epochs = epochs;
     s->cutoff = maximum / epochs;
+    s->negatives = negatives;
     s->lanes = static_cast<int>(threads);
     s->bytes = bytes;
     s->ends.resize(tiles);
     s->spans.resize(tiles + 1);
     s->splits.resize(threads + 1);
-    s->buffers.resize(threads * ahead);
+    s->buffers.resize(threads * scratch_words);
     due = std::move(s);
     return true;
   }
 
+  // Decode one complete tile. Workers compact disjoint runs in place and
+  // own whole launch windows so incidence counters never cross a split.
+  // Their local offsets are combined in row order in the pinned slot.
+  template <class Protect>
+  Count stage_hot(Count tile, Count batch, bool cuts, Protect protect,
+                  Count& cut_count, Count stored, Count* slot) {
+    check(due && gather && slot && tile < tiles && batch &&
+          width % batch == 0 && !due->filtered);
+    const auto source = tile * width;
+    const auto rows = std::min(width, n - source);
+    const auto offset = tile % lanes * width;
+    if (!offset) {
+      const auto end = std::min(tiles, tile + lanes);
+      origin = index->base[tile];
+      limit = index->base[end];
+      check(limit - origin <= ordered.size() &&
+            (lanes == 1 || packed_end == arcs / 2));
+      const auto length = std::min(n, end * width) - source;
+      const auto* raw = offsets.read(8 * source, 8 * (length + 1));
+      auto scatter = [&](Count begin, Count last, int) {
+        for (Count i = begin; i < last; ++i)
+          decode(tile + i, raw + 8 * i * width,
+                 cursors.data() + i * width, false);
+      };
+      gather->run(end - tile, due->lanes, scatter);
+      decoded += limit - origin;
+    }
+    const auto begin = index->base[tile] - origin;
+    check(index->base[tile] >= origin && index->base[tile + 1] <= limit);
+    const auto windows = (rows + batch - 1) / batch;
+    const auto workers = std::min<Count>(windows, due->lanes);
+    struct Run {
+      Count start, end, begin, kept, visits, cuts;
+    };
+    std::array<Run, 32> runs{};
+    auto filter = [&](Count lo, Count hi, int lane) {
+      auto* seen = reinterpret_cast<unsigned char*>(
+        due->buffers.data() + lane * scratch_words);
+      for (auto i = lo; i < hi; ++i) {
+        auto& run = runs[i];
+        run.start = i * windows / workers * batch;
+        run.end = std::min(rows, (i + 1) * windows / workers * batch);
+        run.begin = run.start ?
+          cursors[offset + run.start - 1] - origin : begin;
+        Count reset = 0, read = run.begin, write = read;
+        for (Count row = run.start; row < run.end; ++row) {
+          Word previous = 0;
+          const auto stop = cursors[offset + row] - origin;
+          for (; read < stop; ++read) {
+            const auto item = ordered[read];
+            const Word id = item, bits = item >> 32;
+            // decode() checked endpoint ranges and the exact weight bits.
+            if (id <= previous || id == source + row + 1)
+              throw std::runtime_error(
+                "CSR graph has invalid targets or weights.");
+            previous = id;
+            if (cuts) protect(source + row, id - 1, seen, reset, run.cuts);
+            float weight;
+            std::memcpy(&weight, &bits, 4);
+            run.visits += weight >= due->cutoff;
+            if (weight >= due->hot) ordered[write++] = item;
+          }
+          slot[row] = write - run.begin;
+        }
+        run.kept = write - run.begin;
+      }
+    };
+    gather->run(workers, due->lanes, filter);
+    Count kept = 0, visits = 0;
+    for (Count i = 0; i < workers; ++i) {
+      const auto& run = runs[i];
+      for (auto row = run.start; row < run.end; ++row)
+        slot[row] += stored + kept;
+      std::memcpy(slot + rows + kept, ordered.data() + run.begin, 8 * run.kept);
+      kept += run.kept;
+      visits += run.visits;
+      cut_count += run.cuts;
+    }
+    // Other decoded tiles remain untouched until their turn to pack.
+    if ((tile + 1) % lanes == 0 || tile + 1 == tiles) limit = origin;
+    return visits;
+  }
+
+  // After validation the GPU owns the frequent edges. Reclaim only
+  // their duplicate host slots and those of permanently inactive pairs.
+  // Keep the partially cached cell and SSD suffix at original offsets.
+  void index_due(int start) {
+    auto& s = *due;
+    check(s.filtered == 0 && start >= 0 && start < s.epochs);
+    if (!packed_end || s.epochs > 256 || packed.use_count() != 1 ||
+        index.use_count() != 1 || s.epochs - start < 3) return;
+    auto& cells = index->starts;
+    const auto stop = std::upper_bound(cells.begin(), cells.end(),
+                                       packed_end);
+    s.filtered = stop - cells.begin() - 1;
+    for (Count c = 0; c < s.filtered; ++c) {
+      const auto begin = cells[c];
+      cells[c] = s.kept;
+      for (Count p = begin; p < cells[c + 1]; ++p) {
+        const auto word = packed[p];
+        const Word bits = word >> 32;
+        float w;
+        std::memcpy(&w, &bits, 4);
+        if (w >= s.cutoff && w < s.hot) packed[s.kept++] = word;
+      }
+      if (!(c % 8192)) Rcpp::checkUserInterrupt();
+    }
+    const auto room = 8 * (cells[s.filtered] - s.kept);
+    s.indexed = std::min(s.kept, room);
+    s.dates = reinterpret_cast<unsigned char*>(packed.get() + s.kept);
+    auto init = [&](Count begin, Count end, int) {
+      for (Count j = begin; j < end; ++j)
+        s.dates[j] = next_date(packed[j], s, std::max(0, start - 1));
+    };
+    gather->run(s.indexed, s.lanes, init);
+  }
+  Count indexed_pairs() const { return due ? due->indexed : 0; }
+  Count filtered_cells() const { return due ? due->filtered : 0; }
+
+  int due_bytes() const {
+    const auto& s = *due;
+    return umap_short_due(s.hot, s.maximum, s.negatives, s.epochs) ? 5 : 8;
+  }
+
   Count due_tile(Count t, int epoch, int* ends, Count* words) {
-    check(t < tiles && due && gather && epoch >= 0 && epoch < due->epochs);
+    check(t < tiles && due && gather && epoch > 0 && epoch < due->epochs);
     auto& s = *due;
     const auto lanes = s.lanes;
     Count size = 0;
     for (Count c = 0; c < tiles; ++c) {
       const auto i = due_cell(t, c);
-      size += (c == t ? 2 : 1) * (index->starts[i + 1] - index->starts[i]);
+      const auto stop = i + 1 == s.filtered ? s.kept : index->starts[i + 1];
+      size += (c == t ? 2 : 1) * (stop - index->starts[i]);
       check(size <= ordered.size());
       s.spans[c + 1] = static_cast<int>(size);
     }
-    check(size == index->base[t + 1] - index->base[t]);
+    const auto original = index->base[t + 1] - index->base[t];
+    check(s.filtered ? size <= original : size == original);
     for (int l = 1; l < lanes; ++l)
       s.splits[l] = std::lower_bound(s.spans.begin(), s.spans.end(),
         int(size * l / lanes)) - s.spans.begin();
@@ -706,17 +913,37 @@ class Reader {
       for (int l = start; l < end; ++l) select_columns(t, epoch, l);
     };
     gather->run(lanes, lanes, select);
+    const int bytes = due_bytes();
+    int output[33]{};
     int records = 0;
     for (int l = 0; l < lanes; ++l) {
       const int first = s.splits[l], stop = s.splits[l + 1];
+      output[l] = records;
       if (first == stop) continue;
       const int base = s.spans[first];
       const int count = s.ends[stop - 1] - base;
       check(count >= 0 && Count(count) <= size - records);
-      std::memcpy(words + records, ordered.data() + base, 8ull * count);
+      if (bytes == 8)
+        std::memcpy(words + records, ordered.data() + base, 8ull * count);
       for (int c = first; c < stop; ++c)
         ends[c] = records + (s.ends[c] - base);
       records += count;
+    }
+    if (records && bytes == 5) {
+      // Transfer endpoints and counts as two contiguous arrays. Compute
+      // counts on the same bounded team that selected these records.
+      output[lanes] = records;
+      auto* ids = reinterpret_cast<unsigned char*>(words);
+      auto* counts = ids + 4ull * records;
+      auto pack = [&](int start, int end, int) {
+        for (int l = start; l < end; ++l) {
+          const auto* src = ordered.data() + s.spans[s.splits[l]];
+          const int pos = output[l];
+          umap_pack_due(src, output[l + 1] - pos, s.maximum, s.negatives,
+                        epoch, ids + 4ull * pos, counts + pos);
+        }
+      };
+      gather->run(lanes, lanes, pack);
     }
     // The GPU expands a diagonal pair twice after one transfer.
     const int diagonal = ends[t] - (t ? ends[t - 1] : 0);
@@ -724,7 +951,7 @@ class Reader {
     ++s.tiles;
     if (records) {
       ++s.uploads;
-      gpu_bytes += 8ull * records + 4 * tiles;
+      gpu_bytes += Count(bytes) * records + 4 * tiles;
     }
     s.sent += records + diagonal;
     s.records += records;

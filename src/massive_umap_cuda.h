@@ -104,8 +104,8 @@ extern "C" int fastembedr_umap_pairs_acquire(
     void* raw, int slot, int** ends, std::uint64_t** words);
 constexpr int kUmapDueTileRows = 65536;
 extern "C" int fastembedr_umap_hot_store(
-    void* raw, int first, int rows, const int* ends, const void* ids,
-    const void* weights, int edges, float threshold, std::uint64_t* stored);
+    void* raw, int first, int rows, const std::uint64_t* offsets,
+    float threshold, std::uint64_t* stored);
 extern "C" int fastembedr_umap_due_buffer(
     void* raw, int slot, int** ends, std::uint64_t** words);
 extern "C" int fastembedr_umap_due_upload(

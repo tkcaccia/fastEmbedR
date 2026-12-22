@@ -1,7 +1,7 @@
 Package: fastEmbedR
 Type: Package
 Title: Native Embeddings, PCA, and Graph Clustering
-Version: 0.99.20
+Version: 0.99.21
 Authors@R: person(
     given = "Stefano",
     family = "Cacciatore",
