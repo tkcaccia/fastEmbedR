@@ -8,11 +8,24 @@
 
 ## Install from a source archive
 
-Install the versions of R, Rcpp and faissR required by the
-[package metadata](../DESCRIPTION). The faissR package supplies the
-nearest-neighbor search routines and the headers needed at build time.
-Follow its [installation guide][faiss] for the FAISS dependency. Use a
-C++17 compiler compatible with your R installation.
+fastEmbedR 0.2 uses faissR 0.1.3 or later for both the build headers
+and the nearest-neighbor routines. The [package metadata](../DESCRIPTION)
+points GitHub installers to the tested faissR revision. The CRAN release
+of faissR 0.1 lacks the required interfaces.
+
+`R CMD INSTALL` does not resolve GitHub dependencies. Before installing
+a source archive, install the required version of R and Rcpp and run
+the following commands in R.
+
+```r
+install.packages("remotes")
+ref <- "72223c7995fa1a0ef0b74ef2ec8b2d2b14c8b1ec"
+remotes::install_github("tkcaccia/faissR", ref = ref)
+stopifnot(packageVersion("faissR") >= "0.1.3")
+```
+
+Use a C++17 compiler compatible with R. Building the bundled FAISS
+requires C++20. See the [faissR installation guide][faiss].
 
 [faiss]: https://github.com/tkcaccia/faissR/blob/main/docs/installation.md
 

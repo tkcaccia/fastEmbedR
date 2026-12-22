@@ -10,16 +10,21 @@ also measures how well a layout preserves neighborhoods and distances.
 
 ## Install from GitHub
 
-Use R 4.6 or later and a C++17 compiler. The package requires
-[`faissR`](https://github.com/tkcaccia/faissR) 0.1.3 or later for
-nearest-neighbor search. Building its bundled FAISS requires C++20.
-These commands install the tested dependency revision first.
+fastEmbedR 0.2 requires R 4.6 or later, a C++17 compiler and faissR
+0.1.3 or later. The CRAN release of faissR 0.1 lacks required native
+routines. The commands below install the tested GitHub revision specified
+in [`DESCRIPTION`][dependency]. Building the bundled FAISS requires C++20.
 
 ```r
 install.packages("remotes")
-remotes::install_github("tkcaccia/faissR@72223c7995fa1a0ef0b74ef2ec8b2d2b14c8b1ec")
 remotes::install_github("tkcaccia/fastEmbedR")
 ```
+
+If you installed a 0.99.x development build, restart R and run
+`remotes::install_github("tkcaccia/fastEmbedR", force = TRUE)`.
+R considers 0.2 older than 0.99.x.
+
+[dependency]: https://github.com/tkcaccia/fastEmbedR/blob/main/DESCRIPTION
 
 For an archive build or optional CUDA and Apple Metal support, see the
 [installation guide](https://github.com/tkcaccia/fastEmbedR/blob/main/docs/installation.md).

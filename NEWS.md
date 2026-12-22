@@ -1,5 +1,9 @@
-# fastEmbedR 0.99.22
+# fastEmbedR 0.2
 
+* GitHub installs with `remotes` use the tested faissR 0.1.3 revision
+  for both the native headers and nearest-neighbor routines. Users of
+  the 0.99.x development builds should install 0.2 explicitly because
+  R compares version numbers numerically.
 * `evaluate_embedding()` now calculates scalar rank scores at the reported
   `primary_k` even when that value is absent from `k`. Earlier scores in
   this case may need recomputation. The fitted coordinates are unchanged.

@@ -18,10 +18,11 @@ their affected backend and include evidence appropriate to that backend.
 ## Development checks
 
 Install the dependencies in `DESCRIPTION` and the tools for vignettes and
-the PDF manual. The GitHub workflow pins the tested faissR revision. Before
-submitting to CRAN, install the required faissR version from a standard
-repository and repeat the checks in a clean library. Run these commands
-from a fresh checkout with no older source archive in its top directory.
+the PDF manual. The GitHub workflows and R installers share the faissR
+revision in the `Remotes` field of `DESCRIPTION`. Once CRAN provides the
+required version, remove that field and repeat the checks in a clean
+library with faissR from CRAN. Run these commands from a fresh checkout
+with no older source archive in its top directory.
 
 ```sh
 Rscript --vanilla tools/check_source_style.R

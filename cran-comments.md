@@ -1,4 +1,4 @@
-# fastEmbedR 0.99.22 release checks
+# fastEmbedR 0.2 release checks
 
 ## Dependency required before submission
 
@@ -10,9 +10,12 @@ search entry points, and the multi-GPU CAGRA entry point used by
 [GitHub][faiss]. This installation can pass a local package check even
 when the published dependency is too old.
 
-Before submitting, check the [published version][cran], then install it
-in a clean library and repeat the [source checks][checks]. Verify the
-Linux, macOS and Windows results for the exact revision to be submitted.
+Before submitting, check the [published version][cran]. Once it meets
+the version requirement, remove the development `Remotes` field from
+`DESCRIPTION` and install faissR from CRAN in a clean library.
+Keep both minimum version requirements. Repeat the [source checks][checks]
+without any GitHub dependency overrides. Verify the Linux, macOS and
+Windows results for the exact revision to be submitted.
 Replace these preparation notes with the final submission record.
 
 ```r
@@ -22,11 +25,16 @@ stopifnot(package_version(db["faissR", "Version"]) >= "0.1.3")
 
 ## Preparation check
 
-`R CMD check --as-cran` on Linux with two cores completed with 0 errors,
-0 warnings and 1 note for a new submission. Both vignettes rebuilt and
-both HTML and PDF manual checks passed. The testthat summary was 5,871
-passed assertions and 198 skipped tests. The separate CPU UMAP memory
-check passed. These results use the GitHub dependency described above.
+On Linux, `R CMD check --as-cran` completed with 0 errors, 0 warnings
+and 1 note. The note covers the new submission and the development
+`Remotes` field. This field lets `remotes` and `pak` install the same
+faissR revision locally and in GitHub Actions. Both vignettes rebuilt
+and the HTML and PDF manuals passed their checks.
+
+On 22 December 2026, the Linux CPU tests for fastEmbedR 0.2 recorded
+5,871 passing assertions and 198 skips, with no failures or warnings.
+The separate CPU UMAP memory check passed. All five dependency setup
+steps resolved faissR 0.1.3 in a clean Linux dependency check.
 
 ## Local environment
 
