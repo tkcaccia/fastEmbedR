@@ -10472,7 +10472,7 @@ struct SpectralCudaCache {
 };
 
 double spectral_cuda_fixed(std::uint64_t n, int block) {
-  return (8.0 * block + 16.0) * n + kSpectralBlasWorkspace + 4096;
+  return (8.0 * block + 16.0) * n + kSpectralWorkspace + 4096;
 }
 
 template <typename Graph>
@@ -10947,20 +10947,26 @@ int spectral_basis_load(const std::string& path, const std::string& signature,
   unsigned int repairs = 0;
   std::istringstream tokens(state);
   const auto head = input.tellg();
-  if (format != "cuda-device-basis-1" || source != signature ||
+  const bool legacy = format == "cuda-device-basis-1";
+  const auto width = legacy ? sizeof(double) : sizeof(float);
+  if ((!legacy && format != "cuda-device-basis-2") || source != signature ||
       !(tokens >> completed >> repairs >> rng) ||
       completed < 1 || completed > maximum || head < 0 ||
       std::filesystem::file_size(path) !=
-        static_cast<std::uint64_t>(head) + checked_product(count, 8)) {
+        static_cast<std::uint64_t>(head) + checked_product(count, width)) {
     Rcpp::stop("Invalid or mismatched CUDA spectral checkpoint.");
   }
   fastembedr_massive_spectral_cuda_repairs(cuda, &repairs);
+  const auto capacity = buffer.size() * sizeof(double) / width;
   for (std::uint64_t first = 0; first < count;) {
-    const auto values = std::min<std::uint64_t>(buffer.size(), count - first);
-    input.read(reinterpret_cast<char*>(buffer.data()), values * sizeof(double));
+    const auto values = std::min<std::uint64_t>(capacity, count - first);
+    input.read(reinterpret_cast<char*>(buffer.data()), values * width);
     if (!input) Rcpp::stop("Cannot read CUDA spectral checkpoint.");
-    massive_umap_cuda_check(fastembedr_massive_spectral_cuda_basis(
-      cuda, first, values, buffer.data(), true));
+    massive_umap_cuda_check(legacy ?
+      fastembedr_massive_spectral_cuda_basis(
+        cuda, first, values, buffer.data(), true) :
+      fastembedr_massive_spectral_cuda_basis_f32(
+        cuda, first, values, buffer.data(), true));
     first += values;
     Rcpp::checkUserInterrupt();
   }
@@ -10972,15 +10978,17 @@ void spectral_basis_save(const std::string& path, const std::string& signature,
     const std::mt19937& rng, void* cuda) {
   const auto temporary = path + ".tmp";
   std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-  output << "cuda-device-basis-1" << '\n' << signature << '\n'
+  output << "cuda-device-basis-2" << '\n' << signature << '\n'
          << completed << ' ' << fastembedr_massive_spectral_cuda_repairs(cuda)
          << ' ' << rng << '\n';
+  // Store the GPU basis verbatim. Reuse the layout buffer as byte storage.
+  const auto capacity = buffer.size() * sizeof(double) / sizeof(float);
   for (std::uint64_t first = 0; first < count;) {
-    const auto values = std::min<std::uint64_t>(buffer.size(), count - first);
-    massive_umap_cuda_check(fastembedr_massive_spectral_cuda_basis(
+    const auto values = std::min<std::uint64_t>(capacity, count - first);
+    massive_umap_cuda_check(fastembedr_massive_spectral_cuda_basis_f32(
       cuda, first, values, buffer.data(), false));
     output.write(reinterpret_cast<const char*>(buffer.data()),
-                 values * sizeof(double));
+                 values * sizeof(float));
     if (!output) Rcpp::stop("Cannot write CUDA spectral checkpoint.");
     first += values;
     Rcpp::checkUserInterrupt();
@@ -11199,6 +11207,7 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
   std::uint64_t cached_edges = 0, streamed_edges = 0;
 #ifdef FASTEMBEDR_HAS_CUDA
   SpectralCudaCache cache{n, graph.edges(), 0};
+  SpectralPairPlan replay;
 #ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
   fer_a2_cuda::FeedTiming packed_stats;
 #endif
@@ -11218,9 +11227,32 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
     const auto host = memory_limit - estimated -
       (readers.size() - 1) * reader_bytes -
       8.0 * (tile_rows + 1.0);
+    // Keep the complete CSR on the GPU whenever it fits. Otherwise
+    // consider direct replay of the immutable, host-resident pair file.
+    const auto fixed = spectral_cuda_fixed(n, block);
+    if constexpr (!Ordered && !resident && !Wide) {
+      if (paired && stream_cuda && block >= 8 &&
+          available < fixed + 8. * graph.edges()) {
+        const double room = umap_pairs::Reader::cache_room(host, memory_limit);
+        const double packed_bytes = 4. * graph.edges();
+        if (room > packed_bytes) {
+          massive_umap_cuda_check(fastembedr_spectral_pair_plan(
+            &replay, static_cast<int>(n), graph.edges() / 2,
+            available - fixed + 8. * n, room - packed_bytes));
+          if (replay.batch) {
+            graph.pair_reader()->retain_spectral_pairs(replay);
+            cpu_cache = packed_bytes;
+            estimated += packed_bytes;
+          }
+        }
+      }
+    }
     if constexpr (!Wide) {
-      cache = spectral_cuda_cache(graph, block, max_degree,
-        available, host, stream_cuda);
+      if (replay.batch)
+        cache = {0, 0, static_cast<std::uint64_t>(replay.batch)};
+      else
+        cache = spectral_cuda_cache(graph, block, max_degree,
+          available, host, stream_cuda);
     }
     if constexpr (Ordered) {
       if (cache.tile) {
@@ -11234,15 +11266,15 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
     }
     estimated += 16.0 * cache.tile +
       (cache.tile ? 8.0 * (tile_rows + 1.0) : 0.0);
-    cached_edges = cache.edges;
-    streamed_edges = graph.edges() - cache.edges;
-    cuda_device_bytes = spectral_cuda_fixed(n, block) +
-      (Ordered && cache.tile ? spectral_packed_device_bytes : 0.0) +
+    cached_edges = replay.batch ? 2 * replay.cached : cache.edges;
+    streamed_edges = graph.edges() - cached_edges;
+    cuda_device_bytes = replay.batch ? fixed - 8. * n + replay.bytes :
+      fixed + (Ordered && cache.tile ? spectral_packed_device_bytes : 0.0) +
       8.0 * (cache.edges + 2 * cache.tile);
     cuda.reset(fastembedr_massive_spectral_cuda_create(
       static_cast<int>(n), block, static_cast<int>(cache.rows),
       cache.edges, cache.tile, inv_degree.data(), inv_sqrt_volume,
-      static_cast<unsigned int>(seed)));
+      static_cast<unsigned int>(seed), replay.batch ? &replay : nullptr));
     massive_umap_cuda_check(cuda ? 0 : 1);
     if constexpr (Ordered) {
 #ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
@@ -11264,12 +11296,15 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
         estimated += graph.retain_tail(cached_edges, cache_budget);
       }
     } else if (paired || resident) {
-      spectral_ordered::upload_prefix(graph, cache.edges,
-        [&](int field, std::uint64_t offset, std::uint64_t bytes,
-            const void* payload) {
-          massive_umap_cuda_check(fastembedr_massive_spectral_cuda_upload(
-            cuda.get(), field, offset, bytes, payload));
-        }, [] { Rcpp::checkUserInterrupt(); });
+      // The pair constructor already uploaded its directory and prefix.
+      if (!replay.batch) {
+        spectral_ordered::upload_prefix(graph, cache.edges,
+          [&](int field, std::uint64_t offset, std::uint64_t bytes,
+              const void* payload) {
+            massive_umap_cuda_check(fastembedr_massive_spectral_cuda_upload(
+              cuda.get(), field, offset, bytes, payload));
+          }, [] { Rcpp::checkUserInterrupt(); });
+      }
     } else {
       const std::array<std::string, 3> paths{
         offsets_path, indices_path, weights_path};
@@ -11323,7 +11358,7 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
     // Discard the host degrees before sizing the optional replay buffers.
     std::vector<double>().swap(inv_degree);
     if constexpr (!Ordered && !resident) {
-      if (paired && streamed_edges) {
+      if (paired && streamed_edges && !replay.batch) {
         const auto held = graph.retain_pairs(cache.edges,
           memory_limit - estimated, cpu_workers, memory_limit);
         estimated += held;
@@ -11371,8 +11406,13 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
       massive_umap_cuda_check(timing::measure(ledger, timing::Step::begin,
         [&] { return fastembedr_massive_spectral_cuda_begin(cuda.get()); }));
       if constexpr (!Ordered) {
+        for (std::uint64_t pos = 0; pos < replay.total; pos += replay.batch) {
+          massive_umap_cuda_check(fastembedr_spectral_pair_step(
+            cuda.get(), pos));
+          Rcpp::checkUserInterrupt();
+        }
         auto origin = cache.edges;
-        for (auto first = cache.rows; first < n;) {
+        for (auto first = replay.batch ? n : cache.rows; first < n;) {
           const auto [rows, end] = timing::measure(ledger,
             timing::Step::row_plan, [&] {
               const auto count = graph.bounded_rows(first + 1, tile_rows,
@@ -11458,10 +11498,8 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
   std::vector<double> projected(block * block, 0.0);
 #ifdef FASTEMBEDR_HAS_CUDA
   if (cuda) {
-    std::array<float, 81> matrix;
     massive_umap_cuda_check(fastembedr_massive_spectral_cuda_ritz(
-      cuda.get(), matrix.data()));
-    std::copy_n(matrix.begin(), projected.size(), projected.begin());
+      cuda.get(), projected.data()));
   } else
 #endif
   {
@@ -11571,6 +11609,20 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
     if (paired && ((use_cuda && streamed_edges) ||
         (use_metal && metal_window < graph.edges()))) graph.pair_stats(result);
   }
+#ifdef FASTEMBEDR_HAS_CUDA
+  if (replay.batch) {
+    if constexpr (!Ordered && !resident) {
+      if (!streamed_edges) graph.pair_stats(result);
+    }
+    // The degree scan and a single fill of the immutable pair buffer.
+    result["cpu_graph_passes"] = 2;
+    result["graph_access"] = "cuda_reciprocal_single_pass";
+    result["cuda_pair_batch"] = replay.batch;
+    result["cuda_pair_sort_bytes"] = static_cast<double>(replay.scratch);
+    result["cuda_pair_bytes_per_multiply"] = 4. * streamed_edges;
+    result["cuda_pair_directory_bytes"] = 8. * (replay.cells + 1);
+  }
+#endif
   if constexpr (resident) {
     result["layout"] = layout;
     result["output"] = R_NilValue;

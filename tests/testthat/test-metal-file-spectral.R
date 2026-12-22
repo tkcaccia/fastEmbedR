@@ -89,7 +89,7 @@ test_that("CUDA file spectral resumes the committed basis and RNG", {
     files <- accelerated_spectral_fixture(work, n)
     run <- function(output, iterations, signature = "") {
         massive_spectral_init_stream_cpp(files[[1L]], files[[2L]],
-            files[[3L]], n, output, 2L, iterations, 19L, 32L,
+            files[[3L]], n, output, 2L, iterations, 19L, 8L,
             64 * 1024^2, use_cuda = TRUE, stream_cuda = TRUE,
             device_memory_limit = 512 * 1024^2,
             checkpoint_signature = signature)
@@ -98,6 +98,13 @@ test_that("CUDA file spectral resumes the committed basis and RNG", {
     checkpoint <- paste0(output, ".basis.chk")
     run(output, 5L, "fixture")
     expect_true(file.exists(checkpoint))
+    checkpoint_bytes <- readBin(checkpoint, "raw", file.size(checkpoint))
+    header_end <- which(checkpoint_bytes == as.raw(10))[3L]
+    header <- rawToChar(checkpoint_bytes[seq_len(header_end)])
+    expect_true(startsWith(header, "cuda-device-basis-2\n"))
+    payload <- checkpoint_bytes[-seq_len(header_end)]
+    values <- n * 8L # Two dimensions plus six oversampling columns.
+    expect_length(payload, 4L * values)
     unlink(output)
     writeLines("uncommitted", paste0(checkpoint, ".tmp"))
     expect_error(run(output, 12L, "other"), "mismatched CUDA spectral")
@@ -108,6 +115,18 @@ test_that("CUDA file spectral resumes the committed basis and RNG", {
     expect_identical(resumed$backend_used, "native_cuda_cached_spectral")
     expect_identical(
         readBin(resumed$output, "raw", 8L * n),
+        readBin(reference$output, "raw", 8L * n))
+    # Version 1 widened each device float to a double before saving.
+    unlink(output)
+    legacy <- charToRaw(sub("basis-2", "basis-1", header, fixed = TRUE))
+    writeBin(c(legacy, payload), checkpoint)
+    expect_error(run(output, 12L, "fixture"), "mismatched CUDA spectral")
+    doubles <- readBin(payload, "numeric", values, size = 4L)
+    writeBin(c(legacy, writeBin(doubles, raw(), size = 8L)), checkpoint)
+    old <- run(output, 12L, "fixture")
+    expect_identical(old$resumed_iterations, 5L)
+    expect_identical(
+        readBin(old$output, "raw", 8L * n),
         readBin(reference$output, "raw", 8L * n))
 })
 

@@ -14,18 +14,36 @@ constexpr std::size_t kUmapCudaScheduleBytes =
 #endif
 
 constexpr std::size_t kSpectralTransferValues = 1024 * 1024;
-constexpr std::size_t kSpectralBlasWorkspace = 4 * 1024 * 1024;
+constexpr std::size_t kSpectralWorkspace = 4 * 1024 * 1024;
 
+// Capacity is in undirected records. The stored graph has two directed
+// edges per record, but only one copy of each weight crosses the bus.
+struct SpectralPairPlan {
+  int batch = 0, bits = 0, tiles = 0, cells = 0;
+  std::size_t scratch = 0, bytes = 0;
+  std::uint64_t cached = 0, total = 0;
+  const std::uint64_t* starts = nullptr;
+  const std::uint64_t* words = nullptr;
+};
+
+extern "C" int fastembedr_spectral_pair_plan(
+    SpectralPairPlan* plan, int vertices, std::uint64_t total,
+    double device_room, double host_room);
+extern "C" int fastembedr_spectral_pair_step(void* context,
+    std::uint64_t position);
 extern "C" void fastembedr_massive_spectral_cuda_destroy(void* context);
 extern "C" void* fastembedr_massive_spectral_cuda_create(
     int vertices, int block, int cached_rows, std::uint64_t cached_edges,
     std::uint64_t tile_edges, const double* inv_degree, double inv_sqrt_volume,
-    unsigned int seed);
+    unsigned int seed, const SpectralPairPlan* pairs);
 extern "C" int fastembedr_massive_spectral_cuda_upload(
     void* context, int field, std::size_t offset, std::size_t bytes,
     const void* values);
 extern "C" int fastembedr_massive_spectral_cuda_basis(
     void* context, std::size_t first, std::size_t count, double* values,
+    bool upload);
+extern "C" int fastembedr_massive_spectral_cuda_basis_f32(
+    void* context, std::size_t first, std::size_t count, void* bytes,
     bool upload);
 extern "C" unsigned int fastembedr_massive_spectral_cuda_repairs(
     void* context, const unsigned int* restore = nullptr);
@@ -58,7 +76,7 @@ extern "C" int fastembedr_massive_spectral_cuda_end(void* context);
 extern "C" int fastembedr_massive_spectral_cuda_orthogonalize(
     void* context, bool advance);
 extern "C" int fastembedr_massive_spectral_cuda_ritz(
-    void* context, float* matrix);
+    void* context, double* matrix);
 
 extern "C" void* fastembedr_massive_umap_cuda_create(
     int vertices, int dimensions, int edge_capacity,

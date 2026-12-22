@@ -621,7 +621,8 @@ embedding_cuda_bridge.o massive_matrix.o: massive_umap_cuda.h
 massive_matrix.o: umap_pair_reader.h positioned_graph_file.h parallel_executor.h
 
 embedding_cuda_kernels.o: embedding_cuda_kernels.cpp massive_umap_cuda.h embedding_cuda_umap_3d.cuh \
-  wide-csr-cuda-build.cuh wide-csr-cuda-diffusion.cuh wide-csr-cuda-tiled.cuh \
+  spectral_pair_cuda.cuh wide-csr-cuda-build.cuh wide-csr-cuda-diffusion.cuh \
+  wide-csr-cuda-tiled.cuh \
   \$(wildcard ordered_provider/spectral_packed_cuda*.h)
 	\$(NVCC) \$(CUDA_NVCCFLAGS) -c \$< -o \$@
 

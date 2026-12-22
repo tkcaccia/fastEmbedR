@@ -29,7 +29,6 @@
 #include <vector>
 
 #include <cuda_runtime.h>
-#include <cublas_v2.h>
 #include <cufft.h>
 #include <math_constants.h>
 #ifdef FASTEMBEDR_HAS_NCCL
@@ -6148,8 +6147,14 @@ static int spectral_cuda_failure(const char* message) {
   return 1;
 }
 
-// Keep the basis on the device and double-buffer complete streamed CSR rows.
+// Keep the basis on the GPU. Stream complete CSR rows or reciprocal pairs.
 struct MassiveSpectralCudaContext {
+  SpectralPairPlan pairs;
+  std::uint32_t* sources[2]{};
+  std::uint64_t* arcs[2]{};
+  std::uint64_t* records = nullptr;
+  char* sort = nullptr;
+  int* pair_error = nullptr;
   CudaWorkspace workspace{false};
   int vertices = 0, block = 0, cached_rows = 0, next_row = 0;
   unsigned int seed = 0, repairs = 0;
@@ -6161,9 +6166,11 @@ struct MassiveSpectralCudaContext {
   float* trivial = nullptr;
   float* input = nullptr;
   float* output = nullptr;
+  // The reduction and the final Ritz product use the same stream and
+  // never need the scratch allocation concurrently.
+  double* scratch = nullptr;
   float* small = nullptr;
   cudaStream_t compute = nullptr, transfer = nullptr;
-  cublasHandle_t blas = nullptr;
   struct Tile {
     void* neighbors = nullptr;
     void* weights = nullptr;
@@ -6186,18 +6193,12 @@ struct MassiveSpectralCudaContext {
       if (tile.weights) cudaFreeHost(tile.weights);
       if (tile.neighbors) cudaFreeHost(tile.neighbors);
     }
-    if (blas) cublasDestroy(blas);
     if (transfer) cudaStreamDestroy(transfer);
     if (compute) cudaStreamDestroy(compute);
   }
 };
 
-static int spectral_blas(cublasStatus_t status, const char* where) {
-  if (status == CUBLAS_STATUS_SUCCESS) return 0;
-  set_embedding_error(std::string(where) + ": cuBLAS status " +
-    std::to_string(static_cast<int>(status)));
-  return 1;
-}
+#include "spectral_pair_cuda.cuh"
 
 __global__ void massive_spectral_cuda_multiply_kernel(
     int vertices, int block, int first, int rows, std::uint64_t edge_origin,
@@ -6238,24 +6239,75 @@ __global__ void spectral_cuda_trivial(float* output, const float* inverse,
     output[row] = inverse[row] > 0.0f ? scale / inverse[row] : 0.0f;
 }
 
-__global__ void spectral_cuda_project(float* basis, const float* trivial,
-    const float* dots, int rows, int block) {
-  const auto row = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
-    threadIdx.x;
-  if (row >= static_cast<std::size_t>(rows)) return;
-  for (int col = 0; col < block; ++col)
-    basis[row * block + col] -= trivial[row] * dots[col];
+// Accumulate [u X]'[u X] for QR or X'(AX) for the final Ritz solve.
+// Entry i*(i+1)/2+j holds row j, column i of the upper triangle.
+constexpr int kSpectralPartials = 8192;
+constexpr int kSpectralMoments = 55;
+static_assert((kSpectralPartials + 1) * kSpectralMoments * sizeof(double)
+              <= kSpectralWorkspace);
+
+template <int Width, bool Ritz>
+__global__ void spectral_cuda_moments(const float* basis, const float* other,
+    int rows, int block, double* partial) {
+  constexpr int Prefix = Ritz ? 0 : 1;
+  constexpr int Cols = Width + Prefix;
+  constexpr int Count = Cols * (Cols + 1) / 2;
+  const auto first = blockIdx.x * blockDim.x + threadIdx.x;
+  const auto step = gridDim.x * blockDim.x;
+  double sums[Count]{};
+  for (std::size_t row = first; row < std::size_t(rows); row += step) {
+    double x[Cols];
+    if constexpr (!Ritz) x[0] = other[row];
+    #pragma unroll
+    for (int i = 0; i < Width; ++i)
+      x[i + Prefix] = i < block ? basis[row * block + i] : 0.0f;
+    #pragma unroll
+    for (int i = 0; i < Cols; ++i) {
+      const double y = Ritz ? (i < block ? other[row * block + i] : 0.f) :
+        x[i];
+      #pragma unroll
+      for (int j = 0; j <= i; ++j)
+        sums[i * (i + 1) / 2 + j] += y * x[j];
+    }
+  }
+  #pragma unroll
+  for (int i = 0; i < Count; ++i) {
+    double sum = sums[i];
+    for (int d = 16; d; d /= 2)
+      sum += __shfl_down_sync(0xffffffffu, sum, d);
+    if (!(first % 32)) partial[i * (step / 32) + first / 32] = sum;
+  }
 }
 
+__global__ void spectral_cuda_sum_moments(const double* partial, int count,
+    double* moments) {
+  using Reduction = cub::BlockReduce<double, 256>;
+  __shared__ typename Reduction::TempStorage shared;
+  double value = 0;
+  for (int i = threadIdx.x; i < count; i += blockDim.x)
+    value += partial[blockIdx.x * count + i];
+  const double sum = Reduction(shared).Sum(value);
+  if (!threadIdx.x) moments[blockIdx.x] = sum;
+}
+
+template <int Width>
 __global__ void spectral_cuda_basis_transform(float* basis,
-    const float* inverse, int rows, int block) {
+    const float* trivial, const float* coefficients, int rows, int block) {
   const auto row = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
     threadIdx.x;
   if (row >= static_cast<std::size_t>(rows)) return;
-  float values[9];
-  for (int col = 0; col < block; ++col) values[col] = basis[row * block + col];
-  for (int col = 0; col < block; ++col) {
+  const auto* inverse = coefficients + block;
+  float values[Width];
+  #pragma unroll
+  for (int i = 0; i < Width; ++i) {
+    if (i < block)
+      values[i] = basis[row * block + i] - trivial[row] * coefficients[i];
+  }
+  #pragma unroll
+  for (int col = 0; col < Width; ++col) {
+    if (col >= block) break;
     float value = 0.0f;
+    #pragma unroll
     for (int i = 0; i <= col; ++i)
       value += values[i] * inverse[i * block + col];
     basis[row * block + col] = value;
@@ -6297,7 +6349,7 @@ static int spectral_cuda_copy_to(MassiveSpectralCudaContext& ctx,
 extern "C" void* fastembedr_massive_spectral_cuda_create(
     int vertices, int block, int cached_rows, std::uint64_t cached_edges,
     std::uint64_t tile_edges, const double* inv_degree, double inv_sqrt_volume,
-    unsigned int seed) {
+    unsigned int seed, const SpectralPairPlan* pairs) {
   embedding_last_error.clear();
   if (vertices < 2 || block < 2 || block > 9 || cached_rows < 0 ||
       cached_rows > vertices || (cached_rows < vertices && tile_edges == 0) ||
@@ -6308,6 +6360,12 @@ extern "C" void* fastembedr_massive_spectral_cuda_create(
   }
   const auto edges = cached_edges + 2 * tile_edges;
   if (!edges) return nullptr;
+  if (pairs && (!pairs->batch || !pairs->words || !pairs->starts ||
+      (block != 8 && block != 9) || cached_rows || cached_edges ||
+      tile_edges != static_cast<std::uint64_t>(pairs->batch))) {
+    set_embedding_error("invalid spectral pair plan");
+    return nullptr;
+  }
   auto ctx = std::make_unique<MassiveSpectralCudaContext>();
   ctx->vertices = vertices;
   ctx->block = block;
@@ -6317,47 +6375,48 @@ extern "C" void* fastembedr_massive_spectral_cuda_create(
   ctx->seed = seed;
   const auto rows = static_cast<std::size_t>(vertices);
   const auto values = rows * block;
-  const auto bytes = align_bytes((rows + 1) * sizeof(std::uint64_t)) +
+  const auto graph_bytes = pairs ? pairs->bytes :
+    align_bytes((rows + 1) * sizeof(std::uint64_t)) +
     align_bytes(edges * sizeof(std::uint32_t)) +
-    align_bytes(edges * sizeof(float)) +
+    align_bytes(edges * sizeof(float));
+  const auto bytes = graph_bytes +
     2 * align_bytes(rows * sizeof(float)) +
     2 * align_bytes(values * sizeof(float)) +
-    align_bytes(81 * sizeof(float)) + kSpectralBlasWorkspace;
+    align_bytes(90 * sizeof(float)) + kSpectralWorkspace;
   if (check_embedding_memory_available(bytes, "CUDA spectral graph cache",
         64u * 1024u * 1024u) ||
       ctx->workspace.init(bytes, "file-backed spectral") ||
       check_cuda(cudaStreamCreateWithFlags(&ctx->compute,
-        cudaStreamNonBlocking), "CUDA spectral compute stream") ||
-      spectral_blas(cublasCreate(&ctx->blas), "CUDA spectral cuBLAS") ||
-      spectral_blas(cublasSetStream(ctx->blas, ctx->compute),
-        "CUDA spectral cuBLAS stream") ||
-      spectral_blas(cublasSetMathMode(ctx->blas, CUBLAS_PEDANTIC_MATH),
-        "CUDA spectral cuBLAS precision")) return nullptr;
+        cudaStreamNonBlocking), "CUDA spectral compute stream")) return nullptr;
 
-  ctx->offsets = ctx->workspace.alloc<std::uint64_t>(rows + 1, "CSR offsets");
-  ctx->neighbors = ctx->workspace.alloc<std::uint32_t>(edges, "CSR neighbors");
-  ctx->weights = ctx->workspace.alloc<float>(edges, "CSR weights");
+  if (pairs) {
+    if (spectral_pair_init(*ctx, *pairs)) return nullptr;
+  } else {
+    auto& w = ctx->workspace;
+    ctx->offsets = w.alloc<std::uint64_t>(rows + 1, "CSR offsets");
+    ctx->neighbors = w.alloc<std::uint32_t>(edges, "CSR neighbors");
+    ctx->weights = w.alloc<float>(edges, "CSR weights");
+    if (!ctx->offsets || !ctx->neighbors || !ctx->weights) return nullptr;
+  }
   ctx->inv_degree = ctx->workspace.alloc<float>(rows, "inverse degrees");
   ctx->trivial = ctx->workspace.alloc<float>(rows, "spectral trivial vector");
   ctx->input = ctx->workspace.alloc<float>(values, "spectral input");
   ctx->output = ctx->workspace.alloc<float>(values, "spectral output");
-  ctx->small = ctx->workspace.alloc<float>(81, "spectral small matrix");
-  auto* blas_workspace = ctx->workspace.alloc<char>(
-    kSpectralBlasWorkspace, "spectral cuBLAS workspace");
-  if (!ctx->offsets || !ctx->neighbors || !ctx->weights || !ctx->inv_degree ||
-      !ctx->trivial || !ctx->input || !ctx->output || !ctx->small ||
-      !blas_workspace || spectral_blas(cublasSetWorkspace(ctx->blas,
-        blas_workspace, kSpectralBlasWorkspace), "CUDA spectral workspace"))
-    return nullptr;
+  ctx->small = ctx->workspace.alloc<float>(90, "spectral QR coefficients");
+  ctx->scratch = ctx->workspace.alloc<double>(
+    kSpectralWorkspace / sizeof(double), "spectral QR and Ritz scratch");
+  if (!ctx->inv_degree || !ctx->trivial || !ctx->input || !ctx->output ||
+      !ctx->small || !ctx->scratch) return nullptr;
   if (tile_edges) {
     if (check_cuda(cudaStreamCreateWithFlags(&ctx->transfer,
           cudaStreamNonBlocking), "CUDA spectral transfer stream"))
       return nullptr;
     for (auto& tile : ctx->tiles) {
-      if (check_cuda(cudaHostAlloc(&tile.neighbors, 4 * tile_edges,
+      const auto staging_bytes = (pairs ? 8 : 4) * tile_edges;
+      if (check_cuda(cudaHostAlloc(&tile.neighbors, staging_bytes,
             cudaHostAllocDefault), "CUDA spectral pinned indices") ||
-          check_cuda(cudaHostAlloc(&tile.weights, 4 * tile_edges,
-            cudaHostAllocDefault), "CUDA spectral pinned weights") ||
+          (!pairs && check_cuda(cudaHostAlloc(&tile.weights, 4 * tile_edges,
+            cudaHostAllocDefault), "CUDA spectral pinned weights")) ||
           check_cuda(cudaEventCreateWithFlags(&tile.copied,
             cudaEventDisableTiming), "CUDA spectral transfer event") ||
           check_cuda(cudaEventCreateWithFlags(&tile.done,
@@ -6397,10 +6456,8 @@ extern "C" int fastembedr_massive_spectral_cuda_upload(
       "CUDA spectral cached CSR upload completion");
 }
 
-extern "C" int fastembedr_massive_spectral_cuda_basis(
-    void* raw, std::size_t first, std::size_t count, double* values,
-    bool upload) {
-  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+static int spectral_cuda_basis_check(const MassiveSpectralCudaContext& ctx,
+    std::size_t first, std::size_t count, const void* values) {
 #ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
   if (ctx.packed && ctx.packed->product_open)
     return spectral_cuda_failure("CUDA packed product was not verified");
@@ -6410,6 +6467,28 @@ extern "C" int fastembedr_massive_spectral_cuda_basis(
     set_embedding_error("CUDA spectral basis block exceeds its extent");
     return 1;
   }
+  return 0;
+}
+
+extern "C" int fastembedr_massive_spectral_cuda_basis_f32(
+    void* raw, std::size_t first, std::size_t count, void* bytes,
+    bool upload) {
+  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+  if (spectral_cuda_basis_check(ctx, first, count, bytes)) return 1;
+  auto* device = ctx.input + first;
+  return check_cuda(cudaMemcpyAsync(upload ? device : bytes,
+    upload ? bytes : device, count * sizeof(float),
+    upload ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost, ctx.compute),
+    "CUDA spectral checkpoint transfer") ||
+    check_cuda(cudaStreamSynchronize(ctx.compute),
+      "CUDA spectral checkpoint completion");
+}
+
+extern "C" int fastembedr_massive_spectral_cuda_basis(
+    void* raw, std::size_t first, std::size_t count, double* values,
+    bool upload) {
+  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+  if (spectral_cuda_basis_check(ctx, first, count, values)) return 1;
   if (upload)
     return spectral_cuda_copy_to(ctx, ctx.input + first, values, count);
   for (std::size_t pos = 0; pos < count;) {
@@ -6452,6 +6531,13 @@ extern "C" int fastembedr_massive_spectral_cuda_begin(void* raw) {
 #endif
   ctx.next_row = ctx.cached_rows;
   ctx.next_edge = ctx.cached_edges;
+  if (ctx.pairs.batch) {
+    const auto bytes = 4ull * ctx.vertices * ctx.block;
+    return check_cuda(cudaMemsetAsync(ctx.output, 0, bytes, ctx.compute),
+        "spectral pair accumulators") ||
+      check_cuda(cudaMemsetAsync(ctx.pair_error, 0, sizeof(int), ctx.compute),
+        "spectral pair error reset");
+  }
   return ctx.cached_rows ? spectral_cuda_rows(ctx, 0, ctx.cached_rows,
     0, ctx.cached_edges, 0) : 0;
 }
@@ -6707,6 +6793,7 @@ extern "C" int fastembedr_massive_spectral_cuda_end(void* raw) {
   if (ctx.next_row != ctx.vertices)
     return spectral_cuda_failure(
       "CUDA spectral multiply did not cover every row");
+  if (ctx.pairs.batch) return spectral_pair_finish(ctx);
 #ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
   if (ctx.packed) {
     auto& packed = *ctx.packed;
@@ -6734,21 +6821,29 @@ extern "C" int fastembedr_massive_spectral_cuda_end(void* raw) {
     "CUDA spectral multiply completion");
 }
 
-// cuBLAS treats the row-major basis as a transposed, column-major matrix.
-static int spectral_cuda_gram(MassiveSpectralCudaContext& ctx,
-    const float* left, const float* right, float* gram) {
-  const auto b = ctx.block;
-  const float one = 1.0f, zero = 0.0f;
-  return spectral_blas(cublasSgemm(ctx.blas, CUBLAS_OP_N, CUBLAS_OP_T, b, b,
-    ctx.vertices, &one, right, b, left, b, &zero, ctx.small, b),
-    "CUDA spectral Gram product") ||
-    check_cuda(cudaMemcpyAsync(gram, ctx.small, b * b * sizeof(float),
-      cudaMemcpyDeviceToHost, ctx.compute), "CUDA spectral Gram download") ||
+template <int Width, bool Ritz>
+static int spectral_cuda_reduce(MassiveSpectralCudaContext& ctx,
+    const float* basis, double* sums) {
+  const auto groups = std::min((ctx.vertices - 1) / 128 + 1,
+                               kSpectralPartials / 4);
+  const int cols = ctx.block + (Ritz ? 0 : 1);
+  const int count = cols * (cols + 1) / 2;
+  auto* totals = ctx.scratch + kSpectralMoments * kSpectralPartials;
+  spectral_cuda_moments<Width, Ritz><<<groups, 128, 0, ctx.compute>>>(
+    basis, Ritz ? ctx.output : ctx.trivial, ctx.vertices, ctx.block,
+    ctx.scratch);
+  if (check_cuda(cudaGetLastError(), "CUDA spectral partial moments"))
+    return 1;
+  spectral_cuda_sum_moments<<<count, 256, 0, ctx.compute>>>(
+    ctx.scratch, groups * 4, totals);
+  return check_cuda(cudaGetLastError(), "CUDA spectral moment reduction") ||
+    check_cuda(cudaMemcpyAsync(sums, totals, count * sizeof(double),
+      cudaMemcpyDeviceToHost, ctx.compute), "CUDA spectral moments") ||
     check_cuda(cudaStreamSynchronize(ctx.compute),
-      "CUDA spectral Gram completion");
+      "CUDA spectral moments completion");
 }
 
-static int spectral_cholesky(const float* gram, int block, float* inverse) {
+static int spectral_cholesky(const double* gram, int block, float* inverse) {
   double upper[81]{};
   double max_diagonal = 0.0;
   for (int col = 0; col < block; ++col)
@@ -6778,35 +6873,35 @@ static int spectral_cholesky(const float* gram, int block, float* inverse) {
   return -1;
 }
 
-extern "C" int fastembedr_massive_spectral_cuda_orthogonalize(
-    void* raw, bool advance) {
-  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
-#ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
-  if (ctx.packed && ctx.packed->product_open)
-    return spectral_cuda_failure("CUDA packed product was not verified");
-#endif
+template <int Width>
+static int spectral_cuda_qr(MassiveSpectralCudaContext& ctx, bool advance) {
   auto* basis = advance ? ctx.output : ctx.input;
   const auto rows = ctx.vertices, block = ctx.block;
   const auto blocks = (rows - 1) / 256 + 1;
-  const float one = 1.0f, zero = 0.0f;
   for (int attempt = 0; attempt <= block; ++attempt) {
-    if (spectral_blas(cublasSgemv(ctx.blas, CUBLAS_OP_N, block, rows,
-          &one, basis, block, ctx.trivial, 1, &zero, ctx.small, 1),
-        "CUDA spectral trivial projection")) return 1;
-    spectral_cuda_project<<<blocks, 256, 0, ctx.compute>>>(
-      basis, ctx.trivial, ctx.small, rows, block);
-    if (check_cuda(cudaGetLastError(), "CUDA spectral subtract trivial axis"))
-      return 1;
-    float gram[81], inverse[81]{};
-    if (spectral_cuda_gram(ctx, basis, basis, gram)) return 1;
-    const auto failed = spectral_cholesky(gram, block, inverse);
+    double sums[kSpectralMoments];
+    if (spectral_cuda_reduce<Width, false>(ctx, basis, sums)) return 1;
+    if (!(sums[0] > 0) || !std::isfinite(sums[0]))
+      return spectral_cuda_failure("Invalid CUDA spectral trivial norm");
+    // Project with the measured norm of the float32 direction. The Gram
+    // of the projected basis is X'X - (X'u)(u'X)/(u'u).
+    double gram[81];
+    float coefficients[90]{};
+    for (int j = 0; j < block; ++j) {
+      const auto base = (j + 1) * (j + 2) / 2;
+      const auto dot = sums[base] / sums[0];
+      coefficients[j] = static_cast<float>(dot);
+      for (int i = 0; i <= j; ++i)
+        gram[i * block + j] = sums[base + i + 1] -
+          dot * sums[(i + 1) * (i + 2) / 2];
+    }
+    const auto failed = spectral_cholesky(gram, block, coefficients + block);
     if (failed < 0) {
-      if (check_cuda(cudaMemcpyAsync(ctx.small, inverse, block * block * 4,
-          cudaMemcpyHostToDevice, ctx.compute),
-          "CUDA spectral QR coefficients"))
-        return 1;
-      spectral_cuda_basis_transform<<<blocks, 256, 0, ctx.compute>>>(
-        basis, ctx.small, rows, block);
+      if (check_cuda(cudaMemcpyAsync(ctx.small, coefficients,
+          (block + block * block) * sizeof(float), cudaMemcpyHostToDevice,
+          ctx.compute), "CUDA spectral QR coefficients")) return 1;
+      spectral_cuda_basis_transform<Width><<<blocks, 256, 0, ctx.compute>>>(
+        basis, ctx.trivial, ctx.small, rows, block);
       if (check_cuda(cudaGetLastError(), "CUDA spectral normalize basis") ||
           check_cuda(cudaStreamSynchronize(ctx.compute),
             "CUDA spectral normalize completion")) return 1;
@@ -6822,13 +6917,37 @@ extern "C" int fastembedr_massive_spectral_cuda_orthogonalize(
   return 1;
 }
 
-extern "C" int fastembedr_massive_spectral_cuda_ritz(void* raw, float* matrix) {
+extern "C" int fastembedr_massive_spectral_cuda_orthogonalize(
+    void* raw, bool advance) {
   auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
 #ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
   if (ctx.packed && ctx.packed->product_open)
     return spectral_cuda_failure("CUDA packed product was not verified");
 #endif
-  return spectral_cuda_gram(ctx, ctx.input, ctx.output, matrix);
+  return ctx.block == 8 ? spectral_cuda_qr<8>(ctx, advance) :
+    spectral_cuda_qr<9>(ctx, advance);
+}
+
+extern "C" int fastembedr_massive_spectral_cuda_ritz(
+    void* raw, double* matrix) {
+  auto& ctx = *static_cast<MassiveSpectralCudaContext*>(raw);
+#ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
+  if (ctx.packed && ctx.packed->product_open)
+    return spectral_cuda_failure("CUDA packed product was not verified");
+#endif
+  double sums[kSpectralMoments];
+  const auto b = ctx.block;
+  if (b == 8 ? spectral_cuda_reduce<8, true>(ctx, ctx.input, sums) :
+               spectral_cuda_reduce<9, true>(ctx, ctx.input, sums)) return 1;
+  for (int i = 0; i < b; ++i) {
+    for (int j = 0; j <= i; ++j) {
+      const double value = sums[i * (i + 1) / 2 + j];
+      if (!std::isfinite(value))
+        return spectral_cuda_failure("Invalid CUDA spectral Ritz product");
+      matrix[j * b + i] = value;
+    }
+  }
+  return 0;
 }
 
 extern "C" unsigned int fastembedr_massive_spectral_cuda_repairs(

@@ -1,3 +1,15 @@
+# fastEmbedR 0.99.19
+
+* File-backed CUDA UMAP can send each reciprocal edge once per spectral
+  product when the compressed graph fits in host memory. The GPU processes
+  both directions in the original order. The fit reports the graph transfer
+  volume for each product.
+* CUDA spectral checkpoints now store the original float32 values.
+  Existing double-precision checkpoints remain readable.
+* CUDA spectral initialization computes projection and normalization
+  together. Both the normalization and the final projection accumulate
+  inner products in double precision.
+
 # fastEmbedR 0.99.18
 
 * File-backed CUDA UMAP refines scheduled graph rows in groups of eight

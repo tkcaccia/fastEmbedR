@@ -35,3 +35,26 @@ test_that("resident host KNN uses the CUDA spectral solver on its CSR", {
     expect_identical(cfg$init_backend, "native_cuda_cached_spectral")
     expect_true(all(is.finite(as.numeric(layout))))
 })
+
+test_that("CUDA spectral QR repairs deficient columns reproducibly", {
+    skip_if_not(fastEmbedR:::embedding_cuda_available_cpp())
+    # The three pairs have only five nontrivial directions. Padding with
+    # isolates forces rank repair in both the eight- and nine-column solves.
+    ids <- c(1L, 0L, 3L, 2L, 5L, 4L)
+    for (n in c(6L, 131L)) {
+        offsets <- pmin(0:n, length(ids))
+        for (dims in c(2L, 3L)) {
+            solve <- function() {
+                fastEmbedR:::resident_cuda_spectral_cpp(
+                    offsets, ids, rep(1, 6L), dims, 3L, 61L, 31L,
+                    64 * 1024^2, Inf)
+            }
+            fit <- solve()
+            expect_identical(fit$backend_used, "native_cuda_cached_spectral")
+            expect_identical(dim(fit$layout), c(n, dims))
+            expect_true(all(is.finite(fit$layout)))
+            expect_equal(max(abs(fit$layout)), 10, tolerance = 1e-4)
+            expect_identical(fit$layout, solve()$layout)
+        }
+    }
+})

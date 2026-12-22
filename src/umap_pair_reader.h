@@ -353,6 +353,14 @@ class Reader {
   }
 
 #ifdef FASTEMBEDR_HAS_CUDA
+  // The complete, validated reciprocal file is immutable during replay.
+  void retain_spectral_pairs(SpectralPairPlan& plan) {
+    check(plan.total == arcs / 2 && !packed && !packed_end);
+    load_pairs(plan.total);
+    plan.starts = index->starts.data();
+    plan.words = packed.get();
+  }
+
   int cuda_capacity() const {
     const auto& base = index->base;
     for (Count t = 0; t < tiles; ++t)

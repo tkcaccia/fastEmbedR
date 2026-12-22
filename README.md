@@ -85,6 +85,13 @@ fuzzy graph; full-data t-SNE uses PCA. Prepared file-backed graphs can be
 reused, and their matching checkpoints support recovery. A prepared resident
 UMAP graph starts a new fit; it does not resume an interrupted optimizer.
 
+For file-backed CUDA UMAP, the spectral initializer keeps the basis on the
+GPU. When the expanded graph exceeds the GPU budget and the reciprocal
+pairs fit in host RAM, each GPU transfer supplies both directions of a
+pair. A stable sort preserves each row's neighbor order, even across
+batches. Smaller memory budgets can still use bounded graph blocks.
+Spectral checkpoints store the GPU basis in its original float32 format.
+
 The faissR method selector accounts for backend, input shape, metric,
 neighbor count, requested recall tier, and the eligible storage routes.
 The recall tier is a tuning target. Measured recall requires an audit over
