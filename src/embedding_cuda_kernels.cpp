@@ -7215,8 +7215,8 @@ static __host__ __device__ __forceinline__ std::uint64_t umap_due_rank(
 __global__ void umap_due_kernel(float* layout, const std::uint64_t* hot,
     const int* ends, const std::uint64_t* cold, int first, int rows,
     EmbedParams p,
-    unsigned epoch, float cutoff) {
-  const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    unsigned epoch, float cutoff, unsigned shift) {
+  const int row = (blockIdx.x * blockDim.x + threadIdx.x) >> shift;
   if (row >= rows) return;
   const int head = first + row, local = head % kUmapDueTileRows;
   const auto h = head ? hot[head - 1] : 0;
@@ -7224,10 +7224,13 @@ __global__ void umap_due_kernel(float* layout, const std::uint64_t* hot,
   const int na = static_cast<int>(hot[head] - h), nb = ends[local] - c;
   const auto* a = hot + p.n + h;
   const auto* b = cold + c;
-  // A long row can repeatedly move its source before earlier moves
-  // become visible. Bound simultaneous interactions on such rows.
-  const int lane = threadIdx.x & 31;
-  const int group = na + nb > warpSize ? 8 : warpSize;
+  // Keep long rows bounded in either phase. Lanes in each row wait
+  // for its preceding moves before reading the source position again.
+  const int width = 1 << shift;
+  const int group = na + nb > warpSize ? 8 : width;
+  const int lane = threadIdx.x & (width - 1);
+  const auto mask = (0xffffffffu >> (32 - width)) <<
+    ((threadIdx.x & 31) - lane);
   for (int start = 0; start < na + nb; start += group) {
     if (lane < group && start + lane < na + nb) {
       const auto word = umap_due_rank(a, na, b, nb, start + lane);
@@ -7235,7 +7238,7 @@ __global__ void umap_due_kernel(float* layout, const std::uint64_t* hot,
       const float w = __uint_as_float(static_cast<unsigned>(word >> 32));
       umap_edge_2d<true>(layout, head, 0, &id, &w, nullptr, p, epoch, cutoff);
     }
-    if (start + group < na + nb) __syncwarp();
+    if (start + group < na + nb) __syncwarp(mask);
   }
 }
 
@@ -7248,11 +7251,18 @@ extern "C" int fastembedr_umap_due_step(
       rows > kUmapDueTileRows - first % kUmapDueTileRows ||
       epoch < 0 || epoch >= ctx->params.n_epochs ||
       !std::isfinite(cutoff) || cutoff < 0.0f) return 1;
-  umap_due_kernel<<<(rows + 7) / 8, 256>>>(ctx->layout,
+  // Preserve the full warp for coarse moves. Refine in groups of
+  // eight once the clipped per-axis move cannot exceed one unit.
+  const auto& params = ctx->params;
+  const float alpha = params.learning_rate *
+    (1.0f - static_cast<float>(epoch) / params.n_epochs);
+  const unsigned shift = 4.0f * alpha <= 1.0f ? 3 : 5;
+  const int batch = 256 >> shift;
+  umap_due_kernel<<<(rows + batch - 1) / batch, 256>>>(ctx->layout,
     reinterpret_cast<const std::uint64_t*>(ctx->graph_cache),
     reinterpret_cast<const int*>(p->device + slot * p->stride),
     ctx->pairs.sorted ? ctx->pairs.sorted : ctx->pairs.values[0],
-    first, rows, ctx->params, epoch, cutoff);
+    first, rows, params, epoch, cutoff, shift);
   return check_cuda(cudaGetLastError(), "CUDA scheduled UMAP row step") ||
     check_cuda(cudaEventRecord(p->consumed[slot], nullptr),
                "CUDA scheduled UMAP tile consumed");

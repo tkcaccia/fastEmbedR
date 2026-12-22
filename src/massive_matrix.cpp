@@ -8818,7 +8818,10 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   }
 #endif
   int next_percent = (start_epoch * 100 / n_epochs / 10 + 1) * 10;
-  for (int epoch = start_epoch; epoch < n_epochs; ++epoch) {
+  // A resumed fit must rebuild the cache before its first active
+  // update. Keep staging separate from sampling and checkpointing.
+  bool preparing = scheduled;
+  for (int epoch = start_epoch; epoch < n_epochs;) {
 #ifdef FASTEMBEDR_HAS_NCCL
     if (multi_device) massive_umap_cuda_check(
       fastembedr_massive_umap_multigpu_start_epoch(context.get()));
@@ -8873,7 +8876,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       Rcpp::checkUserInterrupt();
     } else
 #endif
-    if (scheduled && epoch > start_epoch) {
+    if (scheduled && !preparing) {
       verify_identity();
       auto& reader = *graph.pair_reader();
       for (std::uint64_t row = 0; row < graph.vertices();) {
@@ -8953,10 +8956,8 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
               uploaded_bytes += 8. * (rows + hot_count - before);
               uploaded_edges += hot_count - before;
               cached_edge_visits += eligible;
-              if (epoch == 0) {
-                edge_visits += eligible;
-                return;
-              }
+              if (!epoch) edge_visits += eligible;
+              return;
             }
             const bool keep = umap_csr_cache_contains(csr_prefix, block, edges);
             if (count_capacity && epoch == 0 && !keep) {
@@ -9046,6 +9047,10 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       }
       if (cache) cached_edge_visits = edge_visits - before_visits;
     }
+    if (preparing) {
+      preparing = false;
+      if (start_epoch) continue;
+    }
     const auto finalizing = std::chrono::steady_clock::now();
     int epoch_status = 1;
 #ifdef FASTEMBEDR_HAS_NCCL
@@ -9075,6 +9080,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       Rcpp::Function callback(checkpoint_callback);
       callback(epoch + 1, snapshot, 0.0, 0.0, edge_visits);
     }
+    ++epoch;
   }
   massive_umap_cuda_write(context.get(), output, graph.vertices(),
                           chunk_rows, dimensions, multi_device, verify_identity);

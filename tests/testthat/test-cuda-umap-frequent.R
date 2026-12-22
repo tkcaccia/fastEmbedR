@@ -22,7 +22,9 @@ scheduled_pair_files <- function(paths) {
     writeBin(u64(ends), paths[3L])
     n <- 10L * 65536L
     writeBin(u64(15L * (0:n)), paths[1L])
-    init <- (seq_len(n * 2L) %% 71L) / 71
+    # Matching partners start together. Without negative sampling, only
+    # the first period-two update can move them from these positions.
+    init <- rep((seq_len(n %/% 2L) %% 71L) / 71, each = 4L)
     writeBin(encode(init, 4L), paths[4L])
     n
 }
@@ -37,11 +39,14 @@ test_that("CUDA processes both pair directions on their original dates", {
     on.exit(unlink(root, recursive = TRUE), add = TRUE)
     f <- file.path(root, c("rows", "pairs", "cells", "xy", "output"))
     n <- scheduled_pair_files(f)
-    z <- massive_umap_optimize_cuda_cpp(
-        f[1L], f[2L], f[3L], n, f[4L], "f32", f[5L], 4L, 1L, 0.1,
-        0.1, 1, 42L, 8192L, 15L * 65536L, 768 * 1024^2,
+    fit <- function(done) massive_umap_optimize_cuda_cpp(
+        f[1L], f[2L], f[3L], n, f[4L], "f32", f[5L], 4L, 0L, 0.5,
+        0.1, 1, 42L, 8192L, 15L * 65536L, 1536 * 1024^2,
+        checkpoint_every = 2L, checkpoint_callback = function(...) NULL,
+        start_epoch = done, visits_done = done * 15 * n,
         cache_graph = TRUE, device_memory_limit = 325 * 1024^2,
         reciprocal = TRUE, cpu_workers = 2L)
+    z <- fit(0L)
     r <- z$stream_resources
     expect_equal(z$edge_visits, 60 * n)
     expect_equal(r$device_frequent_edges, n)
@@ -53,4 +58,23 @@ test_that("CUDA processes both pair directions on their original dates", {
     expect_equal(r$graph_upload_payload_bytes, 8 * 9 * n + 4 * 10 * 10)
     expect_equal(file.size(f[5L]), 8 * n)
     expect_true(all(is.finite(readBin(f[5L], numeric(), 2L * n, 4L))))
+
+    # The first period-two update is due at epoch index two, when
+    # the rate reaches 0.25. Restart exactly at the width change.
+    f[4L] <- paste0(f[5L], ".epoch_2.f32")
+    f[5L] <- file.path(root, "resumed")
+    read_xy <- function(path) readBin(path, numeric(), 2L * n, 4L)
+    initial <- read_xy(f[4L])
+    expect_identical(initial, read_xy(file.path(root, "xy")))
+    resumed <- fit(2L)
+    xy <- read_xy(f[5L])
+    expect_length(xy, 2L * n)
+    expect_true(all(is.finite(xy)))
+    expect_true(any(xy != initial))
+    rr <- resumed$stream_resources
+    expect_equal(resumed$edge_visits, z$edge_visits)
+    expect_equal(rr$scheduled_tiles_processed, 20)
+    expect_equal(rr$scheduled_cold_edges, 14 * n)
+    expect_equal(rr$scheduled_tile_uploads, 10)
+    expect_equal(rr$graph_upload_payload_bytes, r$graph_upload_payload_bytes)
 })

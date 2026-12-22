@@ -1,5 +1,12 @@
 # fastEmbedR 0.99.18
 
+* File-backed CUDA UMAP refines scheduled graph rows in groups of eight
+  when each interaction can move a coordinate by at most one unit.
+  Larger early moves keep the original scheduling of short rows.
+* When a resumed fit uses the CUDA edge scheduler, it rebuilds the
+  graph cache before the first update. This avoids transferring the
+  full directed graph for that epoch.
+
 * File-backed 2D CUDA UMAP can retain frequently sampled edges in VRAM.
   When the cache is small, CPU workers select the remaining pairs due
   in each epoch. The GPU restores both directions and merges the selected
