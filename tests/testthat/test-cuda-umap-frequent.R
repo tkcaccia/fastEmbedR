@@ -50,6 +50,7 @@ test_that("CUDA processes both pair directions on their original dates", {
     r <- z$stream_resources
     expect_equal(z$edge_visits, 60 * n)
     expect_equal(r$device_frequent_edges, n)
+    expect_true(r$packed_weight_scan)
     expect_equal(r$scheduled_cold_edges, 14 * n)
     expect_equal(r$scheduled_tiles_processed, 3 * 10)
     expect_equal(r$scheduled_tile_uploads, 10)
@@ -77,4 +78,14 @@ test_that("CUDA processes both pair directions on their original dates", {
     expect_equal(rr$scheduled_cold_edges, 14 * n)
     expect_equal(rr$scheduled_tile_uploads, 10)
     expect_equal(rr$graph_upload_payload_bytes, r$graph_upload_payload_bytes)
+
+    # Rearrange targets without changing the histogram or row counts.
+    h <- file(f[2L], "r+b")
+    two <- readBin(h, raw(), 16L)
+    seek(h, 0, rw = "write")
+    writeBin(two[c(9:16, 1:8)], h)
+    close(h)
+    f[5L] <- file.path(root, "invalid")
+    expect_error(fit(2L), "invalid targets or weights")
+    expect_false(file.exists(f[5L]))
 })

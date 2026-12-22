@@ -2941,7 +2941,7 @@ __device__ __forceinline__ float umap_position(float* value) {
 
 // File CSR has one-based tails. Resident rows are zero-based and may
 // represent unit weights implicitly. Both refresh after each interaction.
-template <bool csr, bool resident = false>
+template <bool csr, bool resident = false, bool scheduled = false>
 __device__ __forceinline__ void umap_edge_2d(
     float* layout, int head, int gid, const int* tails,
     const float* weights, const float* epochs_per_sample,
@@ -2996,16 +2996,25 @@ __device__ __forceinline__ void umap_edge_2d(
     atomicAdd(layout + tail_base + 1u, -gy);
   }
 
-  const int neg_samples = negative_samples_this_epoch_umap_schedule(period, p, epoch);
+  const int neg_samples =
+    negative_samples_this_epoch_umap_schedule(period, p, epoch);
+  const auto negative = [&](int sample) {
+    return deterministic_vertex(p.n, p.seed, epoch, head, tail, sample);
+  };
+  unsigned next = 0;
+  if constexpr (scheduled) {
+    if (neg_samples) next = negative(0);
+  }
   for (int s = 0; s < neg_samples; ++s) {
-    const unsigned int neg = deterministic_vertex(
-      static_cast<unsigned int>(p.n),
-      p.seed,
-      epoch,
-      static_cast<unsigned int>(head),
-      static_cast<unsigned int>(tail),
-      static_cast<unsigned int>(s)
-    );
+    const unsigned neg = scheduled ? next : negative(s);
+    if constexpr (scheduled) {
+      // A hint only. Reload every coordinate after the preceding move.
+      if (s + 1 < neg_samples) {
+        next = negative(s + 1);
+        auto* pair = layout + 2ull * next;
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(pair));
+      }
+    }
     if (static_cast<int>(neg) == head || static_cast<int>(neg) == tail) continue;
 
     const std::size_t head_base = static_cast<std::size_t>(head) * 2u;
@@ -7262,18 +7271,15 @@ static UmapPairPipeline* umap_due_slot(void* raw, int slot) {
   return ctx->pipeline.get();
 }
 
-// Bounded search in the stable, 16-bit head keys of the due subset.
-// The consumed input slot has space for the complete row-end directory.
+// Equal keys are consecutive. Each transition owns the intervening
+// empty rows as well. Include both sentinels and an empty tile.
 __global__ void umap_cold_ends(const std::uint16_t* keys, int count,
                                int* ends) {
-  const int row = blockIdx.x * blockDim.x + threadIdx.x;
-  int lo = 0, hi = count;
-  while (lo < hi) {
-    const int mid = lo + (hi - lo) / 2;
-    if (keys[mid] <= row) lo = mid + 1;
-    else hi = mid;
-  }
-  ends[row] = lo;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i > count) return;
+  const int begin = i ? keys[i - 1] : 0;
+  const int end = i == count ? kUmapDueTileRows : int(keys[i]);
+  for (int row = begin; row < end; ++row) ends[row] = i;
 }
 
 extern "C" int fastembedr_umap_due_buffer(
@@ -7303,7 +7309,7 @@ extern "C" int fastembedr_umap_due_upload(
     return 1;
   }
   auto* out = reinterpret_cast<int*>(p->device + slot * p->stride);
-  umap_cold_ends<<<kUmapDueTileRows / 256, 256>>>(
+  umap_cold_ends<<<count / 256 + 1, 256>>>(
     ctx->pairs.heads, count, out);
   if (check_cuda(cudaGetLastError(), "CUDA UMAP due row ends")) return 1;
   // Both slots share one sorted payload. Only the newest tile is valid.
@@ -7355,7 +7361,8 @@ __global__ void umap_due_kernel(float* layout, const std::uint64_t* hot,
       const auto word = umap_due_rank(a, na, b, nb, start + lane);
       const int id = static_cast<int>(static_cast<unsigned>(word));
       const float w = __uint_as_float(static_cast<unsigned>(word >> 32));
-      umap_edge_2d<true>(layout, head, 0, &id, &w, nullptr, p, epoch, cutoff);
+      umap_edge_2d<true, false, true>(
+        layout, head, 0, &id, &w, nullptr, p, epoch, cutoff);
     }
     if (start + group < na + nb) __syncwarp(mask);
   }

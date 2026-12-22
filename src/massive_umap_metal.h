@@ -33,9 +33,10 @@ void* fastembedr_umap_spectral_metal_create(const std::string& offsets,
     double device_budget, double process_limit,
     const FastembedrMetalReadPairs& read,
     std::uint64_t max_degree, std::uint64_t& window, double& cache_room);
+class SpectralProjection;
 // The product is borrowed until the next multiply or context destruction.
 const float* fastembedr_umap_spectral_metal_multiply(void* context,
-    const double* input);
+    const double* input, SpectralProjection& projection);
 std::uint64_t fastembedr_umap_spectral_metal_buffers(const void* context);
 void fastembedr_umap_spectral_metal_destroy(void* context);
 

@@ -28,14 +28,21 @@ test_that("Metal decodes reciprocal edges in spectral and optimizer order", {
         raw <- start(csr, "raw", d)
         full <- start(pair, "full", d)
         expect_equal(full$metal_projection_workers, 3L)
+        expect_equal(full$cpu_graph_workers, 4L)
+        expect_equal(full$metal_fill_workers, 3L)
+        expect_true(full$metal_scaled_weights)
         expect_equal(full$metal_host_basis_bytes, n * (6 + d) * 8)
         expect_lte(full$metal_projection_scratch_bytes, 144 * 1024)
-        limit <- full$memory_bytes_estimate - 4 * pair$n_edges
+        serial <- start(pair, "serial", d)
+        expect_equal(serial$metal_fill_workers, 1L)
+        limit <- serial$memory_bytes_estimate - 4 * pair$n_edges
         stream <- start(pair, "stream", d, limit)
-        paths <- c(raw$output, full$output, stream$output)
+        paths <- c(raw$output, full$output, serial$output, stream$output)
         expect_equal(length(unique(tools::md5sum(paths))), 1L)
         expect_equal(c(full$metal_edge_slots, stream$metal_edge_slots), 1:2)
         expect_lte(stream$memory_bytes_estimate, limit)
+        expect_false(stream$metal_scaled_weights)
+        expect_equal(stream$metal_fill_workers, 1L)
         init <- massive_matrix(raw$output, n, d)
         run <- function(g, type) massive_umap_optimize(g, init,
             file.path(root, paste0(type, d, ".f32")), n_epochs = 8L,

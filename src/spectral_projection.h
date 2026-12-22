@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cmath>
 #include <vector>
+#include <stdexcept>
 #include "parallel_executor.h"
 
 // Reuse the same workers across all power iterations. Partition the
@@ -47,13 +48,44 @@ class SpectralProjection {
     int next = 0;
   };
 
+  static int worker_limit(Row n, int requested) {
+    return std::min<Row>({Row(requested), 16, 1 + (n - 1) / 32768});
+  }
+
   SpectralProjection(Row n, int requested)
       : rows(n), span(std::max<Row>(8192, 1 + (n - 1) / 2048)),
         partial(1 + (n - 1) / span),
-        pool(std::min<Row>({Row(requested), 16, 1 + (n - 1) / 32768})) {}
+        pool(worker_limit(n, requested)) {}
 
   int workers() const { return pool.max_threads(); }
   Row scratch() const { return partial.size() * sizeof(Sums); }
+
+  // Metal consumes row-major floats. Reuse these workers for both copies,
+  // keeping the float-to-double conversion and validation off the R thread.
+  template <typename Input, typename Output>
+  void transfer(const Input* from, Output* to, int block) {
+    each([&](Row begin, Row end, Sums&) {
+      for (auto i = begin * block; i < end * block; ++i) {
+        to[i] = static_cast<Output>(from[i]);
+        if (!std::isfinite(to[i]))
+          throw std::runtime_error("Invalid Metal spectral basis.");
+      }
+    });
+  }
+
+  // A private Metal buffer can be populated by disjoint readers. Reuse
+  // the projection team and keep the row-sorted source order intact.
+  template <class Graph>
+  void decode(const std::vector<Graph*>& readers, Row edges,
+              void* ids, void* bits) {
+    auto fill = [&](Row begin, Row end, int lane) {
+      readers[lane]->read_edges(begin, end - begin,
+        static_cast<unsigned char*>(ids) + 4 * begin,
+        static_cast<unsigned char*>(bits) + 4 * begin);
+    };
+    const int count = std::min<int>(workers(), readers.size());
+    pool.run(edges, count, fill);
+  }
 
   template <class Normalize, class Reference>
   double project(Pass& pass, std::vector<double>& basis, int block,

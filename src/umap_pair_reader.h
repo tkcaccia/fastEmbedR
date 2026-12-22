@@ -361,6 +361,39 @@ class Reader {
     plan.words = packed.get();
   }
 
+  // Size the cache from the triangle. Each pair represents two arcs.
+  // Staging still validates the endpoints and their exact row order
+  // before the first update, including on restart.
+  float cuda_weights(std::array<Count, 1025>& bins, Count& nonempty) {
+    nonempty = 0;
+    for (Count i = 0; i < n; i += width) {
+      const auto rows = std::min(width, n - i);
+      const auto* raw = offsets.read(8 * i, 8 * (rows + 1));
+      for (Count j = 0; j < rows; ++j) {
+        const auto end = read_u64(raw + 8 * (j + 1));
+        const auto begin = read_u64(raw + 8 * j);
+        check(begin <= end && end <= arcs);
+        nonempty += begin < end;
+      }
+      Rcpp::checkUserInterrupt();
+    }
+    float maximum = 0;
+    for (Count i = 0; i < arcs / 2; i += width) {
+      const auto size = std::min(width, arcs / 2 - i);
+      const auto* raw = payload.read(8 * i, 8 * size);
+      for (Count j = 0; j < size; ++j) {
+        const Word bits = read_u32(raw + 8 * j + 4);
+        check(bits > 0 && bits <= 0x3f800000);
+        float weight;
+        std::memcpy(&weight, &bits, 4);
+        maximum = std::max(maximum, weight);
+        bins[static_cast<int>(weight * 1024)] += 2;
+      }
+      Rcpp::checkUserInterrupt();
+    }
+    return maximum;
+  }
+
   int cuda_capacity() const {
     const auto& base = index->base;
     for (Count t = 0; t < tiles; ++t)

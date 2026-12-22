@@ -1,3 +1,17 @@
+# fastEmbedR 0.99.20
+
+* For file-backed CUDA UMAP, the optimizer can size its edge cache
+  directly from compressed graph weights. It validates neighbor order
+  and records update boundaries while filling the cache. This avoids
+  reconstructing every directed edge twice before optimization.
+* The CUDA optimizer reads consecutive row boundaries in one pass over
+  the sorted edges and prefetches negative samples without changing the
+  sampling schedule. It still reads the current position for every move.
+* File-backed Metal UMAP uses bounded parallel graph reads and basis
+  transfers for spectral initialization. When the full graph fits in
+  shared memory it applies the fixed degree factors once, in a private
+  copy of the weights. Streaming leaves the graph files untouched.
+
 # fastEmbedR 0.99.19
 
 * File-backed CUDA UMAP can send each reciprocal edge once per spectral

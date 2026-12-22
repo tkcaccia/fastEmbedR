@@ -42,6 +42,7 @@
 #include <vector>
 #include "csr_edge_tiles.h"
 #include "massive_umap_metal.h"
+#include "spectral_projection.h"
 #include "resident_csr_view.h"
 #include "metal_umap_csr_feed.h"
 #include "massive_umap_metal_index.h"
@@ -2581,6 +2582,18 @@ kernel void spectral_diffuse(
   next[row] = weight_sum > 0.0f ? total / weight_sum : current[row];
 }
 
+// Fold the stationary neighbour factor into the private decoded weights
+// once. Keep CSR files and shared streaming windows unmodified.
+kernel void umap_spectral_scale_weights(
+  device const uint* ids [[buffer(0)]],
+  device float* weights [[buffer(1)]],
+  device const float* degrees [[buffer(2)]],
+  constant uint& rows [[buffer(3)]],
+  uint gid [[thread_position_in_grid]]) {
+  const uint id = ids[gid] - 1u;
+  weights[gid] = id < rows ? weights[gid] * degrees[id] : NAN;
+}
+
 kernel void umap_spectral_csr_multiply(
   device const ulong* offsets [[buffer(0)]],
   device const uint* neighbors [[buffer(1)]],
@@ -2594,7 +2607,9 @@ kernel void umap_spectral_csr_multiply(
   const uint row = rows_block_first.z + gid;
   const uint rows = rows_block_first.x;
   const uint block = rows_block_first.y;
-  const ulong start = rows_block_first.w ? offsets[rows_block_first.z] : 0;
+  const bool scaled = rows_block_first.w == 2u;
+  const ulong start = rows_block_first.w == 1u ?
+    offsets[rows_block_first.z] : 0;
   const ulong first = offsets[row] - start, end = offsets[row + 1] - start;
   const ulong base = ulong(row) * block;
   if (first > end || end > n_edges) {
@@ -2609,7 +2624,7 @@ kernel void umap_spectral_csr_multiply(
     for (ulong edge = first; edge < end; ++edge) {
       const uint id = neighbors[edge] - 1;
       if (id >= rows) { lo = NAN; break; }
-      const float w = weights[edge] * inv_degree[id];
+      const float w = scaled ? weights[edge] : weights[edge] * inv_degree[id];
       lo = fma(float4(w), vectors[ulong(id) * 2], lo);
       hi = fma(float4(w), vectors[ulong(id) * 2 + 1], hi);
     }
@@ -2624,7 +2639,7 @@ kernel void umap_spectral_csr_multiply(
       for (uint col = 0; col < block; ++col) output[base + col] = NAN;
       return;
     }
-    const float w = weights[edge] * inv_degree[id];
+    const float w = scaled ? weights[edge] : weights[edge] * inv_degree[id];
     for (uint col = 0; col < block; ++col) {
       total[col] = fma(w, input[ulong(id) * block + col], total[col]);
     }
@@ -10244,6 +10259,24 @@ struct MetalUmapSpectralCsr {
   void feed(int slot, std::uint64_t first, std::uint64_t length) {
     read(first, length, [ids[slot].get() contents], [bits[slot].get() contents]);
   }
+  void normalize(MetalEmbeddingState& state) {
+    auto pipe = [make_pipeline(state,
+      "umap_spectral_scale_weights") autorelease];
+    auto command = [state.queue commandBuffer];
+    auto step = [command computeCommandEncoder];
+    if (step == nil) Rcpp::stop("Cannot encode spectral weight scaling.");
+    [step setComputePipelineState:pipe];
+    [step setBuffer:degrees.get() offset:0 atIndex:2];
+    [step setBytes:&rows length:sizeof(rows) atIndex:3];
+    fastembedr_csr_edge_tiles(0, edges, kMetalUmapCompactTileEdges,
+      [&](std::uint64_t first, std::uint32_t count) {
+        [step setBuffer:ids[0].get() offset:4 * first atIndex:0];
+        [step setBuffer:bits[0].get() offset:4 * first atIndex:1];
+        dispatch_rows(step, pipe, count);
+      });
+    [step endEncoding];
+    wait_for_command(command, "spectral weight scaling");
+  }
   ~MetalUmapSpectralCsr() { [pipeline release]; }
 };
 
@@ -10382,21 +10415,23 @@ void* fastembedr_umap_spectral_metal_create(const std::string& offsets,
     }
     auto* degrees = static_cast<float*>([ctx->degrees.get() contents]);
     std::copy_n(inv_degree, rows, degrees);
+    if (read && window == edges) ctx->normalize(state);
     return ctx.release();
   }
 }
 
 // The product is borrowed until the next multiply or context destruction.
 const float* fastembedr_umap_spectral_metal_multiply(void* context,
-    const double* input) {
+    const double* input, SpectralProjection& projection) {
   auto& ctx = *static_cast<MetalUmapSpectralCsr*>(context);
   auto& state = metal_embedding_state();
-  const auto values = std::uint64_t{ctx.rows} * ctx.block;
-  std::copy_n(input, values, static_cast<float*>([ctx.input.get() contents]));
+  projection.transfer(input, static_cast<float*>([ctx.input.get() contents]),
+                      ctx.block);
   const auto threads = MTLSizeMake(bounded_threads(ctx.pipeline), 1, 1);
-  constexpr std::uint32_t tile = 1u << 20;
   const auto* offsets = static_cast<const std::uint64_t*>(ctx.offsets.data());
   const bool stream = ctx.window < ctx.edges;
+  const std::uint32_t tile = stream ? 1u << 20 : 1u << 23;
+  const std::uint32_t mode = stream ? 1u : ctx.read ? 2u : 0u;
   MetalUmapProduct product;
   int slot = 0;
   for (std::uint32_t first = 0; first < ctx.rows;) {
@@ -10425,7 +10460,7 @@ const float* fastembedr_umap_spectral_metal_multiply(void* context,
       [encoder setBuffer:ctx.degrees.get() offset:0 atIndex:3];
       [encoder setBuffer:ctx.input.get() offset:0 atIndex:4];
       [encoder setBuffer:ctx.output.get() offset:0 atIndex:5];
-      const std::uint32_t params[4] = {ctx.rows, ctx.block, first, stream};
+      const std::uint32_t params[4] = {ctx.rows, ctx.block, first, mode};
       [encoder setBytes:params length:sizeof(params) atIndex:6];
       const auto edges = stream ? offsets[end] - offsets[first] : ctx.edges;
       [encoder setBytes:&edges length:sizeof(edges) atIndex:7];
