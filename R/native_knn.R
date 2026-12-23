@@ -1064,8 +1064,8 @@ run_faissr_cuda_multi_cagra <- function(data, k, method, output,
     workers <- resolve_n_cores(n_threads)
     out <- faissr_cuvs_multi_cagra_cpp(c(plan, list(
         data = data, k = as.integer(k), devices = devices, output = output,
-        width = params$width, queue = params$queue,
-        nn_descent = params$builder == "nn_descent",
+        target_recall = target_recall, width = params$width,
+        queue = params$queue, nn_descent = params$builder == "nn_descent",
         graph_degree = profile$graph_degree %||% 64L,
         intermediate_degree = profile$intermediate_degree %||% 128L,
         batch_rows = min(params$batch %||% 4096L,

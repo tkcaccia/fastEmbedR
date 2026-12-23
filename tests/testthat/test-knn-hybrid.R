@@ -69,3 +69,32 @@ test_that("an inconsistent automatic placement fails explicitly", {
     receipt$distribution_plan$selected <- "hybrid"
     expect_identical(check(receipt), receipt)
 })
+
+test_that("CAGRA forwards recall even when NN-descent presets coincide", {
+    old <- options(faissR.cuvs_cagra_distribution = NULL,
+        faissR.cuvs_cagra_resident_search = NULL,
+        faissR.cuvs_cagra_overlap = NULL)
+    on.exit(options(old))
+    profile <- list(graph_degree = 32L, intermediate_degree = 64L,
+        batch_rows = 128L, memory_limit_bytes = 2^30, builder = "nn_descent")
+    local_mocked_bindings(
+        faissr_cuvs_multi_cagra_cpp = function(request) {
+            expect_identical(request$target_recall, target)
+            expect_identical(request$width, 4L)
+            expect_identical(request$queue, 384L)
+            expect_true(request$nn_descent)
+            list(backend_used = "cuda_cuvs_multi_cagra",
+                distribution_plan = list(selected = "sharded"),
+                distribution = "sharded", devices = request$devices,
+                exact = FALSE, indices = matrix(1L, nrow(request$data), 30L),
+                distances = matrix(1, nrow(request$data), 30L))
+        }, .package = "fastEmbedR")
+    for (target in c(.90, .95, .99)) {
+        fit <- fastEmbedR:::run_faissr_cuda_multi_cagra(
+            matrix(0, 201L, 2L), 30L, "cagra_width4", "double",
+            target, 0:1, profile, 2L)
+        expect_identical(fit$target_recall, target)
+        expect_false(fit$recall_audited)
+        expect_true(is.na(fit$target_met))
+    }
+})

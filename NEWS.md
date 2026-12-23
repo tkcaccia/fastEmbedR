@@ -1,5 +1,11 @@
 # fastEmbedR 0.2
 
+* Resident CUDA self-searches now pass the requested recall to faissR.
+  On two GPUs, faissR can rerank candidates from each local NN-descent
+  graph while searching the other partition. The distribution plan
+  reports whether it reused local candidates.
+
+
 * File-backed multi-GPU CUDA CAGRA forwards the CPU worker budget and
   separate host and device memory limits to faissR. The wrapper reports
   when the installed faissR needs an update to enforce those limits.

@@ -47,7 +47,7 @@ steps resolved faissR 0.1.3 in a clean Linux dependency check.
 - The Linux check cannot validate Metal, CUDA, Windows or Apple toolchains.
   Separate hardware tests are required for accelerator claims.
 
-[faiss]: https://github.com/tkcaccia/faissR/commit/46ffc2dcdcbaecb1ddfae1ff82e2bd8263cc428c
+[faiss]: https://github.com/tkcaccia/faissR/commit/c438a0c2c2d3cf50b71cd101269b781895b90518
 [cran]: https://cran.r-project.org/package=faissR
 [checks]: CONTRIBUTING.md
 [extra]: https://github.com/tkcaccia/fastEmbed-extra

@@ -67,7 +67,7 @@
       "name": "faissR",
       "classification": "required_r_dependency",
       "repository": "https://github.com/tkcaccia/faissR",
-      "revision": "46ffc2dcdcbaecb1ddfae1ff82e2bd8263cc428c",
+      "revision": "c438a0c2c2d3cf50b71cd101269b781895b90518",
       "version": "0.1.3",
       "license_spdx": "MIT",
       "copyright": "Stefano Cacciatore",
