@@ -35,6 +35,8 @@ struct Context {
   int rows;
   int columns;
   int rank;
+  bool column_major;
+  double* sum = nullptr;
   cublasHandle_t blas = nullptr;
   float* input = nullptr;
   float* output = nullptr;
@@ -43,8 +45,9 @@ struct Context {
   float* loadings = nullptr;
   float* cross = nullptr;
 
-  Context(int rows, int columns, int rank)
-      : rows(rows), columns(columns), rank(rank) {}
+  Context(int rows, int columns, int rank, bool column_major)
+      : rows(rows), columns(columns), rank(rank),
+        column_major(column_major) {}
 
   ~Context() {
     if (blas != nullptr) cublasDestroy(blas);
@@ -54,16 +57,18 @@ struct Context {
     if (scale != nullptr) cudaFree(scale);
     if (loadings != nullptr) cudaFree(loadings);
     if (cross != nullptr) cudaFree(cross);
+    if (sum != nullptr) cudaFree(sum);
   }
 };
 
 __global__ void prepare(float* input, const float* center,
                         const float* scale, std::size_t items,
-                        int columns) {
+                        int columns, int column_stride) {
   const std::size_t index = static_cast<std::size_t>(blockIdx.x) *
     blockDim.x + threadIdx.x;
   if (index >= items) return;
-  const int col = static_cast<int>(index % columns);
+  const int col = static_cast<int>(column_stride ?
+    index / column_stride : index % columns);
   const float value = input[index] - center[col];
   input[index] = scale == nullptr ? value : value / scale[col];
 }
@@ -82,7 +87,7 @@ int upload(Context* context, const float* input, int rows,
       "CUDA PCA input transfer")) return 1;
   prepare<<<(items + 255u) / 256u, 256>>>(
     context->input, context->center, context->scale,
-    items, context->columns
+    items, context->columns, context->column_major ? rows : 0
   );
   return check(cudaGetLastError(), "CUDA PCA preprocessing");
 }
@@ -91,6 +96,12 @@ int multiply(Context* context, const float* input, int rows) {
   if (upload(context, input, rows, true)) return 1;
   const float one = 1.0f;
   const float zero = 0.0f;
+  if (context->column_major) {
+    return check(cublasSgemm(context->blas, CUBLAS_OP_N,
+      CUBLAS_OP_N, rows, context->rank, context->columns, &one,
+      context->input, rows, context->loadings, context->columns,
+      &zero, context->output, rows), "Resident CUDA PCA projection");
+  }
   return check(cublasSgemm(context->blas, CUBLAS_OP_T,
     CUBLAS_OP_N, context->rank, rows, context->columns, &one,
     context->loadings, context->columns, context->input,
@@ -98,11 +109,18 @@ int multiply(Context* context, const float* input, int rows) {
     "CUDA PCA projection");
 }
 
+// A stream-ordered FP64 sum preserves the former per-shard batch order.
+__global__ void accumulate_cross(double* sum, const float* block,
+                                int items) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < items) sum[i] += static_cast<double>(block[i]);
+}
+
 }  // namespace
 
 extern "C" void* fastembedr_massive_pca_cuda_create(
     int rows, int columns, int rank, const float* center,
-    const float* scale, const float* loadings) {
+    const float* scale, const float* loadings, bool column_major) {
   pca_error.clear();
   if (rows < 1 || columns < 1 || (rank == 0 && columns > 2048) ||
       rank < 0 || rank > columns || center == nullptr ||
@@ -117,7 +135,9 @@ extern "C" void* fastembedr_massive_pca_cuda_create(
     static_cast<std::size_t>(rows) * rank;
   const std::size_t cross_items = columns > 1024 ?
     static_cast<std::size_t>(columns) * rank : 0;
-  const std::size_t required = (input_items + output_items +
+  const std::size_t sum_bytes = column_major && rank == 0 ?
+    output_items * sizeof(double) : 0;
+  const std::size_t required = sum_bytes + (input_items + output_items +
     3u * columns + static_cast<std::size_t>(columns) * rank +
     cross_items) * sizeof(float);
   std::size_t free_bytes = 0;
@@ -128,7 +148,12 @@ extern "C" void* fastembedr_massive_pca_cuda_create(
     pca_error = "Streamed CUDA PCA buffers exceed 65% of free VRAM.";
     return nullptr;
   }
-  std::unique_ptr<Context> context(new Context(rows, columns, rank));
+  auto context = std::make_unique<Context>(rows, columns, rank, column_major);
+  if (sum_bytes &&
+      (check(cudaMalloc(&context->sum, sum_bytes),
+             "Resident CUDA PCA covariance sum allocation") ||
+       check(cudaMemset(context->sum, 0, sum_bytes),
+             "Resident CUDA PCA covariance sum reset"))) return nullptr;
   if (check(cudaMalloc(&context->input, input_items * sizeof(float)),
             "CUDA PCA input allocation") ||
       check(cudaMalloc(&context->output, output_items * sizeof(float)),
@@ -156,6 +181,31 @@ extern "C" void* fastembedr_massive_pca_cuda_create(
       check(cublasSetMathMode(context->blas, CUBLAS_DEFAULT_MATH),
             "CUDA PCA math mode")) return nullptr;
   return context.release();
+}
+
+extern "C" int fastembedr_resident_pca_cuda_cross(
+    void* state, const float* input, int rows, double* final_cross) {
+  auto* context = static_cast<Context*>(state);
+  if (!context || !context->sum || upload(context, input, rows, false)) {
+    return 1;
+  }
+  const int p = context->columns;
+  const float one = 1.0f;
+  const float zero = 0.0f;
+  if (check(cublasSgemm(context->blas, CUBLAS_OP_T,
+      CUBLAS_OP_N, p, p, rows, &one, context->input, rows,
+      context->input, rows, &zero, context->output, p),
+      "Resident CUDA PCA crossproduct")) return 1;
+  const int items = p * p;  // Constructor limits covariance to 2048 columns.
+  accumulate_cross<<<(items + 255) / 256, 256>>>(context->sum,
+    context->output, items);
+  if (check(cudaGetLastError(), "Resident CUDA PCA covariance sum")) {
+    return 1;
+  }
+  if (!final_cross) return 0;
+  return check(cudaMemcpy(final_cross, context->sum,
+    items * sizeof(double), cudaMemcpyDeviceToHost),
+    "Resident CUDA PCA covariance download");
 }
 
 extern "C" int fastembedr_massive_pca_cuda_cross(

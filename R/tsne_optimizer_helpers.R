@@ -397,6 +397,8 @@ opentsne_result_cuda_coordination <- function(out) {
     list(gpu_devices = out$gpu_devices,
         gpu_identity = out$gpu_identity,
         per_device_attraction_edges = out$per_device_attraction_edges,
+        fft_ownership = out$fft_ownership,
+        per_device_repulsion_rows = out$per_device_repulsion_rows,
         affinity_upload_mode = out$affinity_upload_mode %||% NA_character_,
         cuda_stage_seconds = out$cuda_stage_seconds,
         graph_cache = if (!is.null(out$graph_cache_mode))

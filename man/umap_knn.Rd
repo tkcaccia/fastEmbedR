@@ -69,6 +69,17 @@ CUDA graph reuse currently supports two dimensions; ordinary KNN CUDA fits
 also support three. This API is
 intended for fixed-boundary comparisons and repeated seeds, not arbitrary
 UMAP hyperparameter sweeps.
+
+For a resident 2D fuzzy fit from host KNN matrices with float32
+distances and explicit CUDA devices, the coordinated NCCL route
+builds the graph on CUDA when the graph and workspace fit.
+Each GPU solves one block of rows.
+When memory permits, GPUs exchange reverse edges and retain forward
+edges until the graph is assembled. Otherwise the implementation stages
+incoming edges in host RAM. Both routes retain the fuzzy graph across
+initialization and optimization. Inspect \code{graph_build$routing} in the
+resolved configuration for the route used. CUDA transfers between
+devices may use host memory when peer access is unavailable.
 }
 \examples{
 x <- scale(as.matrix(iris[, 1:4]))

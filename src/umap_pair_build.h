@@ -151,7 +151,7 @@ inline Bits unite(Bits first, Bits second) {
   float a, b;
   std::memcpy(&a, &first, 4);
   std::memcpy(&b, &second, 4);
-  a = std::min(1.0f, a + b - a * b);
+  a = std::min(1.0f, umap_fuzzy_union(a, b));
   std::memcpy(&first, &a, 4);
   return first;
 }

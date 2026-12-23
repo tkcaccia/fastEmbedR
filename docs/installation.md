@@ -19,7 +19,7 @@ the following commands in R.
 
 ```r
 install.packages("remotes")
-ref <- "72223c7995fa1a0ef0b74ef2ec8b2d2b14c8b1ec"
+ref <- "d3b3a0dd4d4251682eaf79233c7a89254ed7a1ed"
 remotes::install_github("tkcaccia/faissR", ref = ref)
 stopifnot(packageVersion("faissR") >= "0.1.3")
 ```

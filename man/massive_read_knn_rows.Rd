@@ -15,6 +15,7 @@ massive_read_knn_rows(x, first = 1, n = 6L)
 }
 \value{
 A list of resident \code{indices} and \code{distances} matrices.
+Large neighbor IDs are returned as exact doubles.
 }
 \description{
 Read a bounded range of experimental landmark KNN rows

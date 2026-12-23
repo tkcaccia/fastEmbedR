@@ -231,8 +231,12 @@ materialize_knn_range <- function(indices,
         return(list(indices = indices, distances = distances))
     }
     cols <- seq.int(col_start + 1L, length.out = n_neighbors)
+    selected <- indices[, cols, drop = FALSE]
+    # A discarded column can contain the only zero. Consumers infer the
+    # ID base from the selected matrix, so make that case one-based.
+    if (min(indices) == 0L && min(selected) > 0L) selected <- selected + 1L
     list(
-        indices = indices[, cols, drop = FALSE],
+        indices = selected,
         distances = distances[, cols, drop = FALSE]
     )
 }

@@ -9,17 +9,12 @@ __device__ __forceinline__ WideEdgeKey wide_edge_key(int row, int peer) {
   return (static_cast<WideEdgeKey>(row) << 32) | static_cast<unsigned>(peer);
 }
 
-__global__ void wide_directed_records(int begin, int end, int n, int k,
-    const int* ids, const float* distances, double target, double global_mean,
-    WideEdgeKey* keys, float* weights, int index_base, bool incoming) {
-  const auto row = static_cast<std::int64_t>(begin) +
-    static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (row >= end) return;
-  const auto at = static_cast<std::size_t>(row - begin);
+__device__ float2 wide_membership(const float* distances, std::size_t at,
+    int rows, int k, double target, double global_mean) {
   double rho = DBL_MAX, row_sum = 0.0;
   int row_count = 0;
   for (int col = 0; col < k; ++col) {
-    const auto item = at + static_cast<std::size_t>(col) * (end - begin);
+    const auto item = at + static_cast<std::size_t>(col) * rows;
     const float d = distances[item];
     if (!isfinite(d)) continue;
     if (d >= 0) {
@@ -35,7 +30,7 @@ __global__ void wide_directed_records(int begin, int end, int n, int k,
     double sum = 0.0;
     const double safe = fmax(sigma, 1.0e-12);
     for (int col = 0; col < k; ++col) {
-      const auto item = at + static_cast<std::size_t>(col) * (end - begin);
+      const auto item = at + static_cast<std::size_t>(col) * rows;
       const float raw = distances[item];
       if (!isfinite(raw)) continue;
       const double d = static_cast<double>(raw) - rho;
@@ -59,6 +54,23 @@ __global__ void wide_directed_records(int begin, int end, int n, int k,
   const double floor = 1.0e-3 * (rho > 0 ? row_mean : global_mean);
   const float scale = static_cast<float>(fmax(fmax(best, floor), 1.0e-12));
   const float near = static_cast<float>(rho);
+  return make_float2(near, scale);
+}
+
+__global__ void wide_directed_records(int begin, int end, int n, int k,
+    const int* ids, const float* distances, double target, double global_mean,
+    WideEdgeKey* keys, float* weights, int index_base, bool incoming,
+    float2* parameters) {
+  const auto row = static_cast<std::int64_t>(begin) +
+    static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row >= end) return;
+  const auto at = static_cast<std::size_t>(row - begin);
+  if (incoming) {
+    parameters[at] = wide_membership(distances, at, end - begin, k,
+      target, global_mean);
+  }
+  const float near = parameters[at].x;
+  const float scale = parameters[at].y;
   for (int col = 0; col < k; ++col) {
     const auto pos = at + static_cast<std::size_t>(col) * (end - begin);
     const auto output = at * k + col;
@@ -101,8 +113,7 @@ __global__ void wide_fuzzy_union(Index count, const WideEdgeKey* keys,
     reverse = fmaxf(reverse, -weights[j]);
     if (j != pos) weights[j] = 0.0f;
   }
-  weights[pos] = __fsub_rn(__fadd_rn(forward, reverse),
-    __fmul_rn(forward, reverse));
+  weights[pos] = umap_fuzzy_union(forward, reverse);
 }
 
 struct WideKeptWeight {
@@ -279,7 +290,7 @@ int wide_knn_upload_rows(int rows, int k) {
 
 void pack_wide_records(WideBuildRecords& record,
     const WideNeighborSource& source, int first, int rows,
-    bool incoming, double limit) {
+    bool incoming, double limit, float2* parameters) {
   const int k = source.k;
   const int batch = wide_knn_upload_rows(rows, k);
   const auto cells = static_cast<std::size_t>(batch) * k;
@@ -307,7 +318,7 @@ void pack_wide_records(WideBuildRecords& record,
     wide_directed_records<<<wide_build_blocks(active), wide_build_threads>>>(
       begin, begin + active, source.n, k, ids, distances, target, source.mean,
       record.keys.Current() + output, record.weights.Current() + output,
-      source.index_base, incoming);
+      source.index_base, incoming, parameters + offset);
     wide_build_check(cudaGetLastError(), "wide graph membership");
     offset += active;
   }
@@ -392,7 +403,8 @@ extern "C" int fastembedr_cuda_umap_wide_graph_build(
     const int* indices, const int* bits, int n, int k, int index_base,
     double mean, const int* devices, int cards, double limit,
     void** retained, double* edges, double* routed, double* times,
-    float* max_weight) try {
+    float* max_weight, bool* exchanged, double* optimizer_limit,
+    double host_limit) try {
   embedding_last_error.clear();
   WideDiffusionDevice restore;
   wide_build_check(cudaGetDevice(&restore.previous), "wide graph current device");
@@ -402,28 +414,54 @@ extern "C" int fastembedr_cuda_umap_wide_graph_build(
   }
   const WideNeighborSource source{indices, bits, n, k, index_base, mean};
   const auto source_start = DiffusionClock::now();
+  *exchanged = wide_can_exchange(n, k, block, devices, cards, limit);
+  // Reserve only row boundaries when every owner keeps its edge records.
+  const double host_bytes = *exchanged ? 8.0 * (n + 1.0) * cards :
+    12.0 * n * k;
+  if (!(host_limit >= host_bytes))
+    throw std::runtime_error("CUDA fuzzy graph exceeds the RAM budget.");
+  WideDeviceGraph graph(cards);
+  std::vector<float2*> parameters(cards);
   auto send = wide_build_ranks(cards, [&](int rank) {
     wide_build_check(cudaSetDevice(devices[rank]), "wide graph source device");
-    const auto first = rank * block;
-    return stage_wide_tiles(source, first, std::min(block, n - first),
-      devices[rank], limit);
+    auto& shard = graph[rank];
+    shard = std::make_unique<WideDiffusionShard>(devices[rank]);
+    shard->first = rank * block;
+    shard->rows = std::min(block, n - shard->first);
+    // One nearest distance and bandwidth per owner row. Release them
+    // before allocating the spectral basis in the same workspace.
+    const auto bytes = align_bytes(sizeof(float2) * shard->rows);
+    wide_build_require(0, bytes, limit);
+    if (shard->scratch.init(bytes, "wide graph row parameters"))
+      throw std::runtime_error(embedding_last_error);
+    parameters[rank] = shard->scratch.alloc<float2>(shard->rows, "rho, sigma");
+    if (!parameters[rank]) throw std::runtime_error(embedding_last_error);
+    auto stage = *exchanged ? exchange_wide_tiles : stage_wide_tiles;
+    return stage(source, shard->first, shard->rows,
+      devices[rank], limit - bytes, parameters[rank]);
   });
   times[0] = diffusion_seconds(source_start);
   times[1] = 0;
   const auto compact_start = DiffusionClock::now();
-  std::vector<float> maxima(cards);
-  auto graph = wide_build_ranks(cards, [&](int rank) {
+  const auto maxima = wide_build_ranks(cards, [&](int rank) {
     wide_build_check(cudaSetDevice(devices[rank]), "wide graph owner device");
-    auto shard = std::make_unique<WideDiffusionShard>(devices[rank]);
-    shard->first = rank * block;
-    shard->rows = std::min(block, n - shard->first);
-    maxima[rank] = build_staged_owner(*shard, source, send, rank, limit,
-      routed[rank]);
-    edges[rank] = static_cast<double>(shard->edges);
-    return shard;
+    auto& shard = *graph[rank];
+    const auto bytes = align_bytes(sizeof(float2) * shard.rows);
+    const auto maximum = build_staged_owner(shard, source, send, rank,
+      limit - bytes, routed[rank], parameters[rank]);
+    if (shard.scratch.init(0, "release wide graph row parameters"))
+      throw std::runtime_error(embedding_last_error);
+    edges[rank] = static_cast<double>(shard.edges);
+    return maximum;
   });
   *max_weight = *std::max_element(maxima.begin(), maxima.end());
   if (!(*max_weight > 0)) throw std::runtime_error("CUDA fuzzy graph is empty.");
+  *optimizer_limit = limit;
+  for (const auto& shard : graph) {
+    *optimizer_limit = std::min(*optimizer_limit, limit - shard->graph_bytes);
+  }
+  if (!(*optimizer_limit > 0))
+    throw std::runtime_error("No budget left for CUDA UMAP optimization.");
   send.clear();
   times[2] = diffusion_seconds(compact_start);
   *retained = new WideDeviceGraph(std::move(graph));
@@ -447,10 +485,10 @@ extern "C" int fastembedr_cuda_umap_wide_graph_counts(
   WideDiffusionDevice restore;
   wide_build_check(cudaGetDevice(&restore.previous), "wide graph count device");
   const auto& graph = *static_cast<WideDeviceGraph*>(raw);
-  for (std::size_t rank = 0; rank < graph.size(); ++rank) {
+  wide_build_ranks(static_cast<int>(graph.size()), [&](int rank) {
     const auto& shard = *graph[rank];
     scheduled[rank] = 0.0;
-    if (!shard.edges) continue;
+    if (!shard.edges) return 0;
     wide_build_check(cudaSetDevice(shard.device), "wide graph count owner");
     wide_build_dispatch(static_cast<WideRecordCount>(shard.edges),
         [&](auto count) {
@@ -461,7 +499,8 @@ extern "C" int fastembedr_cuda_umap_wide_graph_counts(
       wide_build_check(cub::DeviceReduce::Sum(nullptr, size, weights,
         static_cast<Count*>(nullptr), count), "wide graph count workspace");
       const auto bytes = align_bytes(size) + align_bytes(sizeof(Count));
-      wide_build_require(shard.graph_bytes, bytes, limit);
+      const auto layout = shard.layout_items * sizeof(float);
+      wide_build_require(shard.graph_bytes + layout, bytes, limit);
       CudaWorkspace workspace{false};
       if (workspace.init(bytes,
           "wide graph edge counts")) throw std::runtime_error(embedding_last_error);
@@ -474,7 +513,8 @@ extern "C" int fastembedr_cuda_umap_wide_graph_counts(
         cudaMemcpyDeviceToHost), "wide graph count read");
       scheduled[rank] = static_cast<double>(total);
     });
-  }
+    return 0;
+  });
   return 0;
 } catch (const std::exception& error) {
   set_embedding_error(error.what());

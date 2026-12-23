@@ -26,6 +26,8 @@ test_that("UMAP and file KNN select the admitted CUDA reference shards", {
         faissr_cuvs_multi_cagra_cpp = function(spec) {
             native_request <<- spec
             list(backend_used = "cuda_cuvs_multi_cagra", devices = devices,
+                distribution_plan = list(selected = "sharded"),
+                distribution = "sharded",
                 indices = matrix(1L, nrow(spec$data), spec$k),
                 distances = matrix(1, nrow(spec$data), spec$k), exact = FALSE)
         },

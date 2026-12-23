@@ -1,0 +1,109 @@
+test_that("resident t-SNE selects the KNN range after one input scan", {
+    original <- fastEmbedR:::coerce_knn_input
+    count <- 0L
+    testthat::local_mocked_bindings(coerce_knn_input = function(...) {
+        count <<- count + 1L
+        original(...)
+    }, .package = "fastEmbedR")
+    n <- 101L
+    ids <- outer(seq_len(n) - 1L, 1:30, function(i, j) (i + j) %% n + 1L)
+    knn <- list(indices = ids, distances = matrix(1, n, 30L))
+    host <- fastEmbedR:::resolve_host_tsne_knn(
+        knn, NULL, 30L, 30, "cpu")
+    expect_identical(count, 1L)
+    expect_identical(host$knn$indices, ids)
+    prep <- prepare_tsne_knn(knn, n_neighbors = 30L, perplexity = 10)
+    expect_identical(count, 2L)
+    expect_identical(prep$knn$indices, ids)
+    settings <- list(perplexity = 30, backend = "cpu", n_components = 2L)
+    run <- fastEmbedR:::prepare_tsne_knn_input_run(knn, NULL, settings)
+    expect_identical(count, 3L)
+    expect_identical(run$knn$indices, ids)
+})
+
+test_that("self selection respects the ID base and distance precision", {
+    skip_if_not_installed("float")
+    n <- 41L
+    rows <- seq_len(n)
+    normalize <- function(x, d) {
+        fastEmbedR:::select_opentsne_knn(
+            fastEmbedR:::coerce_knn_input(x, d))
+    }
+    for (base in 0:1) {
+        ids <- outer(rows - 1L, 1:3, function(i, j) (i + j) %% n + base)
+        d <- matrix(1, n, 3L)
+        for (convert in list(identity, float::fl)) {
+            expect_identical(normalize(ids, convert(d))$indices, ids)
+            for (pos in 1:3) {
+                x <- ids
+                dd <- d
+                x[, pos] <- rows - 1L + base
+                dd[, pos] <- 0
+                out <- normalize(x, convert(dd))
+                expect_true(out$has_self)
+                expect_equal(out$indices, ids[, -pos])
+                dd[1L, pos] <- 1
+                expect_false(normalize(x, convert(dd))$has_self)
+            }
+            dd <- d
+            dd[n, 3L] <- Inf
+            expect_error(normalize(ids, convert(dd)), "finite")
+            x <- ids
+            x[n, 3L] <- NA_integer_
+            expect_error(normalize(x, convert(d)), "NA values")
+        }
+    }
+})
+
+test_that("only maximum-entropy t-SNE ignores the input distance scale", {
+    n <- 101L
+    k <- 30L
+    ids <- outer(seq_len(n) - 1L, seq_len(k), function(i, j) {
+        (i + j) %% n + 1L
+    })
+    d <- matrix(rep(seq_len(k), each = n), n)
+    initial <- matrix(sin(seq_len(2L * n)), n) * 0.01
+    fit <- function(p, distances) {
+        x <- tsne_knn(ids, distances, n_neighbors = k, perplexity = p,
+            Y_init = initial, backend = "cpu", n.cores = 1L,
+            early_exaggeration_iter = 0L, n_iter = 2L, auto_config = FALSE)
+        as.numeric(x)
+    }
+    expect_identical(fit(k, d), fit(k, d^2))
+    expect_gt(max(abs(fit(10, d) - fit(10, d^2))), 1e-6)
+})
+
+test_that("trimming the only zero ID preserves the selected neighbors", {
+    n <- 101L
+    ids <- outer(seq_len(n) - 1L, 1:31, function(i, j) {
+        (i + j) %% (n - 1L) + 1L
+    })
+    ids[-1L, 31L] <- 0L
+    d <- matrix(rep(1:31, each = n), n) * 1.0
+    initial <- matrix(sin(seq_len(2L * n)), n) * 0.01
+    expected <- ids[, 1:30] + 1L
+    fit <- function(index, p) {
+        y <- tsne_knn(index, d, n_neighbors = 30L, perplexity = p,
+            Y_init = initial, backend = "cpu", n.cores = 1L,
+            early_exaggeration_iter = 0L, n_iter = 2L, auto_config = FALSE)
+        as.numeric(y)
+    }
+    for (p in c(10, 30)) {
+        prep <- prepare_tsne_knn(ids, d, n_neighbors = 30L, perplexity = p)
+        expect_identical(prep$knn$indices, expected)
+        expect_identical(fit(ids, p), fit(ids + 1L, p))
+    }
+})
+
+test_that("slicing preserves float distances and unambiguous zero IDs", {
+    skip_if_not_installed("float")
+    ids <- rbind(c(2L, 3L, 4L), c(3L, 4L, 0L), c(4L, 1L, 0L),
+        c(1L, 2L, 0L), c(1L, 2L, 0L))
+    d <- float::fl(matrix(rep(c(0.1, 0.2, 0.3), each = 5L), 5L))
+    trim <- function(x) fastEmbedR:::materialize_knn_range(x, d, 0L, 2L)
+    out <- trim(ids)
+    expect_identical(out$indices, ids[, 1:2] + 1L)
+    expect_identical(out$distances@Data, d@Data[, 1:2])
+    ids[2L, c(2, 3)] <- c(0L, 4L)
+    expect_identical(trim(ids)$indices, ids[, 1:2])
+})

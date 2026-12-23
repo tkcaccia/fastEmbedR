@@ -423,14 +423,22 @@ run_precompute_knn <- function(x, k, metric, policy, n_threads,
 #' `"cagra_width4"` to request a width-four graph search. These options
 #' apply to CUDA Euclidean self KNN with at least 500,000 rows and require
 #' a cuVS-enabled faissR build with CAGRA support.
-#' Resident CAGRA returns host neighbor matrices. File-backed CAGRA stages
-#' the source in batches and writes neighbors to disk. With
-#' `"cagra_width4"` and two or more explicit CUDA `devices`, each GPU
-#' builds a disjoint reference shard and searches all query batches.
-#' faissR merges candidate neighbors before writing each batch.
-#' File-backed CAGRA checks capacity and requires checkpointing off.
-#' Eligible CUDA calls with multiple explicit devices use disjoint CAGRA
-#' reference shards. faissR merges per-shard candidates on the host.
+#' Resident multi-GPU CAGRA returns host neighbor matrices. With a
+#' planner-enabled faissR, the default chooses between partitioning,
+#' replication and a combination of the two. It accounts for index
+#' construction as well as search. The RAM and per-device VRAM budgets
+#' in `options(memory_limit = ...)` constrain this choice. Earlier
+#' faissR builds support only the uncapped sharded request.
+#' Use `options(faissR.cuvs_cagra_distribution = "sharded")` to require
+#' partitioning, or `"replicated"` to split queries over index copies.
+#' With an even number of at least four GPUs, `"hybrid"` builds one
+#' shard on each GPU in the first half, then copies those shards to
+#' the second half. Each group searches a disjoint set of queries and
+#' merges its own candidates under the shared CPU worker limit.
+#' Different partitions can give different approximate neighbors. Inspect
+#' `distribution`, `index_build_count`, and `search_timing$device_query_rows`
+#' to confirm the route. File-backed CAGRA partitions the reference and
+#' merges candidate neighbors on the host. It requires checkpointing off.
 #' The target tier describes the settings used. Supply audit rows to
 #' measure recall for a file-backed fit.
 #' Set `options(fastEmbedR.metal_knn_method = "cagra")` for native Metal
@@ -962,6 +970,78 @@ run_faissr_cuda_cagra <- function(data, k, method, metric, output,
     do.call(runner, args)
 }
 
+valid_hybrid_cagra <- function(out, n, overlap) {
+    ndev <- length(out$devices)
+    if (ndev < 4L || ndev %% 2L || !isTRUE(out$replica_groups == 2L) ||
+        !isTRUE(out$index_build_count == ndev / 2L) ||
+        !identical(out$merge, "native_host") ||
+        (isTRUE(overlap) && !isTRUE(out$query_merge_overlap_enabled))) {
+        return(FALSE)
+    }
+    shards <- out$shard_rows
+    rows <- out$search_timing$device_query_rows
+    first <- out$search_timing$device_query_first
+    for (x in list(shards, rows, first)) {
+        if (!is.numeric(x) || length(x) != ndev || any(!is.finite(x)) ||
+            any(x < 1 | x > n | x != floor(x))) return(FALSE)
+    }
+    left <- seq_len(ndev / 2L)
+    right <- left + length(left)
+    all(shards[left] == shards[right]) && sum(shards[left]) == n &&
+        all(first[left] == 1L) && all(rows[left] == rows[1L]) &&
+        all(first[right] == rows[1L] + 1) &&
+        all(rows[right] == n - rows[1L])
+}
+
+valid_cagra_distribution <- function(out, mode, overlap, n) {
+    if (!is.character(mode) || length(mode) != 1L || !mode %in%
+        c("auto", "replicated", "sharded", "hybrid")) return(FALSE)
+    if (mode != "auto" && !identical(out$distribution, mode)) return(FALSE)
+    if (identical(out$distribution, "hybrid"))
+        return(valid_hybrid_cagra(out, n, overlap))
+    if (identical(out$distribution, "sharded")) {
+        return(!isTRUE(overlap) || isTRUE(out$query_merge_overlap_enabled))
+    }
+    if (!identical(out$distribution, "replicated")) return(FALSE)
+    rows <- out$search_timing$device_query_rows
+    identical(out$merge, "none") && isTRUE(out$index_build_count == 1L) &&
+        length(rows) == length(out$devices) && all(is.finite(rows)) &&
+        all(rows > 0 & rows == floor(rows)) && sum(rows) == n
+}
+
+cagra_distribution_request <- function(faiss, profile) {
+    planner <- identical(get0("cuvs_cagra_distribution_version",
+        envir = faiss, inherits = FALSE), 1L)
+    mode <- getOption("faissR.cuvs_cagra_distribution",
+        if (planner) "auto" else "sharded")
+    if (!is.character(mode) || length(mode) != 1L ||
+        !mode %in% c("auto", "sharded", "replicated", "hybrid")) stop(
+        "Invalid CAGRA distribution.", call. = FALSE)
+    budget <- fastembedr_memory_option()
+    cap <- fastembedr_device_memory_limit(budget)
+    if (!planner && (mode != "sharded" || is.finite(cap))) stop(
+        "Install a planner-enabled faissR for this CAGRA request.",
+        call. = FALSE)
+    request <- list(distribution = mode, memory_limit_bytes =
+        min(massive_auto_memory_limit(budget),
+            profile$memory_limit_bytes %||% Inf))
+    if (is.finite(cap)) request$device_limit_bytes <- cap
+    request
+}
+
+checked_cagra_plan <- function(out, faiss) {
+    if (identical(get0("cuvs_cagra_distribution_version",
+            envir = faiss, inherits = FALSE), 1L)) {
+        if (!is.list(out$distribution_plan) ||
+            !identical(out$distribution_plan$selected, out$distribution))
+            stop("Invalid faissR CAGRA distribution plan.", call. = FALSE)
+    } else if (is.null(out$distribution) &&
+        identical(out$backend_used, "cuda_cuvs_multi_cagra")) {
+        out$distribution <- "sharded"
+    }
+    out
+}
+
 run_faissr_cuda_multi_cagra <- function(data, k, method, output,
         target_recall, devices, profile = NULL, n_threads = 1L) {
     faiss <- asNamespace("faissR")
@@ -976,13 +1056,13 @@ run_faissr_cuda_multi_cagra <- function(data, k, method, output,
         resolve <- get("cuvs_cagra_file_search", envir = faiss)
         params <- resolve(params, k, search)
     }
-    if (!is.null(profile)) {
-        profile <- get("cuvs_validate_cagra_profile", envir = faiss)(
-            profile, nrow(data), k)
-    }
+    if (!is.null(profile)) profile <- get(
+        "cuvs_validate_cagra_profile", envir = faiss)(profile, nrow(data), k)
     devices <- sort(as.integer(devices))
     overlap <- getOption("faissR.cuvs_cagra_overlap")
-    out <- faissr_cuvs_multi_cagra_cpp(list(
+    plan <- cagra_distribution_request(faiss, profile)
+    workers <- resolve_n_cores(n_threads)
+    out <- faissr_cuvs_multi_cagra_cpp(c(plan, list(
         data = data, k = as.integer(k), devices = devices, output = output,
         width = params$width, queue = params$queue,
         nn_descent = params$builder == "nn_descent",
@@ -990,13 +1070,13 @@ run_faissr_cuda_multi_cagra <- function(data, k, method, output,
         intermediate_degree = profile$intermediate_degree %||% 128L,
         batch_rows = min(params$batch %||% 4096L,
             profile$batch_rows %||% 4096L),
-        memory_limit_bytes = min(massive_available_ram_bytes(),
-            profile$memory_limit_bytes %||% Inf),
-        merge_workers = min(2L, resolve_n_cores(n_threads)),
-        overlap_merge = isTRUE(overlap %||% TRUE)))
+        merge_workers = min(2L, workers), assembly_workers = workers,
+        overlap_merge = isTRUE(overlap %||% TRUE))))
+    out <- checked_cagra_plan(out, faiss)
     if (!identical(out$backend_used, "cuda_cuvs_multi_cagra") ||
         !identical(out$devices, devices) || !identical(out$exact, FALSE) ||
-        (isTRUE(overlap) && !isTRUE(out$query_merge_overlap_enabled)) ||
+        !valid_cagra_distribution(out, plan$distribution, overlap,
+            nrow(data)) ||
         !identical(dim(out$indices), c(nrow(data), as.integer(k))) ||
         !identical(dim(out$distances), dim(out$indices))) stop(
         "faissR returned incompatible multi-GPU CAGRA KNN.", call. = FALSE)

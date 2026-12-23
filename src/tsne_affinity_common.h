@@ -8,6 +8,12 @@
 inline void tsne_row_probabilities_float(const float* distances,
                                          int k, double perplexity,
                                          float* row_p) {
+  // Maximum entropy has an exact solution. A finite beta search stops
+  // close to uniform but can bias the weights toward smaller distances.
+  if (k > 0 && perplexity == k) {
+    std::fill(row_p, row_p + k, 1.0f / static_cast<float>(k));
+    return;
+  }
   std::fill(row_p, row_p + k, 0.0f);
   float min_d2 = FLT_MAX;
   float max_d2 = 0.0f;

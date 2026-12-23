@@ -370,7 +370,8 @@ test_that("post-fit KL diagnostic matches the optimizer's exact final KL", {
         seed = 325L
     )
     recorded <- tail(attr(layout, "itercosts"), 1L)
-    normalized <- fastEmbedR:::normalize_opentsne_knn_input(knn, NULL, 5L)
+    normalized <- fastEmbedR:::select_opentsne_knn(
+        fastEmbedR:::coerce_knn_input(knn), 5L)
     diagnostic <- fastEmbedR:::opentsne_kl_diagnostic_cpp(
         normalized$indices,
         normalized$distances,

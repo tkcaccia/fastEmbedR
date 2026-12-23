@@ -8,6 +8,7 @@
  * in fastEmbedR. See inst/THIRD_PARTY_DEPENDENCIES.json.
  */
 
+#include "umap_fuzzy_union.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -1410,7 +1411,7 @@ __global__ void add_umap_outgoing_kernel(const int* direct_neighbors,
     if (union_weights) {
       const float reverse = reverse_directed_weight(direct_neighbors,
         direct_weights, p.k, nb, row, p.k);
-      union_weights[out] = forward + reverse - forward * reverse;
+      union_weights[out] = umap_fuzzy_union(forward, reverse);
     }
   }
 }
@@ -1559,11 +1560,13 @@ __global__ void sort_umap_union_rows_kernel(int* neighbors,
   }
 }
 
-__global__ void random_init_kernel(float* values, int n, unsigned int seed) {
-  const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-  if (row >= n) return;
-  values[static_cast<std::size_t>(row) * 2u] = deterministic_unit(seed, static_cast<unsigned int>(row), 0u);
-  values[static_cast<std::size_t>(row) * 2u + 1u] = deterministic_unit(seed, static_cast<unsigned int>(row), 1u);
+__global__ void random_init_kernel(float* values, int n, unsigned int seed,
+                                   unsigned int first = 0) {
+  const auto row = blockIdx.x * blockDim.x + threadIdx.x;
+  if (row >= static_cast<unsigned int>(n)) return;
+  const auto at = static_cast<std::size_t>(row) * 2;
+  values[at] = deterministic_unit(seed, first + row, 0u);
+  values[at + 1] = deterministic_unit(seed, first + row, 1u);
 }
 
 __global__ void diffuse_init_kernel(const int* neighbors,
@@ -1612,11 +1615,10 @@ __global__ void reduce_init_stats_kernel(const float* values,
   double ax2 = 0.0;
   double axy = 0.0;
   double ay2 = 0.0;
-  for (int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-       i < n;
-       i += static_cast<int>(gridDim.x * blockDim.x)) {
-    const double x = values[static_cast<std::size_t>(i) * 2u];
-    const double y = values[static_cast<std::size_t>(i) * 2u + 1u];
+  for (std::size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+       i < static_cast<std::size_t>(n); i += gridDim.x * blockDim.x) {
+    const double x = values[i * 2u];
+    const double y = values[i * 2u + 1u];
     ax += x;
     ay += y;
     ax2 += x * x;
@@ -2254,18 +2256,25 @@ __global__ void opentsne_affinity_sparse_kernel(const int* indices,
     if (nb == global_row) continue;
     ++valid;
   }
-  if (valid == 0) return;
-  if (valid == 1) {
+  if (valid == 0) {
+    // Silently omitting a row would lose its conditional probability mass.
+    if (invalid != nullptr) atomicExch(invalid, 2);
+    return;
+  }
+  // At maximum entropy the conditional distribution is exactly uniform.
+  // Keep the validation above, including for rows containing a self ID.
+  if (valid == 1 || perplexity >= valid) {
+    const float weight = static_cast<float>(
+      0.5 / (static_cast<double>(global_n) * valid));
     for (int j = 0; j < k; ++j) {
       const int nb = indices[static_cast<std::size_t>(j) * n + row] - offset;
       const auto pos = static_cast<std::size_t>(j) * n + row;
       const double d = distances[pos];
       if (nb < 0 || nb >= global_n || nb == global_row ||
           !isfinite(d) || d < 0.0) continue;
-      probabilities[row_base + j] = 0.5f /
-        static_cast<float>(global_n);
-      return;
+      probabilities[row_base + j] = weight;
     }
+    return;
   }
 
   const double row_perplexity = fmax(1.0, fmin(static_cast<double>(perplexity),
@@ -2614,20 +2623,26 @@ __global__ void opentsne_fft_repulsive_gradient_kernel(const float* current,
                                                        int fft_size,
                                                        int grid_size,
                                                        float fft_scale,
-                                            std::uint64_t normalization_n = 0) {
+                                              std::uint64_t normalization_n,
+                                              bool add = false) {
   const auto row = std::uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (row >= n) return;
   const std::size_t base = static_cast<std::size_t>(row) * 2u;
   const float x = current[base], y = current[base + 1u];
   const auto gp = tsne_fft_grid_point(x, y, stats, grid_size);
-  const auto count = normalization_n ? normalization_n : n;
-  const double sum_q = fmax(stats[2] - static_cast<double>(count), 1.0e-12);
+  // Packed updates interpolate row tiles using the full layout's mass.
+  const double sum_q = fmax(stats[2] - double(normalization_n), 1.0e-12);
   const float inv_sum_q = static_cast<float>(1.0 / sum_q);
-  const float q2 = fft_scale * bilinear_grid_complex_real(q2_grid, fft_size, grid_size, gp.x, gp.y);
-  const float xq2 = fft_scale * bilinear_grid_complex_real(xq2_grid, fft_size, grid_size, gp.x, gp.y);
-  const float yq2 = fft_scale * bilinear_grid_complex_real(yq2_grid, fft_size, grid_size, gp.x, gp.y);
-  grad[base] = -(x * q2 - xq2) * inv_sum_q;
-  grad[base + 1u] = -(y * q2 - yq2) * inv_sum_q;
+  const float q2 = fft_scale * bilinear_grid_complex_real(
+    q2_grid, fft_size, grid_size, gp.x, gp.y);
+  const float xq2 = fft_scale * bilinear_grid_complex_real(
+    xq2_grid, fft_size, grid_size, gp.x, gp.y);
+  const float yq2 = fft_scale * bilinear_grid_complex_real(
+    yq2_grid, fft_size, grid_size, gp.x, gp.y);
+  const float gx = -(x * q2 - xq2) * inv_sum_q;
+  const float gy = -(y * q2 - yq2) * inv_sum_q;
+  grad[base] = add ? grad[base] + gx : gx;
+  grad[base + 1u] = add ? grad[base + 1u] + gy : gy;
 }
 
 __global__ void opentsne_sparse_attractive_kernel(const int* indices,
@@ -2639,7 +2654,8 @@ __global__ void opentsne_sparse_attractive_kernel(const int* indices,
                                                   int offset,
                                                   int global_n,
                                                   int first,
-                                                  float exaggeration) {
+                                                  float exaggeration,
+                                                  float uniform) {
   const std::size_t gid =
     static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t total = static_cast<std::size_t>(n) * k;
@@ -2650,7 +2666,7 @@ __global__ void opentsne_sparse_attractive_kernel(const int* indices,
   const int global_row = first + row;
   const int nb = indices[static_cast<std::size_t>(col) * n + row] - offset;
   if (nb < 0 || nb >= global_n || nb == global_row) return;
-  const float p = probabilities[static_cast<std::size_t>(row) * k + col];
+  const float p = probabilities ? probabilities[gid] : uniform;
   if (p <= 0.0f || !isfinite(p)) return;
   const std::size_t rb = static_cast<std::size_t>(global_row) * 2u;
   const std::size_t nb_base = static_cast<std::size_t>(nb) * 2u;
@@ -8181,6 +8197,12 @@ struct MassiveUmapStageSlot {
   bool submitted = false;
 };
 
+struct UmapEpochClock {
+  // Start of local work, reduce, owner update, gather, and completion.
+  std::array<cudaEvent_t, 5> marks{};
+  std::array<double, 4> seconds{};
+};
+
 struct MassiveUmapMultiCudaContext {
   int vertices = 0;
   int dimensions = 2;
@@ -8196,6 +8218,9 @@ struct MassiveUmapMultiCudaContext {
   std::vector<ncclComm_t> comms;
   std::vector<cudaStream_t> upload_streams;
   std::vector<MassiveUmapStageSlot> staged;
+  std::vector<UmapEpochClock> clocks;
+  bool first_epoch = true;
+  bool collectives_pending = false;
   std::vector<std::uint64_t> batch_sequence;
   bool cache_enabled = false;
   std::vector<void*> cached_edges;
@@ -8215,10 +8240,18 @@ int massive_umap_nccl_check(ncclResult_t status, const char* where) {
 extern "C" void fastembedr_massive_umap_multigpu_destroy(void* raw) {
   auto* ctx = static_cast<MassiveUmapMultiCudaContext*>(raw);
   if (ctx == nullptr) return;
+  // A failed group may leave streams waiting on peers. Abort every rank
+  // before synchronizing any of them, and relinquish the handles once.
+  if (ctx->collectives_pending) {
+    for (auto& comm : ctx->comms)
+      if (comm) ncclCommAbort(std::exchange(comm, nullptr));
+  }
   for (std::size_t rank = 0; rank < ctx->devices.size(); ++rank) {
     cudaSetDevice(ctx->devices[rank]);
     if (ctx->upload_streams[rank] != nullptr)
       cudaStreamSynchronize(ctx->upload_streams[rank]);
+    for (auto mark : ctx->clocks[rank].marks)
+      if (mark) cudaEventDestroy(mark);
     for (int slot = 0; slot < 2; ++slot) {
       auto& batch = ctx->staged[2 * rank + slot];
       if (batch.done != nullptr) cudaEventDestroy(batch.done);
@@ -8243,6 +8276,7 @@ extern "C" void fastembedr_massive_umap_multigpu_destroy(void* raw) {
 namespace {
 float** wide_layout_slot(void* retained, int rank, int device,
     std::size_t items);
+int wide_take_comms(void* retained, std::vector<ncclComm_t>& destination);
 }
 
 extern "C" void* fastembedr_massive_umap_multigpu_create(
@@ -8297,6 +8331,7 @@ extern "C" void* fastembedr_massive_umap_multigpu_create(
   ctx->comms.resize(device_count, nullptr);
   ctx->upload_streams.resize(device_count, nullptr);
   ctx->staged.resize(2 * device_count);
+  ctx->clocks.resize(device_count);
   ctx->batch_sequence.resize(device_count, 0);
   ctx->cached_edges.resize(device_count, nullptr);
   ctx->cached_capacity.resize(device_count, 0);
@@ -8346,6 +8381,12 @@ extern "C" void* fastembedr_massive_umap_multigpu_create(
       fastembedr_massive_umap_multigpu_destroy(ctx);
       return nullptr;
     }
+    for (auto& mark : ctx->clocks[rank].marks) {
+      if (check_cuda(cudaEventCreate(&mark), "UMAP phase event")) {
+        fastembedr_massive_umap_multigpu_destroy(ctx);
+        return nullptr;
+      }
+    }
     for (int slot = 0; slot < 2; ++slot) {
       auto& batch = ctx->staged[2 * rank + slot];
       if (check_cuda(cudaHostAlloc(&batch.host, edge_bytes,
@@ -8360,9 +8401,10 @@ extern "C" void* fastembedr_massive_umap_multigpu_create(
       }
     }
   }
-  if (device_count > 1 &&
+  if (device_count > 1 && (retained_layouts ?
+      wide_take_comms(retained_layouts, ctx->comms) :
       massive_umap_nccl_check(ncclCommInitAll(ctx->comms.data(),
-        device_count, devices), "ncclCommInitAll(multi-GPU UMAP)")) {
+        device_count, devices), "ncclCommInitAll(multi-GPU UMAP)"))) {
     fastembedr_massive_umap_multigpu_destroy(ctx);
     return nullptr;
   }
@@ -8399,17 +8441,18 @@ extern "C" int fastembedr_massive_umap_multigpu_start_epoch(
     ctx->devices.size() * ctx->dimensions *
     sizeof(unsigned long long);
   for (std::size_t rank = 0; rank < ctx->devices.size(); ++rank) {
-    if (check_cuda(cudaSetDevice(ctx->devices[rank]),
-          "cudaSetDevice(multi-GPU UMAP epoch)") ||
-        check_cuda(cudaMemset(ctx->deltas[rank], 0, bytes),
-          "cudaMemset(multi-GPU UMAP delta)")) return 1;
+    const auto stream = ctx->upload_streams[rank];
+    // Initial uploads use the default stream. Thereafter each rank queues
+    // its complete epoch on one non-blocking stream, including NCCL.
+    if (check_cuda(cudaSetDevice(ctx->devices[rank]), "UMAP epoch device") ||
+        (ctx->first_epoch && check_cuda(cudaStreamSynchronize(nullptr),
+          "UMAP initial layout upload")) ||
+        check_cuda(cudaEventRecord(ctx->clocks[rank].marks[0], stream),
+          "UMAP epoch start") ||
+        check_cuda(cudaMemsetAsync(ctx->deltas[rank], 0, bytes, stream),
+          "UMAP clear local deltas")) return 1;
   }
-  for (std::size_t rank = 0; rank < ctx->devices.size(); ++rank) {
-    if (check_cuda(cudaSetDevice(ctx->devices[rank]),
-          "cudaSetDevice(multi-GPU UMAP epoch barrier)") ||
-        check_cuda(cudaDeviceSynchronize(),
-          "cudaDeviceSynchronize(multi-GPU UMAP epoch)")) return 1;
-  }
+  ctx->first_epoch = false;
   return check_cuda(cudaSetDevice(ctx->previous_device),
     "cudaSetDevice(multi-GPU UMAP restore)");
 }
@@ -8596,87 +8639,97 @@ extern "C" int fastembedr_massive_umap_multigpu_finish_epoch(
   const auto count = static_cast<std::size_t>(ctx->block_rows) *
     ctx->dimensions;
   const bool distributed = ctx->devices.size() > 1;
-  const auto reduce_started = std::chrono::steady_clock::now();
-  for (std::size_t rank = 0; rank < ctx->devices.size(); ++rank) {
-    if (check_cuda(cudaSetDevice(ctx->devices[rank]),
-          "cudaSetDevice(UMAP batch barrier)") ||
-        check_cuda(cudaDeviceSynchronize(),
-          "cudaDeviceSynchronize(UMAP batch barrier)")) return 1;
-  }
+  // Enqueue the reductions behind each rank's own edge kernels. NCCL
+  // orders the collectives across ranks. No rank reads a partial layout.
+  const auto boundary = [&](int phase) {
+    for (std::size_t rank = 0; rank < ctx->devices.size(); ++rank) {
+      if (check_cuda(cudaSetDevice(ctx->devices[rank]), "UMAP event device") ||
+          check_cuda(cudaEventRecord(ctx->clocks[rank].marks[phase],
+            ctx->upload_streams[rank]), "UMAP phase boundary")) return 1;
+    }
+    return 0;
+  };
+  if (boundary(1)) return 1;
   if (distributed) {
+    ctx->collectives_pending = true;
     if (massive_umap_nccl_check(ncclGroupStart(),
           "ncclGroupStart(UMAP reduce)")) return 1;
     int failed = 0;
     for (std::size_t rank = 0; rank < ctx->devices.size(); ++rank) {
-      failed |= check_cuda(cudaSetDevice(ctx->devices[rank]),
-        "cudaSetDevice(UMAP reduce)");
-      if (!failed) failed |= massive_umap_nccl_check(
+      failed |= massive_umap_nccl_check(
         ncclReduceScatter(ctx->deltas[rank],
           ctx->deltas[rank] + rank * count, count,
-          ncclUint64, ncclSum, ctx->comms[rank], 0),
+          ncclUint64, ncclSum, ctx->comms[rank], ctx->upload_streams[rank]),
         "ncclReduceScatter(UMAP delta)");
     }
     failed |= massive_umap_nccl_check(ncclGroupEnd(),
       "ncclGroupEnd(UMAP reduce)");
     if (failed) return 1;
-    for (std::size_t rank = 0; rank < ctx->devices.size(); ++rank) {
-      if (check_cuda(cudaSetDevice(ctx->devices[rank]),
-            "cudaSetDevice(UMAP owner update)") ||
-          check_cuda(cudaDeviceSynchronize(),
-            "UMAP reduce synchronization")) return 1;
-    }
-    ctx->collective_seconds += std::chrono::duration<double>(
-      std::chrono::steady_clock::now() - reduce_started).count();
   }
+  if (boundary(2)) return 1;
+  const int blocks = (ctx->block_rows - 1) / 256 + 1;
   for (std::size_t rank = 0; rank < ctx->devices.size(); ++rank) {
     if (check_cuda(cudaSetDevice(ctx->devices[rank]),
           "cudaSetDevice(UMAP owner update)")) return 1;
-    auto* worker = ctx->workers[rank];
+    auto* layout = ctx->workers[rank]->layout + rank * count;
+    auto* delta = ctx->deltas[rank] + rank * count;
+    const auto stream = ctx->upload_streams[rank];
     if (ctx->dimensions == 3) {
-      apply_fixed_delta_layout_kernel<3><<<
-        (ctx->block_rows + 255) / 256, 256>>>(
-        worker->layout + rank * count,
-        ctx->deltas[rank] + rank * count,
-        ctx->block_rows, 16.0f, ctx->delta_scale);
+      apply_fixed_delta_layout_kernel<3><<<blocks, 256, 0, stream>>>(
+        layout, delta, ctx->block_rows, 16.0f, ctx->delta_scale);
     } else {
-      apply_fixed_delta_layout_kernel<2><<<
-        (ctx->block_rows + 255) / 256, 256>>>(
-        worker->layout + rank * count,
-        ctx->deltas[rank] + rank * count,
-        ctx->block_rows, 16.0f, ctx->delta_scale);
+      apply_fixed_delta_layout_kernel<2><<<blocks, 256, 0, stream>>>(
+        layout, delta, ctx->block_rows, 16.0f, ctx->delta_scale);
     }
-    if (check_cuda(cudaGetLastError(),
-          "multi-GPU UMAP owner update")) return 1;
+    if (check_cuda(cudaGetLastError(), "multi-GPU UMAP owner update"))
+      return 1;
   }
-  const auto gather_started = std::chrono::steady_clock::now();
+  if (boundary(3)) return 1;
   if (distributed) {
     if (massive_umap_nccl_check(ncclGroupStart(),
           "ncclGroupStart(UMAP gather)")) return 1;
     int failed = 0;
     for (std::size_t rank = 0; rank < ctx->devices.size(); ++rank) {
-      failed |= check_cuda(cudaSetDevice(ctx->devices[rank]),
-        "cudaSetDevice(UMAP gather)");
-      if (!failed) failed |= massive_umap_nccl_check(
+      failed |= massive_umap_nccl_check(
         ncclAllGather(ctx->workers[rank]->layout + rank * count,
           ctx->workers[rank]->layout, count, ncclFloat32,
-          ctx->comms[rank], 0), "ncclAllGather(UMAP layout)");
+          ctx->comms[rank], ctx->upload_streams[rank]),
+        "ncclAllGather(UMAP layout)");
     }
     failed |= massive_umap_nccl_check(ncclGroupEnd(),
       "ncclGroupEnd(UMAP gather)");
     if (failed) return 1;
   }
+  if (boundary(4)) return 1;
+  // A checkpoint or caller may read the complete layout after this return.
+  double longest = 0.0;
   for (std::size_t rank = 0; rank < ctx->devices.size(); ++rank) {
-    if (check_cuda(cudaSetDevice(ctx->devices[rank]),
-          "cudaSetDevice(UMAP barrier)") ||
-        check_cuda(cudaDeviceSynchronize(),
-          "UMAP epoch synchronization")) return 1;
+    auto& clock = ctx->clocks[rank];
+    if (check_cuda(cudaSetDevice(ctx->devices[rank]), "UMAP rank device") ||
+        check_cuda(cudaEventSynchronize(clock.marks.back()),
+          "UMAP epoch completion")) return 1;
+    double collectives = 0.0;
+    for (int phase = 0; phase < 4; ++phase) {
+      if (!distributed && phase % 2) continue;
+      float ms = 0;
+      if (check_cuda(cudaEventElapsedTime(&ms, clock.marks[phase],
+            clock.marks[phase + 1]), "UMAP phase time")) return 1;
+      clock.seconds[phase] += ms * 0.001;
+      if (phase % 2) collectives += ms * 0.001;
+    }
+    longest = std::max(longest, collectives);
   }
-  if (distributed) {
-    ctx->collective_seconds += std::chrono::duration<double>(
-      std::chrono::steady_clock::now() - gather_started).count();
-  }
+  ctx->collectives_pending = false;
+  ctx->collective_seconds += longest;
   return check_cuda(cudaSetDevice(ctx->previous_device),
     "cudaSetDevice(multi-GPU UMAP restore)");
+}
+
+extern "C" void fastembedr_massive_umap_multigpu_timings(
+    void* raw, double* seconds) {
+  const auto* ctx = static_cast<MassiveUmapMultiCudaContext*>(raw);
+  for (const auto& clock : ctx->clocks)
+    seconds = std::copy(clock.seconds.begin(), clock.seconds.end(), seconds);
 }
 
 extern "C" double fastembedr_massive_umap_multigpu_collective_seconds(
@@ -8741,7 +8794,22 @@ struct TsneFft2dIteration {
   int fft_blocks;
   int threads;
 
-  int repulsion(bool check_launches) const {
+  int bounds(bool check_launches) const {
+    opentsne_layout_stats_blocks_kernel<<<layout_blocks, threads,
+      4u * threads * sizeof(double), stream>>>(
+      current, partial, n);
+    if (check_launches && check_cuda(cudaGetLastError(),
+        "opentsne_layout_stats_blocks_kernel launch")) return 1;
+    opentsne_finalize_layout_stats_kernel<<<1, threads,
+      4u * threads * sizeof(double), stream>>>(
+      partial, stats, layout_blocks, grid_size);
+    if (check_launches && check_cuda(cudaGetLastError(),
+        "opentsne_finalize_layout_stats_kernel launch")) return 1;
+    return 0;
+  }
+
+  int convolve(bool check_launches) const {
+    if (bounds(check_launches)) return 1;
     const auto complex_items = static_cast<std::size_t>(fft_size) *
       fft_size;
     auto* mass = slab;
@@ -8753,18 +8821,6 @@ struct TsneFft2dIteration {
     auto* q2 = slab + 6u * complex_items;
     auto* xq2 = slab + 7u * complex_items;
     auto* yq2 = slab + 8u * complex_items;
-    const float scale = 1.0f /
-      static_cast<float>(complex_items);
-    opentsne_layout_stats_blocks_kernel<<<layout_blocks, threads,
-      4u * threads * sizeof(double), stream>>>(
-      current, partial, n);
-    if (check_launches && check_cuda(cudaGetLastError(),
-        "opentsne_layout_stats_blocks_kernel launch")) return 1;
-    opentsne_finalize_layout_stats_kernel<<<1, threads,
-      4u * threads * sizeof(double), stream>>>(
-      partial, stats, layout_blocks, grid_size);
-    if (check_launches && check_cuda(cudaGetLastError(),
-        "opentsne_finalize_layout_stats_kernel launch")) return 1;
     opentsne_fft_clear_kernel<<<fft_blocks, threads, 0, stream>>>(
       mass, mass_x, mass_y, kernel_q, kernel_q2,
       stats, fft_size, grid_size);
@@ -8783,6 +8839,14 @@ struct TsneFft2dIteration {
         "opentsne_fft_multiply_all_kernel launch")) return 1;
     if (check_cufft(cufftExecC2C(inverse, q, q,
         CUFFT_INVERSE), "cufftExecC2C(opentsne inverse batch)")) return 1;
+    return 0;
+  }
+
+  int repulsion(bool check_launches) const {
+    if (convolve(check_launches)) return 1;
+    const auto items = static_cast<std::size_t>(fft_size) * fft_size;
+    const auto* q = slab + 5u * items;
+    const float scale = 1.0f / static_cast<float>(items);
     opentsne_fft_sum_q_kernel<<<point_blocks, threads,
       threads * sizeof(double), stream>>>(
       q, current, stats, partial, n, fft_size, grid_size, scale);
@@ -8793,10 +8857,16 @@ struct TsneFft2dIteration {
       partial, stats, point_blocks);
     if (check_launches && check_cuda(cudaGetLastError(),
         "opentsne_fft_finalize_sum_q_kernel launch")) return 1;
-    if (!gradient) return 0;  // Paired attraction interpolates by update tile.
+    return gradient ? interpolate(check_launches, false) : 0;
+  }
+
+  int interpolate(bool check_launches, bool add) const {
+    const auto items = static_cast<std::size_t>(fft_size) * fft_size;
     opentsne_fft_repulsive_gradient_kernel<<<point_blocks,
       threads, 0, stream>>>(
-      current, gradient, q2, xq2, yq2, stats, n, fft_size, grid_size, scale);
+      current, gradient, slab + 6u * items, slab + 7u * items,
+      slab + 8u * items, stats, n, fft_size, grid_size,
+      1.0f / static_cast<float>(items), n, add);
     if (check_launches && check_cuda(cudaGetLastError(),
         "opentsne_fft_repulsive_gradient_kernel launch")) return 1;
     return 0;
@@ -8845,10 +8915,15 @@ __global__ void massive_tsne_compact_attraction(const int* ids,
 }
 
 struct MassiveTsneCudaContext {
-  CudaWorkspace workspace;
+  // Both nonblocking streams may use this allocation immediately. Allocate
+  // once, synchronously, outside the iterations to order their first use.
+  CudaWorkspace workspace{false};
   cudaStream_t stream = nullptr;
+  CudaStreamOwner grid_stream;
   cudaEvent_t repulsion_start = nullptr;
   cudaEvent_t repulsion_end = nullptr;
+  cudaEvent_t interpolate_start = nullptr;
+  cudaEvent_t interpolate_end = nullptr;
   bool owns_stream = false;
   cudaStream_t compact_transfer = nullptr;
   std::array<CompactTsneCudaUpload, 2> compact_uploads;
@@ -8898,12 +8973,21 @@ struct MassiveTsneCudaContext {
   int bins3d = 0;
   std::size_t cube3d = 0;
 
+  TsneFft2dIteration fft_iteration(cudaStream_t queue, float* grad) const {
+    return {current, grad, slab, partial, stats, forward, inverse, queue,
+      std::uint64_t(n), grid_size, fft_size, layout_blocks, point_blocks,
+      fft_blocks, 256};
+  }
+
   unsigned int* csr_invalid() {
     // Repulsion has finished using stats. The layout update overwrites it.
     return reinterpret_cast<unsigned int*>(stats);
   }
 
   ~MassiveTsneCudaContext() {
+    if (grid_stream.get()) cudaStreamSynchronize(grid_stream.get());
+    if (interpolate_start) cudaEventDestroy(interpolate_start);
+    if (interpolate_end) cudaEventDestroy(interpolate_end);
     if (csr_transfer != nullptr) {
       cudaStreamSynchronize(csr_transfer);
       cudaStreamSynchronize(stream);
@@ -9002,7 +9086,17 @@ MassiveTsneCudaContext* massive_tsne_cuda_create_impl(
   CudaFftPlanCache* cache = fft_enabled && dimensions == 2 ?
     &cuda_fft_plan_cache() : nullptr;
   if (cache != nullptr) {
-    if (cache->acquire(ctx->fft_size, ctx->stream)) {
+    // Only the multi-GPU coordinator has both an FFT and a private stream.
+    if (own_stream && (ctx->grid_stream.init() ||
+        check_cuda(cudaEventCreate(&ctx->interpolate_start),
+          "cudaEventCreate(t-SNE interpolation start)") ||
+        check_cuda(cudaEventCreate(&ctx->interpolate_end),
+          "cudaEventCreate(t-SNE interpolation end)"))) {
+      delete ctx;
+      return nullptr;
+    }
+    const auto grid = own_stream ? ctx->grid_stream.get() : ctx->stream;
+    if (cache->acquire(ctx->fft_size, grid)) {
       delete ctx;
       return nullptr;
     }
@@ -9317,22 +9411,22 @@ extern "C" int fastembedr_massive_tsne_cuda_begin(void* raw) {
     set_embedding_error("invalid massive CUDA t-SNE context");
     return 1;
   }
-  if (check_cuda(cudaEventRecord(ctx->repulsion_start, ctx->stream),
+  const auto grid = ctx->grid_stream.get();
+  const auto queue = grid ? grid : ctx->stream;
+  if (check_cuda(cudaEventRecord(ctx->repulsion_start, queue),
         "cudaEventRecord(t-SNE repulsion start)")) return 1;
   int status = 0;
   if (ctx->dimensions == 3) {
     status = massive_tsne_cuda_repulsion_3d(ctx);
   } else {
-    const TsneFft2dIteration repulsion = {
-      ctx->current, ctx->gradient, ctx->slab,
-      ctx->partial, ctx->stats, ctx->forward, ctx->inverse,
-      ctx->stream, std::uint64_t(ctx->n), ctx->grid_size, ctx->fft_size,
-      ctx->layout_blocks, ctx->point_blocks, ctx->fft_blocks, 256
-    };
+    // With a separate grid stream, defer interpolation until attraction
+    // finishes. Both streams only read the previous global layout.
+    const auto repulsion = ctx->fft_iteration(
+      queue, grid ? nullptr : ctx->gradient);
     status = repulsion.repulsion(true);
   }
   if (status != 0) return status;
-  return check_cuda(cudaEventRecord(ctx->repulsion_end, ctx->stream),
+  return check_cuda(cudaEventRecord(ctx->repulsion_end, queue),
     "cudaEventRecord(t-SNE repulsion end)");
 }
 
@@ -9345,9 +9439,17 @@ extern "C" int fastembedr_massive_tsne_cuda_repulsion_ms(
     set_embedding_error("invalid massive CUDA t-SNE FFT timer");
     return 1;
   }
-  return check_cuda(cudaEventElapsedTime(elapsed_ms,
+  if (check_cuda(cudaEventElapsedTime(elapsed_ms,
     ctx->repulsion_start, ctx->repulsion_end),
-    "cudaEventElapsedTime(t-SNE repulsion)");
+    "cudaEventElapsedTime(t-SNE repulsion)")) return 1;
+  if (ctx->grid_stream.get()) {
+    float ms = 0.0f;
+    if (check_cuda(cudaEventElapsedTime(&ms, ctx->interpolate_start,
+          ctx->interpolate_end),
+          "cudaEventElapsedTime(t-SNE interpolation)")) return 1;
+    *elapsed_ms += ms;
+  }
+  return 0;
 }
 
 // Return 1 for an admitted cache, 0 for bounded streaming, and -1 on error.
@@ -9687,6 +9789,8 @@ struct MassiveTsneKnnShard {
   void* distances = nullptr;
   float* probabilities = nullptr;
   int* invalid = nullptr;
+  cudaEvent_t start = nullptr, end = nullptr;
+  double attraction_seconds = 0.0;
   int rows = 0;
   int first = 0;
   int k = 0;
@@ -9712,13 +9816,29 @@ struct MassiveTsneMultiCudaContext {
   std::vector<MassiveTsneKnnShard> knn_shards;
 };
 
+// Wait for the one global FFT only after launching every attraction shard.
+static int tsne_grid_join(MassiveTsneMultiCudaContext& ctx) {
+  auto& w = *ctx.workers[0];
+  return check_cuda(cudaSetDevice(ctx.devices[0]), "t-SNE grid join") ||
+    check_cuda(cudaStreamWaitEvent(w.stream, w.repulsion_end, 0),
+      "t-SNE wait for grid") ||
+    check_cuda(cudaEventRecord(w.interpolate_start, w.stream),
+      "t-SNE interpolation start") ||
+    w.fft_iteration(w.stream, w.gradient).interpolate(true, true) ||
+    check_cuda(cudaEventRecord(w.interpolate_end, w.stream),
+      "t-SNE interpolation end");
+}
+
 extern "C" void fastembedr_massive_tsne_multigpu_destroy(void* raw) {
   auto* ctx = static_cast<MassiveTsneMultiCudaContext*>(raw);
   if (ctx == nullptr) return;
   for (std::size_t rank = 0; rank < ctx->devices.size(); ++rank) {
     cudaSetDevice(ctx->devices[rank]);
-    if (ctx->workers[rank] != nullptr)
+    if (ctx->workers[rank] != nullptr) {
       cudaStreamSynchronize(ctx->workers[rank]->stream);
+      if (ctx->workers[rank]->grid_stream.get())
+        cudaStreamSynchronize(ctx->workers[rank]->grid_stream.get());
+    }
     for (int slot = 0; slot < 2; ++slot) {
       auto& batch = ctx->staged[2 * rank + slot];
       if (batch.done != nullptr) cudaEventDestroy(batch.done);
@@ -9730,6 +9850,8 @@ extern "C" void fastembedr_massive_tsne_multigpu_destroy(void* raw) {
       cudaFree(ctx->cached_edges[rank]);
     if (rank < ctx->knn_shards.size()) {
       auto& shard = ctx->knn_shards[rank];
+      if (shard.start) cudaEventDestroy(shard.start);
+      if (shard.end) cudaEventDestroy(shard.end);
       if (shard.indices != nullptr) cudaFree(shard.indices);
       if (shard.distances != nullptr) cudaFree(shard.distances);
       if (shard.probabilities != nullptr)
@@ -9802,7 +9924,7 @@ extern "C" void* fastembedr_massive_tsne_multigpu_create(
     }
     ctx->workers[rank] = massive_tsne_cuda_create_impl(
       padded, dimensions, edge_capacity, rank == 0, true, n);
-    if (ctx->workers[rank] == nullptr) {
+    if (!ctx->workers[rank]) {
       fastembedr_massive_tsne_multigpu_destroy(ctx);
       return nullptr;
     }
@@ -9857,12 +9979,13 @@ extern "C" int fastembedr_massive_tsne_multigpu_upload(
 extern "C" int fastembedr_massive_tsne_multigpu_knn_upload(
     void* raw, int rank, int k, int offset,
     const int* indices, const void* distances,
-    int distance_bytes, float perplexity) {
+    int distance_bytes, float perplexity, bool uniform) {
   auto* ctx = static_cast<MassiveTsneMultiCudaContext*>(raw);
   if (ctx == nullptr || ctx->dimensions != 2 || rank < 0 ||
       rank >= static_cast<int>(ctx->devices.size()) ||
       k < 1 || k > 256 || (offset != 0 && offset != 1) ||
       indices == nullptr || distances == nullptr ||
+      (uniform && perplexity != k) ||
       (distance_bytes != 4 && distance_bytes != 8) ||
       !std::isfinite(perplexity) || perplexity <= 0.0f) {
     set_embedding_error("invalid multi-GPU t-SNE KNN upload");
@@ -9881,9 +10004,14 @@ extern "C" int fastembedr_massive_tsne_multigpu_knn_upload(
   auto* worker = ctx->workers[rank];
   if (check_cuda(cudaSetDevice(ctx->devices[rank]),
         "cudaSetDevice(t-SNE KNN upload)")) return 1;
-  if (check_cuda(cudaMalloc(
+  if (check_cuda(cudaEventCreate(&shard.start),
+        "cudaEventCreate(t-SNE attraction start)") ||
+      check_cuda(cudaEventCreate(&shard.end),
+        "cudaEventCreate(t-SNE attraction end)") ||
+      check_cuda(cudaMalloc(
         reinterpret_cast<void**>(&shard.indices), index_bytes),
-        "cudaMalloc(t-SNE KNN indices)") ||
+        "cudaMalloc(t-SNE KNN indices)")) return 1;
+  if (!uniform && (
       check_cuda(cudaMalloc(&shard.distances, distance_size),
         "cudaMalloc(t-SNE KNN distances)") ||
       check_cuda(cudaMalloc(
@@ -9892,7 +10020,7 @@ extern "C" int fastembedr_massive_tsne_multigpu_knn_upload(
         "cudaMalloc(t-SNE KNN probabilities)") ||
       check_cuda(cudaMalloc(
         reinterpret_cast<void**>(&shard.invalid), sizeof(int)),
-        "cudaMalloc(t-SNE KNN validation)")) return 1;
+        "cudaMalloc(t-SNE KNN validation)"))) return 1;
   shard.rows = rows;
   shard.first = first;
   shard.k = k;
@@ -9904,6 +10032,7 @@ extern "C" int fastembedr_massive_tsne_multigpu_knn_upload(
           indices + source, static_cast<std::size_t>(rows) *
             sizeof(int), cudaMemcpyHostToDevice, worker->stream),
           "cudaMemcpyAsync(t-SNE KNN indices)")) return 1;
+    if (uniform) continue;
     auto* destination = static_cast<char*>(shard.distances) +
       target * distance_bytes;
     const auto* origin = static_cast<const char*>(distances) +
@@ -9913,6 +10042,8 @@ extern "C" int fastembedr_massive_tsne_multigpu_knn_upload(
           cudaMemcpyHostToDevice, worker->stream),
           "cudaMemcpyAsync(t-SNE KNN distances)")) return 1;
   }
+  if (uniform) return check_cuda(cudaSetDevice(ctx->previous_device),
+    "cudaSetDevice(t-SNE uniform upload restore)");
   if (check_cuda(cudaMemsetAsync(shard.invalid, 0, sizeof(int),
         worker->stream), "cudaMemsetAsync(t-SNE KNN validation)")) return 1;
   const int blocks = (rows - 1) / 256 + 1;
@@ -9945,17 +10076,20 @@ extern "C" int fastembedr_massive_tsne_multigpu_knn_ready(
   for (int rank = 0; rank < static_cast<int>(ctx->devices.size());
        ++rank) {
     auto& shard = ctx->knn_shards[rank];
-    if (shard.invalid == nullptr ||
+    if (shard.indices == nullptr ||
         check_cuda(cudaSetDevice(ctx->devices[rank]),
           "cudaSetDevice(t-SNE KNN ready)") ||
         check_cuda(cudaStreamSynchronize(ctx->workers[rank]->stream),
           "cudaStreamSynchronize(t-SNE KNN affinity)")) return 1;
     int invalid = 0;
-    if (check_cuda(cudaMemcpy(&invalid, shard.invalid, sizeof(int),
+    if (shard.invalid &&
+        check_cuda(cudaMemcpy(&invalid, shard.invalid, sizeof(int),
           cudaMemcpyDeviceToHost),
           "cudaMemcpy(t-SNE KNN validation)")) return 1;
     if (invalid != 0) {
-      set_embedding_error("invalid multi-GPU t-SNE neighbor or distance");
+      set_embedding_error(invalid == 2 ?
+        "CUDA t-SNE requires a valid non-self neighbor in every row" :
+        "invalid multi-GPU t-SNE neighbor or distance");
       return 1;
     }
     shard.ready = true;
@@ -9984,14 +10118,19 @@ extern "C" int fastembedr_massive_tsne_multigpu_knn_attract(
   const auto blocks = static_cast<unsigned int>(
     (edges + 255u) / 256u);
   if (check_cuda(cudaSetDevice(ctx->devices[rank]),
-        "cudaSetDevice(t-SNE KNN attraction)")) return 1;
+        "cudaSetDevice(t-SNE KNN attraction)") ||
+      check_cuda(cudaEventRecord(shard.start, worker->stream),
+        "cudaEventRecord(t-SNE attraction start)")) return 1;
   opentsne_sparse_attractive_kernel
       <<<blocks, 256, 0, worker->stream>>>(
         shard.indices, shard.probabilities, worker->current,
         worker->gradient, shard.rows, shard.k, shard.offset,
-        ctx->n, shard.first, exaggeration);
+        ctx->n, shard.first, exaggeration,
+        static_cast<float>(0.5 / (static_cast<double>(ctx->n) * shard.k)));
   if (check_cuda(cudaGetLastError(),
-        "opentsne_sparse_attractive_kernel(t-SNE shard)")) return 1;
+        "opentsne_sparse_attractive_kernel(t-SNE shard)") ||
+      check_cuda(cudaEventRecord(shard.end, worker->stream),
+        "cudaEventRecord(t-SNE attraction end)")) return 1;
   return check_cuda(cudaSetDevice(ctx->previous_device),
     "cudaSetDevice(t-SNE KNN attraction restore)");
 }
@@ -10006,14 +10145,16 @@ extern "C" int fastembedr_massive_tsne_multigpu_begin(void* raw) {
         "cudaSetDevice(t-SNE FFT)") ||
       fastembedr_massive_tsne_cuda_begin(ctx->workers[0])) return 1;
   const auto padded = ctx->devices.size() * ctx->block_rows;
-  if (static_cast<std::size_t>(ctx->n) != padded &&
+  const bool overlap = ctx->workers[0]->grid_stream.get() != nullptr;
+  if (!overlap && static_cast<std::size_t>(ctx->n) != padded &&
       check_cuda(cudaMemsetAsync(ctx->workers[0]->gradient +
         static_cast<std::size_t>(ctx->dimensions) * ctx->n, 0,
         static_cast<std::size_t>(padded - ctx->n) *
           ctx->dimensions * sizeof(float),
         ctx->workers[0]->stream),
         "cudaMemsetAsync(t-SNE padded gradient)")) return 1;
-  for (std::size_t rank = 1; rank < ctx->devices.size(); ++rank) {
+  for (std::size_t rank = overlap ? 0 : 1; rank < ctx->devices.size();
+       ++rank) {
     if (check_cuda(cudaSetDevice(ctx->devices[rank]),
           "cudaSetDevice(t-SNE gradient)") ||
         check_cuda(cudaMemsetAsync(ctx->workers[rank]->gradient, 0,
@@ -10033,12 +10174,11 @@ extern "C" int fastembedr_massive_tsne_multigpu_repulsion_ms(
     return 1;
   }
   if (check_cuda(cudaSetDevice(ctx->devices[0]),
-        "cudaSetDevice(t-SNE FFT timer)")) return 1;
-  const int status = fastembedr_massive_tsne_cuda_repulsion_ms(
-    ctx->workers[0], elapsed_ms);
-  const int restored = check_cuda(cudaSetDevice(ctx->previous_device),
+        "cudaSetDevice(t-SNE FFT timer)") ||
+      fastembedr_massive_tsne_cuda_repulsion_ms(
+        ctx->workers[0], elapsed_ms)) return 1;
+  return check_cuda(cudaSetDevice(ctx->previous_device),
     "cudaSetDevice(t-SNE FFT timer restore)");
-  return status || restored;
 }
 
 extern "C" int fastembedr_massive_tsne_multigpu_cache_begin(
@@ -10137,10 +10277,10 @@ extern "C" int fastembedr_massive_tsne_multigpu_attract(
     set_embedding_error("multi-GPU t-SNE edge batch exceeds capacity");
     return 1;
   }
+  const int first = rank * ctx->block_rows;
+  const int last = first + std::min(ctx->n - first, ctx->block_rows);
   for (int i = 0; i < edges; ++i) {
-    if (heads[i] < rank * ctx->block_rows ||
-        heads[i] >= std::min(ctx->n,
-          (rank + 1) * ctx->block_rows) ||
+    if (heads[i] < first || heads[i] >= last ||
         tails[i] < 0 || tails[i] >= ctx->n) {
       set_embedding_error("multi-GPU t-SNE edge owner is inconsistent");
       return 1;
@@ -10197,6 +10337,8 @@ extern "C" int fastembedr_massive_tsne_multigpu_finish(
   }
   const auto count = static_cast<std::size_t>(ctx->block_rows) *
     ctx->dimensions;
+  // Add each row's repulsion exactly once, after this rank's attraction.
+  if (ctx->workers[0]->grid_stream.get() && tsne_grid_join(*ctx)) return 1;
   if (massive_umap_nccl_check(ncclGroupStart(),
         "ncclGroupStart(t-SNE reduce)")) return 1;
   int failed = 0;
@@ -10319,9 +10461,30 @@ extern "C" int fastembedr_massive_tsne_multigpu_finish(
           "cudaSetDevice(t-SNE barrier)") ||
         check_cuda(cudaStreamSynchronize(ctx->workers[rank]->stream),
           "cudaStreamSynchronize(t-SNE barrier)")) return 1;
+    auto& shard = ctx->knn_shards[rank];
+    if (shard.ready) {
+      float milliseconds = 0.0f;
+      if (check_cuda(cudaEventElapsedTime(&milliseconds,
+            shard.start, shard.end),
+            "cudaEventElapsedTime(t-SNE attraction)")) return 1;
+      shard.attraction_seconds += milliseconds / 1000.0;
+    }
   }
   return check_cuda(cudaSetDevice(ctx->previous_device),
     "cudaSetDevice(t-SNE restore)");
+}
+
+extern "C" int fastembedr_massive_tsne_multigpu_attraction_seconds(
+    void* raw, int count, double* seconds) {
+  const auto* ctx = static_cast<const MassiveTsneMultiCudaContext*>(raw);
+  if (!ctx || !seconds || ctx->dimensions != 2 ||
+      count != static_cast<int>(ctx->knn_shards.size())) {
+    set_embedding_error("invalid multi-GPU t-SNE attraction timers");
+    return 1;
+  }
+  for (int rank = 0; rank < count; ++rank)
+    seconds[rank] = ctx->knn_shards[rank].attraction_seconds;
+  return 0;
 }
 
 extern "C" int fastembedr_massive_tsne_multigpu_gather_state(
@@ -10406,7 +10569,8 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
                                                        unsigned int seed,
                                                        int index_offset,
                                                        float* out,
-                                                       cudaMemcpyKind input_copy_kind) {
+                                            cudaMemcpyKind input_copy_kind,
+                                            bool uniform = false) {
   embedding_last_error.clear();
   last_tsne_cuda_graph_capture = false;
   last_tsne_affinity_seconds =
@@ -10422,12 +10586,16 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
     return 1;
   }
   if (n < 2 || k < 1 || k > 256 ||
+      (uniform && (input_copy_kind != cudaMemcpyHostToDevice ||
+                   n_components != 2 || perplexity != k)) ||
       (n_components != 2 && n_components != 3) ||
       ((!has_init && (pca_init_double != nullptr ||
                       pca_init_float != nullptr ||
                       pca_init_device_row_major != nullptr)) &&
        pca_init_p < n_components) ||
-      perplexity <= 0.0f || early_exaggeration_iter < 0 || n_iter < 0 ||
+      !std::isfinite(perplexity) || perplexity <= 0.0f ||
+      early_exaggeration_iter < 0 || n_iter < 0 ||
+      early_exaggeration_iter > INT_MAX - n_iter ||
       early_exaggeration_iter + n_iter < 1 ||
       early_exaggeration <= 0.0f || exaggeration <= 0.0f ||
       (!learning_rate_auto && learning_rate <= 0.0f) ||
@@ -10456,7 +10624,7 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
   const std::size_t embed_items = static_cast<std::size_t>(n) * 2u;
   const std::size_t embed_bytes = embed_items * sizeof(float);
   const int threads = 256;
-  const int point_blocks = (n + threads - 1) / threads;
+  const int point_blocks = (n - 1) / threads + 1;
   const auto edge_blocks = static_cast<unsigned int>(
     (input_items + threads - 1u) / threads);
   const int fft_blocks = (fft_total + threads - 1) / threads;
@@ -10466,7 +10634,7 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
   );
   const std::size_t complex_items = static_cast<std::size_t>(fft_total);
   const std::size_t required_bytes =
-    input_items * sizeof(float) +
+    (uniform ? 0u : input_items * sizeof(float)) +
     embed_items * 4u * sizeof(float) +
     complex_items * 9u * sizeof(cufftComplex) +
     partial_items * sizeof(double) +
@@ -10523,7 +10691,8 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
     cufft_work_bytes +
     pca_score_bytes +
     pca_tsvd_workspace_bytes +
-    (input_on_device ? 0u : input_items * (sizeof(int) + sizeof(DistanceT))) +
+    (input_on_device ? 0u : input_items *
+      (sizeof(int) + (uniform ? 0u : sizeof(DistanceT)))) +
     32u * 256u;
   CudaWorkspace workspace;
   if (check_embedding_memory_available(workspace_bytes, "CUDA openTSNE FFT-grid allocation preflight")) return 1;
@@ -10545,8 +10714,9 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
     d_distances = distances;
   } else {
     int* d_indices_owned = workspace.alloc<int>(input_items, "opentsne indices");
-    DistanceT* d_distances_owned = workspace.alloc<DistanceT>(input_items, "opentsne distances");
-    if (d_indices_owned == nullptr || d_distances_owned == nullptr) {
+    DistanceT* d_distances_owned = uniform ? nullptr :
+      workspace.alloc<DistanceT>(input_items, "opentsne distances");
+    if (!d_indices_owned || (!uniform && !d_distances_owned)) {
       cleanup();
       return 1;
     }
@@ -10554,13 +10724,15 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
     d_distances = d_distances_owned;
     if (check_cuda(cudaMemcpy(d_indices_owned, indices, input_items * sizeof(int), cudaMemcpyHostToDevice),
                    "cudaMemcpy(opentsne indices H2D)") ||
-        check_cuda(cudaMemcpy(d_distances_owned, distances, input_items * sizeof(DistanceT), cudaMemcpyHostToDevice),
-                   "cudaMemcpy(opentsne distances H2D)")) {
+        (!uniform && check_cuda(cudaMemcpy(d_distances_owned, distances,
+          input_items * sizeof(DistanceT), cudaMemcpyHostToDevice),
+          "cudaMemcpy(opentsne distances H2D)"))) {
       cleanup();
       return 1;
     }
   }
-  d_probabilities = workspace.alloc<float>(input_items, "opentsne probabilities");
+  if (!uniform) d_probabilities =
+    workspace.alloc<float>(input_items, "opentsne probabilities");
   d_current = workspace.alloc<float>(embed_items, "opentsne current");
   d_grad = workspace.alloc<float>(embed_items, "opentsne gradient");
   d_gains = workspace.alloc<float>(embed_items, "opentsne gains");
@@ -10579,7 +10751,7 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
   }
   d_partial = workspace.alloc<double>(partial_items, "opentsne partial");
   d_stats = workspace.alloc<double>(4u, "opentsne stats");
-  if (d_probabilities == nullptr || d_current == nullptr || d_grad == nullptr ||
+  if ((!uniform && !d_probabilities) || !d_current || !d_grad ||
       d_gains == nullptr || d_update == nullptr ||
       d_fft_slab == nullptr || d_mass == nullptr || d_mass_x == nullptr || d_mass_y == nullptr ||
       d_kernel_q == nullptr || d_kernel_q2 == nullptr || d_q == nullptr ||
@@ -10646,22 +10818,30 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
     cleanup();
     return 1;
   }
-  fill_float_kernel<<<(static_cast<int>(embed_items) + threads - 1) / threads, threads>>>(
-    d_gains, static_cast<int>(embed_items), 1.0f
-  );
+  fill_float_kernel<<<(embed_items - 1u) / threads + 1u, threads>>>(
+    d_gains, embed_items, 1.0f);
   if (check_cuda(cudaGetLastError(), "fill_float_kernel(opentsne gains) launch")) {
     cleanup();
     return 1;
   }
 
-  opentsne_affinity_sparse_kernel<DistanceT>
-      <<<point_blocks, threads>>>(
-    d_indices, d_distances, d_probabilities, n, k, index_offset,
-    perplexity, n, 0, nullptr
-  );
-  if (check_cuda(cudaGetLastError(), "opentsne_affinity_sparse_kernel launch")) {
-    cleanup();
-    return 1;
+  // Initialization is finished. Reuse the statistics buffer until the
+  // first FFT bounds reduction overwrites it, before graph capture.
+  auto* d_invalid = reinterpret_cast<int*>(d_stats);
+  if (!uniform) {
+    if (check_cuda(cudaMemset(d_invalid, 0, sizeof(int)),
+          "cudaMemset(t-SNE affinity validation)")) {
+      cleanup();
+      return 1;
+    }
+    opentsne_affinity_sparse_kernel<DistanceT><<<point_blocks, threads>>>(
+      d_indices, d_distances, d_probabilities, n, k, index_offset,
+      perplexity, n, 0, d_invalid);
+    if (check_cuda(cudaGetLastError(),
+          "opentsne_affinity_sparse_kernel launch")) {
+      cleanup();
+      return 1;
+    }
   }
 
   if (check_cuda(
@@ -10671,6 +10851,21 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
     cleanup();
     return 1;
   }
+  int invalid = 0;
+  if (!uniform && check_cuda(cudaMemcpy(&invalid, d_invalid, sizeof(int),
+        cudaMemcpyDeviceToHost), "cudaMemcpy(t-SNE affinity validation)")) {
+    cleanup();
+    return 1;
+  }
+  if (invalid != 0) {
+    set_embedding_error(invalid == 2 ?
+      "CUDA t-SNE requires a valid non-self neighbor in every row" :
+      "invalid CUDA t-SNE neighbor or distance");
+    cleanup();
+    return 1;
+  }
+  const float uniform_weight = uniform ?
+    static_cast<float>(0.5 / (static_cast<double>(n) * k)) : 0.0f;
   const auto affinity_finished = std::chrono::steady_clock::now();
 
   const int total_iter = early_exaggeration_iter + n_iter;
@@ -10688,7 +10883,7 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
     if (repulsion.repulsion(check_launches)) return 1;
     opentsne_sparse_attractive_kernel<<<edge_blocks, threads, 0, stream>>>(
       d_indices, d_probabilities, d_current, d_grad, n, k,
-      index_offset, n, 0, current_exaggeration
+      index_offset, n, 0, current_exaggeration, uniform_weight
     );
     if (check_launches &&
         check_cuda(cudaGetLastError(), "opentsne_sparse_attractive_kernel launch")) {
@@ -10878,13 +11073,15 @@ extern "C" int fastembedr_cuda_opentsne_fft_from_knn(const int* indices,
                                                        float max_step_norm,
                                                        unsigned int seed,
                                                        int index_offset,
-                                                       float* out) {
+                                                       float* out,
+                                                       bool uniform) {
   return fastembedr_cuda_opentsne_fft_from_knn_impl<double>(
     indices, distances, init, has_init, nullptr, nullptr, nullptr,
     0, n, k, n_components, perplexity,
     early_exaggeration_iter, n_iter, early_exaggeration, exaggeration,
     learning_rate, learning_rate_auto, initial_momentum, final_momentum,
-    min_gain, max_step_norm, seed, index_offset, out, cudaMemcpyHostToDevice
+    min_gain, max_step_norm, seed, index_offset, out,
+    cudaMemcpyHostToDevice, uniform
   );
 }
 
@@ -10908,13 +11105,15 @@ extern "C" int fastembedr_cuda_opentsne_fft_from_knn_float(const int* indices,
                                                             float max_step_norm,
                                                             unsigned int seed,
                                                             int index_offset,
-                                                            float* out) {
+                                                            float* out,
+                                                            bool uniform) {
   return fastembedr_cuda_opentsne_fft_from_knn_impl<float>(
     indices, distances, init, has_init, nullptr, nullptr, nullptr,
     0, n, k, n_components, perplexity,
     early_exaggeration_iter, n_iter, early_exaggeration, exaggeration,
     learning_rate, learning_rate_auto, initial_momentum, final_momentum,
-    min_gain, max_step_norm, seed, index_offset, out, cudaMemcpyHostToDevice
+    min_gain, max_step_norm, seed, index_offset, out,
+    cudaMemcpyHostToDevice, uniform
   );
 }
 

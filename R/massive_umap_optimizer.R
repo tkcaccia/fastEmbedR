@@ -446,8 +446,9 @@ massive_umap_cuda_result <- function(result, plan, built,
         built$owner_wall_seconds <= 0)) stop(
         "Coordinated CUDA UMAP lacks owner wall time.",
         call. = FALSE)
-    result$resources$per_device_edge_visits <-
-        built$per_device_edge_visits
+    result$resources$per_device_edge_visits <- built$per_device_edge_visits
+    result$resources$device_phase_seconds <-
+        umap_device_phases(built, built$devices)
     result$resources$per_device_row_visits <-
         built$per_device_row_visits
     result$resources$owner_wall_seconds <- built$owner_wall_seconds

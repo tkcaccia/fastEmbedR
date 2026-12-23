@@ -15,7 +15,7 @@
 #'   standard UMAP fuzzy graph weights. `"binary"` uses a symmetric
 #'   unit-weight sensitivity graph.
 #' @param devices Optional distinct CUDA device indices for one
-#'   resident coordinated fit. Its KNN graph is built in host RAM.
+#'   resident coordinated fit. The result records the graph builder.
 #' @return A numeric matrix with `nrow(indices)` rows and `n_components`
 #'   columns.
 #' @details The public API intentionally keeps only the inputs that matter. The
@@ -104,7 +104,9 @@ fast_knn_umap_core <- function(
         n_epochs, graph_mode, devices))
     if (resolve_embedding_backend(backend) == "cuda" &&
             (umap_cuda_wide_needed(indices, distances) ||
-            resident_umap_build_cuda(indices, n_components, graph_mode))) {
+            isTRUE(getOption("fastEmbedR.cuda_wide_csr_build")) &&
+            resident_umap_build_cuda(indices, n_components,
+                graph_mode, distances, NULL))) {
         if (!isTRUE(massive_nccl_available_cpp())) stop(
             "Wide resident CUDA UMAP requires NCCL.",
             call. = FALSE)
@@ -140,12 +142,33 @@ fast_knn_umap_core <- function(
     dispatch_host_umap_core(indices, distances, settings)
 }
 
-resident_umap_build_cuda <- function(indices, dimensions, graph_mode) {
-    isTRUE(getOption("fastEmbedR.cuda_wide_csr_build")) &&
-        dimensions == 2L && match.arg(graph_mode, c("fuzzy", "binary")) ==
-        "fuzzy" && !fastembedr_is_gpu_knn(indices) &&
-        !inherits(indices, c("fastEmbedR_umap_prepared",
-            "fastEmbedR_umap_initialization"))
+resident_umap_build_cuda <- function(indices, dimensions, graph_mode,
+        distances, devices) {
+    mode <- match.arg(graph_mode, c("fuzzy", "binary"))
+    if (dimensions != 2L || mode != "fuzzy" || fastembedr_is_gpu_knn(indices) ||
+        inherits(indices, c("fastEmbedR_umap_prepared",
+            "fastEmbedR_umap_initialization"))) return(FALSE)
+    forced <- getOption("fastEmbedR.cuda_wide_csr_build")
+    if (!is.null(forced)) return(isTRUE(forced))
+    if (is.list(indices) && is.null(distances)) {
+        distances <- indices$distances
+        indices <- indices$indices
+    }
+    if (!is_float32_matrix(distances) || !is.matrix(indices)) return(FALSE)
+    n <- as.double(nrow(indices))
+    k <- ncol(indices)
+    cards <- length(devices)
+    if (cards < 1L || n < cards || k < 1L) return(FALSE)
+    block <- ceiling(n / cards)
+    if ((cards - 1) * block >= n) return(FALSE)
+    # A skewed shard can receive every incoming edge. Bound the final
+    # graph and the larger of the optimizer and tiled build workspaces.
+    budget <- fastembedr_memory_option()
+    memory <- min(massive_auto_cuda_free(devices, n),
+        fastembedr_device_memory_limit(budget))
+    required <- 8 * (block + n) * k + 16 * (1 + block) +
+        max(32 * block * cards, 512 * 2^20)
+    isTRUE(required <= 0.85 * memory)
 }
 
 umap_cuda_wide_needed <- function(indices, distances) {
@@ -198,7 +221,7 @@ resident_umap_prepared <- function(indices, distances, backend,
 
 fit_resident_umap <- function(prepared, cfg, n_components, seed, devices) {
     graph <- prepared$graph
-    retain <- isTRUE(getOption("fastEmbedR.cuda_wide_csr_reuse")) &&
+    retain <- isTRUE(getOption("fastEmbedR.cuda_wide_csr_reuse", TRUE)) &&
         n_components == 2L && is.null(prepared$initialization) &&
         identical(graph$offset_dtype, "uint64") &&
         is_float32_matrix(graph$weights)
@@ -240,7 +263,8 @@ run_resident_umap_multigpu <- function(indices, distances,
     if (!n_components %in% c(2L, 3L)) stop(
         "Resident multi-GPU UMAP supports 2D or 3D.",
         call. = FALSE)
-    if (resident_umap_build_cuda(indices, n_components, graph_mode)) {
+    if (resident_umap_build_cuda(indices, n_components, graph_mode,
+            distances, devices)) {
         return(fit_cuda_umap_from_neighbors(indices, distances, seed,
             n_threads, n_epochs, devices))
     }
@@ -263,7 +287,17 @@ run_resident_umap_multigpu <- function(indices, distances,
     finalize_prepared_umap(out$Y, graph, init, cfg)
 }
 
+umap_device_phases <- function(out, devices) {
+    phases <- out$device_phase_seconds
+    if (is.null(phases)) return(NULL)
+    dimnames(phases) <- list(c("edges_and_staging", "reduce_scatter",
+        "owner_update", "all_gather"), as.character(devices))
+    phases
+}
+
 record_resident_umap_fit <- function(cfg, out, devices, from_gpu) {
+    cfg$device_phase_seconds <- umap_device_phases(out, devices)
+    cfg$sgd_loop <- "coordinated_fixed_point_deltas"
     cfg$optimization_elapsed_sec <- out$optimization_elapsed_sec
     cfg$optimizer <- out$optimizer
     cfg$gpu_devices <- out$gpu_devices
@@ -434,6 +468,11 @@ fast_knn_umap_cuda_gpu_core <- function(
 NULL
 
 prepared_umap_auto_policy <- function(knn, cfg) {
+    if (is_float32_matrix(knn$distances)) {
+        return(list(
+            error = "float32 KNN auto-policy uses default parameters"
+        ))
+    }
     distances <- if (knn$col_start != 0L ||
         knn$n_neighbors != ncol(knn$distances)) {
         materialize_knn_range(
@@ -444,11 +483,6 @@ prepared_umap_auto_policy <- function(knn, cfg) {
         )$distances
     } else {
         knn$distances
-    }
-    if (is_float32_matrix(distances)) {
-        return(list(
-            error = "float32 KNN auto-policy uses default parameters"
-        ))
     }
     attempt <- capture_error(umap_auto_parameters_cpp(
         distances,
@@ -549,41 +583,52 @@ prepare_umap_configuration <- function(knn, backend, n.cores, graph_mode) {
 }
 
 fit_cuda_umap_from_neighbors <- function(indices, distances, seed,
-        n_threads, n_epochs, devices) {
+        n_threads, n_epochs, devices, initial = NULL) {
     knn <- coerce_knn_input(indices, distances)
     if (!is_float32_matrix(knn$distances)) stop(
         "CUDA wide fuzzy graph construction requires float32 KNN.",
-        call. = FALSE)
-    staged_bytes <- 12 * as.double(nrow(knn$indices)) * knn$n_neighbors
-    host_limit <- min(massive_available_ram_bytes(),
-        massive_memory_bytes(fastembedr_memory_option()))
-    if (!is.finite(host_limit) || staged_bytes > 0.9 * host_limit) stop(
-        "Host-staged CUDA fuzzy graph exceeds the RAM budget.",
         call. = FALSE)
     devices <- massive_validate_devices(devices, "cuda", nrow(knn$indices))
     cfg <- prepare_umap_configuration(knn, "cuda", n_threads, "fuzzy")
     cfg <- configure_prepared_umap(list(config = cfg), "cuda", 2L,
         n_threads, n_epochs)
+    fit_resident_cuda_neighbors(knn, cfg, seed, devices, initial)
+}
+
+fit_resident_cuda_neighbors <- function(knn, cfg, seed, devices, initial) {
+    host_limit <- 0.9 * massive_auto_memory_limit(fastembedr_memory_option())
+    supplied <- !is.null(initial)
+    if (supplied) {
+        initial <- validate_reusable_umap_init(initial, nrow(knn$indices), 2L)
+        if (is_float32_matrix(initial)) initial <- float::dbl(initial)
+    }
     out <- umap_cuda_optimize_csr_multigpu_cpp(
-        NULL, knn$indices, knn$distances, NULL,
+        NULL, knn$indices, knn$distances, initial,
         as.integer(cfg$n_epochs), as.integer(cfg$negative_sample_rate),
         cfg$learning_rate, cfg$min_dist, cfg$repulsion_strength,
         as.integer(seed), devices,
-        diffusion_iterations = as.integer(cfg$spectral_n_iter),
+        diffusion_iterations = if (supplied) 0L else as.integer(
+            cfg$spectral_n_iter),
         diffusion_scale = cfg$init_scale,
         device_limit = fastembedr_device_memory_limit(
             fastembedr_memory_option()),
-        knn_col_start = knn$col_start, knn_width = knn$n_neighbors)
+        knn_col_start = knn$col_start, knn_width = knn$n_neighbors,
+        host_limit = host_limit)
     cfg$graph_build <- out$graph_build
-    cfg$graph_prep_backend <- cfg$graph_storage <- "cuda_fuzzy_csr_host_staged"
+    cfg$graph_prep_backend <- cfg$graph_storage <-
+        switch(out$graph_build$routing,
+            cuda_local = "cuda_fuzzy_csr_device_local",
+            cuda_exchange = "cuda_fuzzy_csr_device_exchange",
+            host_tiles = "cuda_fuzzy_csr_host_staged",
+            stop("Invalid CUDA graph route.", call. = FALSE))
     cfg$graph_nnz <- out$graph_build$edges
     cfg$graph_max_weight <- out$graph_build$max_weight
     cfg$graph_offset_dtype <- cfg$csr_offset_dtype <- "uint64"
     cfg$prepared_reuse_hit <- FALSE
     cfg$initialization_elapsed_sec <- out$initialization_elapsed_sec
     cfg <- record_resident_umap_fit(cfg, out, devices, FALSE)
-    init <- list(reused = FALSE, backend = "cuda_wide_csr_diffusion",
-        resources = out$initialization_resources)
+    init <- list(reused = supplied, resources = out$initialization_resources,
+        backend = if (supplied) "external" else "cuda_wide_csr_diffusion")
     finalize_prepared_umap(out$Y, list(offset_dtype = "uint64"), init, cfg,
         return_float32 = TRUE)
 }
@@ -1915,6 +1960,17 @@ spectral_knn_init <- function(
 #' also support three. This API is
 #' intended for fixed-boundary comparisons and repeated seeds, not arbitrary
 #' UMAP hyperparameter sweeps.
+#'
+#' For a resident 2D fuzzy fit from host KNN matrices with float32
+#' distances and explicit CUDA devices, the coordinated NCCL route
+#' builds the graph on CUDA when the graph and workspace fit.
+#' Each GPU solves one block of rows.
+#' When memory permits, GPUs exchange reverse edges and retain forward
+#' edges until the graph is assembled. Otherwise the implementation stages
+#' incoming edges in host RAM. Both routes retain the fuzzy graph across
+#' initialization and optimization. Inspect `graph_build$routing` in the
+#' resolved configuration for the route used. CUDA transfers between
+#' devices may use host memory when peer access is unavailable.
 #' @return An embedding matrix with `nrow(indices)` rows and `n_components`
 #'   columns. Float32 KNN input returns a `float::float32` layout; ordinary R
 #'   input returns a numeric matrix. Resolved settings are stored in

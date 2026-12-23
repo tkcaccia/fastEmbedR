@@ -31,6 +31,7 @@ struct WideDiffusionShard {
   explicit WideDiffusionShard(int id) : device(id) {}
   ~WideDiffusionShard() {
     cudaSetDevice(device);
+    if (retained_comm) ncclCommDestroy(retained_comm);
     if (retained_layout) cudaFree(retained_layout);
   }
   CudaWorkspace graph{false};
@@ -42,6 +43,7 @@ struct WideDiffusionShard {
   std::uint64_t* offsets = nullptr;
   int* neighbors = nullptr;
   float* weights = nullptr;
+  ncclComm_t retained_comm = nullptr;
   float* retained_layout = nullptr;
   std::size_t layout_items = 0;
   float* current = nullptr;
@@ -82,6 +84,22 @@ float** wide_layout_slot(void* retained, int rank, int device,
   }
   set_embedding_error("wide UMAP layout does not match optimizer ownership");
   return nullptr;
+}
+
+// Layout slots have already verified device identity and rank order.
+// Transfer every communicator together, after all optimizer allocations.
+int wide_take_comms(void* retained, std::vector<ncclComm_t>& destination) {
+  auto& graph = *static_cast<WideDeviceGraph*>(retained);
+  if (graph.size() != destination.size() ||
+      std::any_of(graph.begin(), graph.end(), [](const auto& shard) {
+        return !shard->retained_comm;
+      })) {
+    set_embedding_error("wide UMAP communicator ownership is incomplete");
+    return 1;
+  }
+  for (std::size_t rank = 0; rank < graph.size(); ++rank)
+    std::swap(destination[rank], graph[rank]->retained_comm);
+  return 0;
 }
 
 std::size_t wide_graph_bytes(int rows, std::uint64_t edges) {
@@ -175,18 +193,77 @@ __global__ void finalize_wide_layout_scale(const double* partial,
   if (axis == 0) stats[3] = 0;
 }
 
-int scale_wide_layout(WideDiffusionShard& shard, int n, int stat_blocks,
-    int threads, double target) {
+// Reduction and gather use the same per-device default streams as the
+// kernels. The final owner excludes padded rows from all five statistics.
+enum class WideCollect { moments, layout };
+
+int wide_exchange(const WideDeviceGraph& shards,
+    const WideDiffusionComms& comms, WideCollect kind, std::size_t count) {
+  if (shards.size() == 1) return 0;
+  // Check all devices before opening a group. A failed device switch must
+  // never leave a subset of ranks trying to enter the collective.
+  for (const auto& shard : shards) {
+    if (check_cuda(cudaSetDevice(shard->device), "wide CSR exchange"))
+      return 1;
+  }
+  if (massive_umap_nccl_check(ncclGroupStart(), "wide CSR group")) return 1;
+  int status = 0;
+  for (std::size_t rank = 0; rank < shards.size(); ++rank) {
+    const auto& shard = *shards[rank];
+    const auto comm = comms.values[rank];
+    if (kind == WideCollect::moments) {
+      status |= massive_umap_nccl_check(ncclAllReduce(
+        shard.partial, shard.partial, count, ncclDouble, ncclSum, comm,
+        nullptr), "wide CSR moments");
+    } else {
+      status |= massive_umap_nccl_check(ncclAllGather(
+        shard.current + rank * count, shard.current, count, ncclFloat,
+        comm, nullptr), "wide CSR normalized layout");
+    }
+  }
+  status |= massive_umap_nccl_check(ncclGroupEnd(), "wide CSR group end");
+  return status;
+}
+
+float* wide_local_layout(const WideDiffusionShard& shard) {
+  return shard.current + static_cast<std::size_t>(shard.first) * 2;
+}
+
+// Reducing matching block totals needs <= 40 KiB per rank. Dividing by
+// global n only after the reduction preserves global orthonormalization.
+int normalize_wide_owned(const WideDeviceGraph& shards,
+    const WideDiffusionComms& comms, int n, int stat_blocks, int threads,
+    std::size_t send_count, double target = 0.0) {
   const auto shared = static_cast<std::size_t>(threads) * 5 * sizeof(double);
-  reduce_init_stats_kernel<<<stat_blocks, threads, shared>>>(
-    shard.current, shard.partial, n);
-  if (check_cuda(cudaGetLastError(), "wide UMAP scale reduction")) return 1;
-  finalize_wide_layout_scale<<<1, 2>>>(shard.partial, shard.stats,
-    stat_blocks, n, target);
-  if (check_cuda(cudaGetLastError(), "wide UMAP scale statistics")) return 1;
-  normalize_init_kernel<<<(n - 1) / threads + 1, threads>>>(
-    shard.current, shard.stats, n);
-  return check_cuda(cudaGetLastError(), "wide UMAP layout scale");
+  for (const auto& owner : shards) {
+    auto& shard = *owner;
+    if (check_cuda(cudaSetDevice(shard.device), "wide CSR moments")) return 1;
+    reduce_init_stats_kernel<<<stat_blocks, threads, shared>>>(
+      wide_local_layout(shard), shard.partial, shard.rows);
+    if (check_cuda(cudaGetLastError(), "wide CSR local moments")) return 1;
+  }
+  if (wide_exchange(shards, comms, WideCollect::moments, 5 * stat_blocks))
+    return 1;
+  for (const auto& owner : shards) {
+    auto& shard = *owner;
+    if (check_cuda(cudaSetDevice(shard.device), "wide CSR normalize"))
+      return 1;
+    if (target > 0) {
+      finalize_wide_layout_scale<<<1, 2>>>(shard.partial, shard.stats,
+        stat_blocks, n, target);
+    } else {
+      finalize_init_stats_kernel<<<1, threads, shared>>>(
+        shard.partial, shard.stats, stat_blocks, n);
+    }
+    if (check_cuda(cudaGetLastError(), "wide CSR global statistics")) return 1;
+    normalize_init_kernel<<<(shard.rows - 1) / threads + 1, threads>>>(
+      wide_local_layout(shard), shard.stats, shard.rows);
+    if (check_cuda(cudaGetLastError(), "wide CSR block normalization"))
+      return 1;
+  }
+  // The final target scaling consumes local values before gathering.
+  return send_count ?
+    wide_exchange(shards, comms, WideCollect::layout, send_count) : 0;
 }
 
 }  // namespace
@@ -219,8 +296,9 @@ extern "C" int fastembedr_cuda_umap_wide_init(
   }
   const auto send_count = static_cast<std::size_t>(block) * 2;
   const auto items = send_count * cards;
-  const int blocks = (n - 1) / threads + 1;
-  const int stat_blocks = std::min(blocks, 1024);
+  const int stat_blocks = std::min((block - 1) / threads + 1, 1024);
+  const bool rescale = retain_layout && std::isfinite(layout_scale) &&
+    layout_scale > 0;
   const auto started = DiffusionClock::now();
   WideDiffusionDevice restore;
   if (check_cuda(cudaGetDevice(&restore.previous),
@@ -280,11 +358,12 @@ extern "C" int fastembedr_cuda_umap_wide_init(
   for (const auto& shard : shards) {
     if (check_cuda(cudaSetDevice(shard->device),
         "wide CSR initial layout device")) return 1;
-    random_init_kernel<<<blocks, threads>>>(shard->current, n, seed);
-    if (check_cuda(cudaGetLastError(), "wide CSR random layout") ||
-        normalize_device_init(shard->current, shard->partial, shard->stats,
-          n, stat_blocks, threads)) return 1;
+    random_init_kernel<<<(shard->rows - 1) / threads + 1, threads>>>(
+      wide_local_layout(*shard), shard->rows, seed, shard->first);
+    if (check_cuda(cudaGetLastError(), "wide CSR random layout")) return 1;
   }
+  if (normalize_wide_owned(shards, comms, n, stat_blocks, threads,
+        send_count)) return 1;
   for (int iteration = 0; iteration < iterations; ++iteration) {
     for (const auto& shard : shards) {
       if (check_cuda(cudaSetDevice(shard->device),
@@ -293,30 +372,11 @@ extern "C" int fastembedr_cuda_umap_wide_init(
         shard->first, shard->rows, shard->offsets, shard->neighbors,
         shard->weights, shard->current, shard->next);
       if (check_cuda(cudaGetLastError(), "wide CSR diffusion rows")) return 1;
-    }
-    if (cards > 1) {
-      if (massive_umap_nccl_check(ncclGroupStart(),
-          "wide CSR gather group")) return 1;
-      int status = 0;
-      for (int rank = 0; rank < cards; ++rank) {
-        const auto& shard = shards[rank];
-        status |= check_cuda(cudaSetDevice(shard->device),
-          "wide CSR gather device");
-        status |= massive_umap_nccl_check(ncclAllGather(
-          shard->next + rank * send_count, shard->next, send_count,
-          ncclFloat, comms.values[rank], nullptr), "wide CSR all-gather");
-      }
-      status |= massive_umap_nccl_check(ncclGroupEnd(),
-        "wide CSR gather group end");
-      if (status) return 1;
-    }
-    for (const auto& shard : shards) {
-      if (check_cuda(cudaSetDevice(shard->device),
-          "wide CSR normalization device") ||
-          normalize_device_init(shard->next, shard->partial, shard->stats,
-            n, stat_blocks, threads)) return 1;
       std::swap(shard->current, shard->next);
     }
+    const bool scale_next = rescale && iteration + 1 == iterations;
+    if (normalize_wide_owned(shards, comms, n, stat_blocks, threads,
+          scale_next ? 0 : send_count)) return 1;
   }
   for (const auto& shard : shards) {
     if (check_cuda(cudaSetDevice(shard->device), "wide CSR sync device") ||
@@ -327,14 +387,9 @@ extern "C" int fastembedr_cuda_umap_wide_init(
   clocks[1] = diffusion_seconds(iteration_start);
   const auto export_start = DiffusionClock::now();
   if (retain_layout) {
-    if (std::isfinite(layout_scale) && layout_scale > 0) {
-      for (const auto& shard : shards) {
-        if (check_cuda(cudaSetDevice(shard->device),
-            "wide UMAP scale device") ||
-            scale_wide_layout(*shard, n, stat_blocks, threads, layout_scale)) {
-          return 1;
-        }
-      }
+    if (rescale) {
+      if (normalize_wide_owned(shards, comms, n, stat_blocks, threads,
+            send_count, layout_scale)) return 1;
       for (const auto& shard : shards) {
         if (check_cuda(cudaSetDevice(shard->device),
             "wide UMAP scale device") ||
@@ -357,6 +412,10 @@ extern "C" int fastembedr_cuda_umap_wide_init(
       if (check_cuda(cudaSetDevice(shard->device),
           "wide CSR release diffusion device") ||
           shard->scratch.init(0, "release diffusion workspace")) return 1;
+    }
+    if (retain_layout && cards > 1) {
+      for (int rank = 0; rank < cards; ++rank)
+        std::swap(shards[rank]->retained_comm, comms.values[rank]);
     }
     if (!existing) *retained = new WideDeviceGraph(std::move(uploaded));
   }

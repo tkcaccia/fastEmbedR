@@ -1,3 +1,4 @@
+#include "umap_fuzzy_union.h"
 #include <Rcpp.h>
 
 #include <algorithm>
@@ -51,6 +52,7 @@
 #include "massive_umap_sampling.h"
 #include "csr_edge_tiles.h"
 #include "massive_tsne_cuda.h"
+#include "tsne_cuda_input.h"
 #ifdef FASTEMBEDR_HAS_PACKED_TSNE
 #include "tsne_packed/pair_fit_native.hpp"
 #include "tsne_packed/pair_initializer.hpp"
@@ -123,21 +125,34 @@ double resident_pca_number(int bits) {
 
 template <class Source>
 Rcpp::NumericVector resident_pca_means(const Source* values, int rows,
-    int columns, bool centered) {
+    int columns, bool centered, int workers) {
   Rcpp::NumericVector means(columns);
-  for (int column = 0; column < columns; ++column) {
-    double total = 0.0;
-    for (int row = 0; row < rows; ++row) {
-      const double value = resident_pca_number(values[
-        row + static_cast<std::size_t>(column) * rows]);
-      if (!std::isfinite(value) ||
-          !std::isfinite(static_cast<float>(value))) {
-        Rcpp::stop("Resident CUDA PCA needs finite float32 input.");
+  double* output = REAL(means);
+  // Each column keeps its original FP64 summation order across GPU counts.
+  // Only raw pointers enter the workers. All R API calls stay on this thread.
+  workers = std::min(workers, columns);
+  auto scan = [=](int worker) {
+    for (int col = worker; col < columns; col += workers) {
+      const auto* column = values + static_cast<std::size_t>(col) * rows;
+      double total = 0.0;
+      for (int row = 0; row < rows; ++row) {
+        const double value = resident_pca_number(column[row]);
+        if (!std::isfinite(value) ||
+            !std::isfinite(static_cast<float>(value))) {
+          throw std::runtime_error(
+            "Resident CUDA PCA needs finite float32 input.");
+        }
+        total += value;
       }
-      total += value;
+      output[col] = centered ? total / rows : 0.0;
     }
-    means[column] = centered ? total / rows : 0.0;
+  };
+  std::vector<std::future<void>> tasks;
+  for (int i = 1; i < workers; ++i) {
+    tasks.emplace_back(std::async(std::launch::async, scan, i));
   }
+  scan(0);
+  for (auto& task : tasks) task.get();
   return means;
 }
 
@@ -175,50 +190,51 @@ void resident_pca_worker(const Source* input, int rows, int columns,
     using Context = std::unique_ptr<void, decltype(
       &fastembedr_massive_pca_cuda_destroy)>;
     Context context(fastembedr_massive_pca_cuda_create(batch,
-      columns, rank, center, scale, loadings),
+      columns, rank, center, scale, loadings, true),
       fastembedr_massive_pca_cuda_destroy);
     if (!context) {
       throw std::runtime_error(fastembedr_massive_pca_cuda_error());
     }
     std::vector<float> block(static_cast<std::size_t>(batch) * columns);
-    std::vector<float> result(rank == 0 ?
-      static_cast<std::size_t>(columns) * columns :
-      static_cast<std::size_t>(batch) * rank);
-    if (rank == 0) shard->cross.assign(result.size(), 0.0);
-    for (int first = shard->first; first < shard->last; first += batch) {
+    std::vector<float> result(static_cast<std::size_t>(batch) * rank);
+    if (rank == 0) {
+      shard->cross.resize(static_cast<std::size_t>(columns) * columns);
+    }
+    for (int first = shard->first; first < shard->last; ) {
       const int count = std::min(batch, shard->last - first);
-      for (int row = 0; row < count; ++row) {
-        for (int col = 0; col < columns; ++col) {
-          const float value = static_cast<float>(resident_pca_number(
-            input[first + row + static_cast<std::size_t>(col) * rows]));
-          if (rank != 0 && !std::isfinite(value)) {
-            throw std::runtime_error("PCA projection needs finite input.");
-          }
-          block[static_cast<std::size_t>(row) * columns + col] = value;
+      // Preserve R column order, including the shorter final batch.
+      for (int col = 0; col < columns; ++col) {
+        const auto* source = input + static_cast<std::size_t>(col) *
+          rows + first;
+        auto* dest = block.data() + static_cast<std::size_t>(col) * count;
+        if constexpr (std::is_same_v<Source, int>) {
+          std::memcpy(dest, source, count * sizeof(float));
+        } else {
+          std::copy_n(source, count, dest);
         }
       }
+      if (rank != 0 && !std::all_of(block.begin(),
+          block.begin() + static_cast<std::size_t>(count) * columns,
+          [](float x) { return std::isfinite(x); })) {
+        throw std::runtime_error("PCA projection needs finite input.");
+      }
       const int status = rank == 0 ?
-        fastembedr_massive_pca_cuda_cross(context.get(), block.data(),
-          count, result.data()) :
+        fastembedr_resident_pca_cuda_cross(context.get(), block.data(),
+          count, first + count == shard->last ? shard->cross.data() :
+          nullptr) :
         fastembedr_massive_pca_cuda_project(context.get(), block.data(),
           count, result.data());
       if (status) {
         throw std::runtime_error(fastembedr_massive_pca_cuda_error());
       }
-      if (rank == 0) {
-        for (std::size_t i = 0; i < shard->cross.size(); ++i) {
-          shard->cross[i] += result[i];
-        }
-      } else {
-        // Devices own disjoint row ranges of the caller's score matrix.
-        for (int col = 0; col < rank; ++col) {
-          auto* output = scores + static_cast<std::size_t>(col) * rows + first;
-          for (int row = 0; row < count; ++row) {
-            output[row] = result[static_cast<std::size_t>(row) * rank + col];
-          }
-        }
+      // Devices own disjoint row ranges of the caller's score matrix.
+      for (int col = 0; col < rank; ++col) {
+        const auto offset = static_cast<std::size_t>(col);
+        std::copy_n(result.data() + offset * count, count,
+          scores + offset * rows + first);
       }
       shard->completed_rows += count;
+      first += count;
     }
   } catch (const std::exception& error) {
     shard->error = error.what();
@@ -305,8 +321,9 @@ Rcpp::List pca_cuda_resident_covariance_cpp(
   }
   auto shards = resident_pca_shards(devices, rows);
   auto means = view.float32 ? resident_pca_means(INTEGER(view.matrix),
-    rows, columns, centered) : resident_pca_means(REAL(view.matrix),
-    rows, columns, centered);
+    rows, columns, centered, shards.size()) :
+    resident_pca_means(REAL(view.matrix), rows, columns, centered,
+      shards.size());
   auto center = resident_pca_float_vector(means);
   const std::vector<float> empty;
   resident_pca_run(view, center, empty, empty, 0, nullptr, shards);
@@ -322,6 +339,8 @@ Rcpp::List pca_cuda_resident_covariance_cpp(
   }
   return Rcpp::List::create(Rcpp::Named("center") = means,
     Rcpp::Named("covariance") = covariance,
+    Rcpp::Named("mean_workers") = std::min<int>(columns, shards.size()),
+    Rcpp::Named("covariance_reduction") = "cuda_fp64_per_device",
     Rcpp::Named("device_rows") = resident_pca_completed(shards));
 }
 
@@ -5198,7 +5217,7 @@ void umap_merge_bucket(GraphFile& outgoing,
     float weight = edge.weight;
     if (col < k && at(col).target == edge.target) {
       const float other = at(col++).weight;
-      weight = std::min(1.0f, other + weight - other * weight);
+      weight = std::min(1.0f, umap_fuzzy_union(other, weight));
     }
     output.edge(edge.target, weight);
   });
@@ -5859,7 +5878,7 @@ List restartable_graph_sort(Graph& graph, const std::string& output_prefix,
   auto emit_pair = [&]() {
     if (seen == 0) return;
     const float weight = tsne ? forward + backward :
-      std::min(1.0f, forward + backward - forward * backward);
+      std::min(1.0f, umap_fuzzy_union(forward, backward));
     if (weight > 0.0f) {
       rows.push({current.source, current.target, weight});
       rows.push({current.target, current.source, weight});
@@ -9124,7 +9143,10 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   massive_umap_cuda_write(context.get(), output, graph.vertices(),
                           chunk_rows, dimensions, multi_device, verify_identity);
   double synchronization_seconds = 0;
+  NumericMatrix device_phases(4, multi_device ? device_ids.size() : 0);
 #ifdef FASTEMBEDR_HAS_NCCL
+  if (multi_device) fastembedr_massive_umap_multigpu_timings(
+    context.get(), device_phases.begin());
   if (multi_device) synchronization_seconds =
     fastembedr_massive_umap_multigpu_collective_seconds(
       context.get());
@@ -9205,6 +9227,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     Rcpp::Named("graph_visit_seconds") = graph_visit_seconds,
     Rcpp::Named("device_step_seconds") = device_step_seconds,
     Rcpp::Named("owner_wall_seconds") = owner_wall_seconds,
+    Rcpp::Named("device_phase_seconds") = device_phases,
     Rcpp::Named("synchronization_seconds") =
       synchronization_seconds,
     Rcpp::Named("finalization_block_seconds") =
@@ -10290,15 +10313,18 @@ List massive_tsne_optimize_cuda_cpp(
     std::chrono::steady_clock::now() - output_started).count();
   const auto elapsed = std::chrono::duration<double>(
     std::chrono::steady_clock::now() - started).count();
+  const int grid = dims == 3 ? (n < 5000 ? 16 : 64) :
+    fastembedr_cuda_opentsne_fft_grid_size(n);
   return List::create(
     Rcpp::Named("backend_used") = multi ?
       "native_cuda_fft_graph_coordinated_nccl" :
       direct ? "native_cuda_fft_compact_knn_ids" :
       "native_cuda_fft_graph_stream",
     Rcpp::Named("repulsion") = "fft_grid_cuda_cufft",
-    Rcpp::Named("fft_grid_size") =
-      dims == 3 ? (n < 5000 ? 16 : 64) :
-        fastembedr_cuda_opentsne_fft_grid_size(n),
+    Rcpp::Named("fft_grid_size") = grid,
+    Rcpp::Named("fft_ownership") = "coordinator_global_fft",
+    Rcpp::Named("per_device_repulsion_rows") =
+      tsne_repulsion_rows(n, devices.size()),
     Rcpp::Named("iterations") = total,
     Rcpp::Named("resumed_from_iteration") = start_iter,
     Rcpp::Named("n_threads") = 1,

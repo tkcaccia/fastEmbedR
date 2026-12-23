@@ -39,3 +39,43 @@ test_that("single CUDA affinity admission budgets host KNN copies", {
     expect_error(check(10000000L, 30L, "26GB", available, "cuda", 4L,
         0:1), "exceed the RAM budget")
 })
+
+test_that("2D CUDA shards share the host KNN budget across devices", {
+    check <- fastEmbedR:::tsne_check_resident_affinity_capacity
+    plan <- function(dims, bytes = 4L, budget = 64 * 1024^3,
+            available = budget, k = 30L) {
+        check(5e7, k, budget, available, "cuda", bytes, 0:7, dims)
+    }
+    single <- plan(2L)$peak_ram_estimate_bytes
+    expect_equal(single, 256 * 1024^2 + 16 * 5e7 * 30 + 128 * 5e7)
+    expect_equal(plan(2L, 8L)$peak_ram_estimate_bytes - single, 12e9)
+    expect_error(plan(2L, budget = single / 0.7 - 1), "RAM budget")
+    expect_error(plan(2L, available = single / 0.7 - 1), "RAM budget")
+    expect_error(plan(3L), "RAM budget")
+    expect_error(plan(NULL), "RAM budget")
+    expect_error(plan(2L, k = 257L, budget = 500e9), "RAM budget")
+})
+
+test_that("only full-width unmodified CUDA KNN uses 2D shard admission", {
+    normalize <- function(ids, d, ...) fastEmbedR:::select_opentsne_knn(
+        fastEmbedR:::coerce_knn_input(ids, d), ...)
+    n <- 128L
+    ids <- outer(seq_len(n) - 1L, 1:3, function(i, j) (i + j) %% n + 1L)
+    d <- matrix(1, n, 3)
+    limit <- (256 * 1024^2 + 128 * n + 40 * n * 3) / 0.7
+    available <- fastEmbedR:::massive_available_ram_bytes()
+    skip_if_not(is.finite(available) && available > limit)
+    old <- options(memory_limit = limit)
+    on.exit(options(old))
+    direct <- normalize(ids, d, 3L, "cuda", 0:1, 2L)
+    expect_identical(direct$indices, ids)
+    expect_error(normalize(ids, d, 2L, "cuda", 0:1, 2L), "RAM budget")
+    for (pos in c(1L, 2L)) {
+        ids2 <- ids
+        d2 <- d
+        ids2[, pos] <- seq_len(n)
+        d2[, pos] <- 0
+        expect_error(normalize(ids2, d2, 2L, "cuda", 0:1, 2L),
+            "RAM budget")
+    }
+})

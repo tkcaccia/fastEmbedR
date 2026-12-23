@@ -123,14 +123,22 @@ cuVS CAGRA settings for the requested recall tier, or use
 \code{"cagra_width4"} to request a width-four graph search. These options
 apply to CUDA Euclidean self KNN with at least 500,000 rows and require
 a cuVS-enabled faissR build with CAGRA support.
-Resident CAGRA returns host neighbor matrices. File-backed CAGRA stages
-the source in batches and writes neighbors to disk. With
-\code{"cagra_width4"} and two or more explicit CUDA \code{devices}, each GPU
-builds a disjoint reference shard and searches all query batches.
-faissR merges candidate neighbors before writing each batch.
-File-backed CAGRA checks capacity and requires checkpointing off.
-Eligible CUDA calls with multiple explicit devices use disjoint CAGRA
-reference shards. faissR merges per-shard candidates on the host.
+Resident multi-GPU CAGRA returns host neighbor matrices. With a
+planner-enabled faissR, the default chooses between partitioning,
+replication and a combination of the two. It accounts for index
+construction as well as search. The RAM and per-device VRAM budgets
+in \code{options(memory_limit = ...)} constrain this choice. Earlier
+faissR builds support only the uncapped sharded request.
+Use \code{options(faissR.cuvs_cagra_distribution = "sharded")} to require
+partitioning, or \code{"replicated"} to split queries over index copies.
+With an even number of at least four GPUs, \code{"hybrid"} builds one
+shard on each GPU in the first half, then copies those shards to
+the second half. Each group searches a disjoint set of queries and
+merges its own candidates under the shared CPU worker limit.
+Different partitions can give different approximate neighbors. Inspect
+\code{distribution}, \code{index_build_count}, and \code{search_timing$device_query_rows}
+to confirm the route. File-backed CAGRA partitions the reference and
+merges candidate neighbors on the host. It requires checkpointing off.
 The target tier describes the settings used. Supply audit rows to
 measure recall for a file-backed fit.
 Set \code{options(fastEmbedR.metal_knn_method = "cagra")} for native Metal

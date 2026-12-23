@@ -27,8 +27,9 @@ precompute_query_knn(
 
 \item{backend}{Search backend: \code{"cpu"}, \code{"cuda"}, or \code{"metal"}.}
 
-\item{n.cores}{Number of CPU cores. Native GPU backends ignore
-this argument.}
+\item{n.cores}{CPU worker limit. \code{NULL} uses \code{options(n.cores = ...)},
+then one worker. GPU kernels use device concurrency. Host stages can
+use fewer CPU workers when the selected route has a lower limit.}
 
 \item{target_recall}{Requested approximate-search recall tier: \code{0.9},
 \code{0.95}, or \code{0.99} (default). When omitted, uses

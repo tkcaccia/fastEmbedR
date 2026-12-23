@@ -1,10 +1,11 @@
 # KNN normalization, sparse-affinity construction, and backend dispatch.
 
-normalize_opentsne_knn_input <- function(
-    indices, distances = NULL,
-    n_neighbors = NULL, backend = NULL, devices = NULL
+# Policy selection needs the available width after stripping self edges.
+# Keep this object so the selected range does not scan the full input again.
+select_opentsne_knn <- function(
+    knn, n_neighbors = NULL, backend = NULL, devices = NULL,
+    n_components = NULL
 ) {
-    knn <- coerce_knn_input(indices, distances)
     n <- nrow(knn$indices)
     available <- knn$n_neighbors
     if (is.null(n_neighbors)) {
@@ -25,8 +26,12 @@ normalize_opentsne_knn_input <- function(
         }
     }
     distance_bytes <- if (is_float32_matrix(knn$distances)) 4L else 8L
+    direct <- !knn$materialized && !knn$has_self && knn$col_start == 0L &&
+        n_neighbors == ncol(knn$indices) &&
+        knn$distance_type %in% c("float32", "double")
     tsne_check_resident_affinity_capacity(n, n_neighbors, backend = backend,
-        devices = devices, distance_bytes = distance_bytes)
+        devices = devices, distance_bytes = distance_bytes,
+        n_components = if (direct) n_components else NULL)
     materialized <- materialize_knn_range(
         knn$indices, knn$distances,
         knn$col_start,
@@ -47,14 +52,16 @@ normalize_opentsne_knn_input <- function(
 tsne_check_resident_affinity_capacity <- function(rows, width,
         memory_limit = fastembedr_memory_option(),
         available = massive_available_ram_bytes(), backend = NULL,
-        distance_bytes = 8L, devices = NULL) {
+        distance_bytes = 8L, devices = NULL, n_components = NULL) {
     edges <- as.double(rows) * width
     # CPU reads distances directly and stores 12 bytes per sortable edge.
     # Include two possible KNN inputs and two 8-byte output edges per pair.
     bytes_per_edge <- if (identical(backend, "cpu")) {
         2 * (4 + distance_bytes) + 12 + 16
-    } else if (identical(backend, "cuda") && length(devices) <= 1L) {
-        # The CUDA kernel constructs affinities in device memory.
+    } else if (identical(backend, "cuda") && (length(devices) <= 1L ||
+        (identical(n_components, 2L) && width <= 256L))) {
+        # A 2D shard reads host columns directly and builds weights on GPU.
+        # Retain the larger budget for 3D, unknown or reshaped host inputs.
         2 * (4 + distance_bytes)
     } else 80
     estimate <- 256 * 1024^2 + bytes_per_edge * edges + 128 * rows
@@ -86,7 +93,8 @@ prepare_opentsne_materialized_run <- function(request) {
         bytes <- if (is_float32_matrix(request$distances)) 4L else 8L
         tsne_check_resident_affinity_capacity(request$n, request$k,
             backend = request$optimizer_backend, devices = request$devices,
-            distance_bytes = bytes)
+            distance_bytes = bytes, n_components =
+                if (!isTRUE(request$input_had_self)) request$n_components)
     }
     if (!is.null(request$devices)) {
         request$devices <- massive_validate_devices(request$devices,
@@ -237,7 +245,7 @@ prepare_tsne_knn <- function(indices,
         policy$perplexity
     }
     validate_tsne_support_width(n_neighbors, selected_perplexity)
-    knn <- normalize_opentsne_knn_input(indices, distances, n_neighbors)
+    knn <- select_opentsne_knn(knn0, n_neighbors)
     out <- list(
         knn = knn,
         perplexity = selected_perplexity,

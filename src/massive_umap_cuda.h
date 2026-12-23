@@ -169,6 +169,8 @@ extern "C" int fastembedr_massive_umap_multigpu_step(
     const float* weights, const float* periods, int edges, int epoch);
 extern "C" int fastembedr_massive_umap_multigpu_finish_epoch(
     void* context);
+extern "C" void fastembedr_massive_umap_multigpu_timings(
+    void* context, double* seconds);
 extern "C" double fastembedr_massive_umap_multigpu_collective_seconds(
     void* context);
 extern "C" int fastembedr_massive_umap_multigpu_download(
@@ -185,7 +187,8 @@ extern "C" int fastembedr_cuda_umap_wide_graph_build(
     const int* indices, const int* bits, int n, int k, int index_base,
     double mean, const int* devices, int cards, double limit,
     void** graph, double* edges, double* routed, double* times,
-    float* max_weight);
+    float* max_weight, bool* exchanged, double* optimizer_limit,
+    double host_limit);
 extern "C" int fastembedr_cuda_umap_wide_graph_counts(
     void* graph, float minimum, double limit, double* scheduled);
 extern "C" double fastembedr_cuda_umap_wide_graph_allocated_bytes(

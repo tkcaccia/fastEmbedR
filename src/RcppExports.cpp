@@ -173,8 +173,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // umap_cuda_optimize_csr_multigpu_cpp
-List umap_cuda_optimize_csr_multigpu_cpp(SEXP offsets, IntegerVector neighbors, SEXP weights, SEXP initial, int n_epochs, int negative_sample_rate, double learning_rate, double min_dist, double repulsion_strength, int seed, IntegerVector devices, int diffusion_iterations, double diffusion_scale, double device_limit, int knn_col_start, int knn_width);
-RcppExport SEXP _fastEmbedR_umap_cuda_optimize_csr_multigpu_cpp(SEXP offsetsSEXP, SEXP neighborsSEXP, SEXP weightsSEXP, SEXP initialSEXP, SEXP n_epochsSEXP, SEXP negative_sample_rateSEXP, SEXP learning_rateSEXP, SEXP min_distSEXP, SEXP repulsion_strengthSEXP, SEXP seedSEXP, SEXP devicesSEXP, SEXP diffusion_iterationsSEXP, SEXP diffusion_scaleSEXP, SEXP device_limitSEXP, SEXP knn_col_startSEXP, SEXP knn_widthSEXP) {
+List umap_cuda_optimize_csr_multigpu_cpp(SEXP offsets, IntegerVector neighbors, SEXP weights, SEXP initial, int n_epochs, int negative_sample_rate, double learning_rate, double min_dist, double repulsion_strength, int seed, IntegerVector devices, int diffusion_iterations, double diffusion_scale, double device_limit, int knn_col_start, int knn_width, double host_limit);
+RcppExport SEXP _fastEmbedR_umap_cuda_optimize_csr_multigpu_cpp(SEXP offsetsSEXP, SEXP neighborsSEXP, SEXP weightsSEXP, SEXP initialSEXP, SEXP n_epochsSEXP, SEXP negative_sample_rateSEXP, SEXP learning_rateSEXP, SEXP min_distSEXP, SEXP repulsion_strengthSEXP, SEXP seedSEXP, SEXP devicesSEXP, SEXP diffusion_iterationsSEXP, SEXP diffusion_scaleSEXP, SEXP device_limitSEXP, SEXP knn_col_startSEXP, SEXP knn_widthSEXP, SEXP host_limitSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -194,7 +194,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< double >::type device_limit(device_limitSEXP);
     Rcpp::traits::input_parameter< int >::type knn_col_start(knn_col_startSEXP);
     Rcpp::traits::input_parameter< int >::type knn_width(knn_widthSEXP);
-    rcpp_result_gen = Rcpp::wrap(umap_cuda_optimize_csr_multigpu_cpp(offsets, neighbors, weights, initial, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, devices, diffusion_iterations, diffusion_scale, device_limit, knn_col_start, knn_width));
+    Rcpp::traits::input_parameter< double >::type host_limit(host_limitSEXP);
+    rcpp_result_gen = Rcpp::wrap(umap_cuda_optimize_csr_multigpu_cpp(offsets, neighbors, weights, initial, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, devices, diffusion_iterations, diffusion_scale, device_limit, knn_col_start, knn_width, host_limit));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -3523,7 +3524,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_umap_cuda_optimize_coo_cpp", (DL_FUNC) &_fastEmbedR_umap_cuda_optimize_coo_cpp, 12},
     {"_fastEmbedR_umap_cuda_optimize_csr_cpp", (DL_FUNC) &_fastEmbedR_umap_cuda_optimize_csr_cpp, 12},
     {"_fastEmbedR_umap_cuda_init_csr_wide_cpp", (DL_FUNC) &_fastEmbedR_umap_cuda_init_csr_wide_cpp, 7},
-    {"_fastEmbedR_umap_cuda_optimize_csr_multigpu_cpp", (DL_FUNC) &_fastEmbedR_umap_cuda_optimize_csr_multigpu_cpp, 16},
+    {"_fastEmbedR_umap_cuda_optimize_csr_multigpu_cpp", (DL_FUNC) &_fastEmbedR_umap_cuda_optimize_csr_multigpu_cpp, 17},
     {"_fastEmbedR_knn_tsne_opentsne_cuda_cpp", (DL_FUNC) &_fastEmbedR_knn_tsne_opentsne_cuda_cpp, 19},
     {"_fastEmbedR_knn_tsne_opentsne_cuda_float_cpp", (DL_FUNC) &_fastEmbedR_knn_tsne_opentsne_cuda_float_cpp, 19},
     {"_fastEmbedR_knn_tsne_opentsne_cuda_gpu_cpp", (DL_FUNC) &_fastEmbedR_knn_tsne_opentsne_cuda_gpu_cpp, 20},

@@ -1,5 +1,21 @@
 # fastEmbedR 0.2
 
+* Resident multi-GPU CAGRA can distribute disjoint batches of queries when
+  faissR can place the same index on each card. The allocation policy and
+  query counts are recorded in the KNN result. Parallel construction on
+  reference shards remains the default for self-search.
+* The coordinated CUDA UMAP optimizer orders edge updates, reduce-scatter,
+  owner updates and all-gather on each device stream. Its per-device phase
+  timings include queued work and waits. For coordinated 2D
+  fuzzy UMAP with float32 neighbor distances, the package builds the
+  graph on the GPUs when the estimated workspace fits. Each row's local
+  bandwidth is computed once and reused for incoming and outgoing edges.
+* Coordinated 2D CUDA t-SNE overlaps the global FFT grid on the first card
+  with attraction on all cards. Timings can overlap. At maximum perplexity
+  the affinity kernel uses the exact uniform conditional distribution.
+* Resident CUDA PCA keeps reductions on the cards and returns one covariance
+  matrix per device. Its CPU eigendecomposition is unchanged.
+
 * GitHub installs with `remotes` use the tested faissR 0.1.3 revision
   for both the native headers and nearest-neighbor routines. Users of
   the 0.99.x development builds should install 0.2 explicitly because

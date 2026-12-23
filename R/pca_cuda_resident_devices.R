@@ -58,6 +58,8 @@ pca_resident_cuda_fit <- function(x, ncomp, xtest, center, scale,
         backend = "cuda", engine = if (length(devices) == 1L)
             "native_cuda_covariance" else "native_cuda_multigpu_covariance",
         decomposition_backend = "cpu_eigen",
+        mean_workers = stats$mean_workers,
+        covariance_reduction = stats$covariance_reduction,
         precision = "float32_gpu_float64_output",
         gpu_devices = devices, gpu_identity = identity,
         device_rows = list(covariance = stats$device_rows,

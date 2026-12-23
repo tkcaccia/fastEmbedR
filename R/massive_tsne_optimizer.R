@@ -217,6 +217,8 @@ massive_tsne_cuda_resources <- function(resources, plan, fit) {
         return(massive_tsne_packed_result(resources, fit))
     resources$graph_access <- plan$graph_access
     resources$neighbor_corrections_applied <- fit$neighbor_corrections_applied
+    resources$fft_ownership <- fit$fft_ownership
+    resources$per_device_repulsion_rows <- fit$per_device_repulsion_rows
     resources$graph_feeder <-
         if (length(plan$devices) > 1L) "concurrent_owner" else "serial"
     if (isTRUE(fit$csr_row_stream)) resources$graph_feeder <- "csr_rows"

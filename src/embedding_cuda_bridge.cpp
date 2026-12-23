@@ -551,20 +551,27 @@ List umap_cuda_optimize_csr_multigpu_cpp(
     double repulsion_strength, int seed,
     IntegerVector devices, int diffusion_iterations = 0,
     double diffusion_scale = 0.0, double device_limit = 0.0,
-    int knn_col_start = -1, int knn_width = 0) {
+    int knn_col_start = -1, int knn_width = 0, double host_limit = 0.0) {
 #if defined(FASTEMBEDR_HAS_CUDA) && defined(FASTEMBEDR_HAS_NCCL)
   const bool from_knn = knn_col_start >= 0;
-  const bool reuse_csr = diffusion_iterations > 0;
+  const bool diffuse = diffusion_iterations > 0;
+  const bool reuse_csr = from_knn || diffuse;
   const bool wide = reuse_csr || TYPEOF(offsets) == REALSXP;
   IntegerMatrix indices;
   if (from_knn) indices = Rcpp::as<IntegerMatrix>(neighbors);
-  NumericMatrix init;
-  if (!reuse_csr) init = Rcpp::as<NumericMatrix>(initial);
-  if ((from_knn && !reuse_csr) || (reuse_csr && (!Rf_isNull(initial) ||
-      !(device_limit > 0) || (!from_knn &&
-      (XLENGTH(offsets) < 3 || XLENGTH(offsets) > INT_MAX - 255))))) {
+  if (diffusion_iterations < 0 || (diffuse != Rf_isNull(initial)) ||
+      (reuse_csr && !(device_limit > 0)) ||
+      (diffuse && !from_knn &&
+       (XLENGTH(offsets) < 3 || XLENGTH(offsets) > INT_MAX - 255))) {
     Rcpp::stop("Invalid retained CUDA wide UMAP initialization request.");
   }
+  NumericMatrix init;
+  if (!diffuse) init = Rcpp::as<NumericMatrix>(initial);
+  if (from_knn && !diffuse &&
+      (init.nrow() != indices.nrow() || init.ncol() != 2)) {
+    Rcpp::stop("Expected one 2D coordinate per CUDA graph row.");
+  }
+  double optimizer_limit = device_limit;
   const int n = from_knn ? indices.nrow() :
     reuse_csr ? static_cast<int>(XLENGTH(offsets) - 1) : init.nrow();
   const int dimensions = reuse_csr ? 2 : init.ncol();
@@ -612,11 +619,15 @@ List umap_cuda_optimize_csr_multigpu_cpp(
       const auto count = static_cast<std::size_t>(knn_width) * n;
       const auto* ids = indices.begin() + first;
       const auto* values = bits.begin() + first;
-      const auto bounds = std::minmax_element(ids, ids + count);
-      const int base = *bounds.first >= 1 && *bounds.second <= n ? 1 : 0;
+      int base = knn_col_start == 1 && indices(0, 0) == 0 ? 0 : 1;
+      bool last_id = false;
       long double sum = 0;
       std::uint64_t valid = 0;
       for (std::size_t i = 0; i < count; ++i) {
+        if (ids[i] < 0 || ids[i] > n)
+          Rcpp::stop("KNN index outside the valid row range");
+        if (ids[i] == 0) base = 0;
+        last_id |= ids[i] == n;
         float distance;
         std::memcpy(&distance, values + i, sizeof(distance));
         if (std::isfinite(distance) && distance >= 0.0f) {
@@ -624,17 +635,23 @@ List umap_cuda_optimize_csr_multigpu_cpp(
           ++valid;
         }
       }
+      if (!base && last_id)
+        Rcpp::stop("KNN indices mix zero-based and one-based row bounds");
       NumericVector graph_edges(devices.size()), routed(devices.size());
       NumericVector graph_times(3);
       graph_times.names() = Rcpp::CharacterVector::create(
-        "source_membership", "peer_route", "owner_sort_and_union");
+        "source_membership", "peer_route", "route_sort_and_union");
       void* built = nullptr;
+      bool exchanged = false;
       resident_umap_check(fastembedr_cuda_umap_wide_graph_build(
         ids, values, n, knn_width, base,
         valid ? static_cast<double>(sum / valid) : 1.0,
         devices.begin(), devices.size(), device_limit, &built,
-        graph_edges.begin(), routed.begin(), graph_times.begin(), &max_weight));
+        graph_edges.begin(), routed.begin(), graph_times.begin(), &max_weight,
+        &exchanged, &optimizer_limit, host_limit));
       retained.reset(built);
+      // Requests run on the owner streams, overlapping sort and union.
+      graph_times[1] = NA_REAL;
       for (double rank_edges : graph_edges) {
         nnz += static_cast<std::uint64_t>(rank_edges);
       }
@@ -642,13 +659,21 @@ List umap_cuda_optimize_csr_multigpu_cpp(
         Rcpp::Named("edges") = static_cast<double>(nnz),
         Rcpp::Named("max_weight") = max_weight,
         Rcpp::Named("device_edges") = graph_edges,
-        Rcpp::Named("cross_owner_records_via_host") = routed,
-        Rcpp::Named("host_record_upper_bytes") = 12.0 * count,
-        Rcpp::Named("outgoing_records_regenerated") = true,
+        Rcpp::Named("routing") = !exchanged ? "host_tiles" :
+          (devices.size() == 1 ? "cuda_local" : "cuda_exchange"),
+        Rcpp::Named(exchanged ? "cross_owner_records_via_cuda" :
+          "cross_owner_records_via_host") = routed,
+        Rcpp::Named("host_record_upper_bytes") = exchanged ?
+          8.0 * (n + 1.0) * devices.size() : 12.0 * count,
+        Rcpp::Named("outgoing_records_regenerated") = !exchanged,
+        Rcpp::Named("membership_rows_solved") = n,
+        Rcpp::Named("membership_parameters_reused") = true,
         Rcpp::Named("stages") = graph_times,
         Rcpp::Named("seconds") = std::chrono::duration<double>(
           std::chrono::steady_clock::now() - started).count());
     }
+  }
+  if (diffuse) {
     IntegerVector init_rows(devices.size());
     NumericVector init_edges(devices.size()), times(4);
     times.names() = Rcpp::CharacterVector::create(
@@ -670,6 +695,9 @@ List umap_cuda_optimize_csr_multigpu_cpp(
       Rcpp::Named("device_rows") = init_rows,
       Rcpp::Named("device_edges") = init_edges,
       Rcpp::Named("layout_reused_on_device") = true,
+      Rcpp::Named("normalization") = devices.size() > 1 ?
+        "sharded_global_moments" : "device_global_moments",
+      Rcpp::Named("nccl_reused_in_optimizer") = devices.size() > 1,
       Rcpp::Named("resources") = times);
   } else {
     layout.resize(static_cast<std::size_t>(n) * dimensions);
@@ -713,13 +741,14 @@ List umap_cuda_optimize_csr_multigpu_cpp(
     static_cast<float>(curve.second),
     static_cast<float>(repulsion_strength), max_weight,
     static_cast<unsigned int>(seed), devices.begin(),
-    devices.size(), delta_scale, retained.get(), device_limit);
+    devices.size(), delta_scale, diffuse ? retained.get() : nullptr,
+    optimizer_limit);
   if (raw == nullptr) resident_umap_check(1);
   std::unique_ptr<void, decltype(
       &fastembedr_massive_umap_multigpu_destroy)> context(
     raw, fastembedr_massive_umap_multigpu_destroy);
   constexpr int transfer_rows = 1000000;
-  for (int first = 0; !reuse_csr && first < n; ) {
+  for (int first = 0; !diffuse && first < n; ) {
     const int rows = std::min(transfer_rows, n - first);
     resident_umap_check(fastembedr_massive_umap_multigpu_upload(
       context.get(), first, rows, layout.data() +
@@ -824,8 +853,11 @@ List umap_cuda_optimize_csr_multigpu_cpp(
     }
     result = dense;
   }
+  NumericMatrix phases(4, devices.size());
+  fastembedr_massive_umap_multigpu_timings(context.get(), phases.begin());
   return List::create(
     Rcpp::Named("Y") = result,
+    Rcpp::Named("device_phase_seconds") = phases,
     Rcpp::Named("optimizer") =
       devices.size() > 1 ? "cuda_resident_umap_coordinated_nccl" :
       "cuda_resident_umap_coordinated",

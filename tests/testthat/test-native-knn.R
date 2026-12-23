@@ -760,7 +760,8 @@ test_that("file-backed CUDA sharding reuses faissR indexes and merges rows", {
 })
 
 test_that("resident CAGRA directs explicit multiple devices to faissR", {
-    old <- options(faissR.cuvs_cagra_overlap = FALSE)
+    old <- options(faissR.cuvs_cagra_overlap = FALSE,
+        faissR.cuvs_cagra_distribution = NULL)
     on.exit(options(old))
     local_mocked_bindings(
         faissr_cuvs_multi_cagra_cpp = function(request) {
@@ -768,10 +769,17 @@ test_that("resident CAGRA directs explicit multiple devices to faissR", {
             expect_identical(request$width, 4L)
             expect_identical(request$queue, 512L)
             expect_identical(request$merge_workers, 2L)
+            expect_identical(request$assembly_workers, 4L)
+            planner <- identical(get0("cuvs_cagra_distribution_version",
+                envir = asNamespace("faissR"), inherits = FALSE), 1L)
+            expect_identical(request$distribution,
+                if (planner) "auto" else "sharded")
             expect_false(request$overlap_merge)
             expect_false(request$nn_descent)
             list(backend_used = "cuda_cuvs_multi_cagra",
-                devices = request$devices, exact = FALSE,
+                distribution_plan = list(selected = "sharded"),
+                distribution = "sharded", devices = request$devices,
+                exact = FALSE,
                 indices = matrix(c(2L, 1L), 2L),
                 distances = matrix(c(1, 1), 2L))
         },
@@ -793,8 +801,11 @@ test_that("resident CAGRA verifies the requested merge overlap", {
     local_mocked_bindings(
         faissr_cuvs_multi_cagra_cpp = function(request) {
             expect_true(request$overlap_merge)
+            expect_identical(request$assembly_workers, 1L)
             list(backend_used = "cuda_cuvs_multi_cagra",
-                devices = request$devices, exact = FALSE,
+                distribution_plan = list(selected = "sharded"),
+                distribution = "sharded", devices = request$devices,
+                exact = FALSE,
                 query_merge_overlap_enabled = if (confirmed) TRUE else NULL,
                 indices = matrix(c(2L, 1L), 2L),
                 distances = matrix(c(1, 1), 2L))
@@ -819,6 +830,7 @@ test_that("resident faissR CAGRA assembles sharded output across batches", {
         k = k, devices = c(1L, 0L), output = "float32", width = 4L,
         queue = 64L, nn_descent = TRUE, graph_degree = 16L,
         intermediate_degree = 32L, batch_rows = 160L,
+        distribution = "sharded",
         memory_limit_bytes = 2^30, merge_workers = 2L))
     expect_identical(fit$backend_used, "cuda_cuvs_multi_cagra")
     expect_identical(fit$search_timing$merge_cpu_workers, 2L)

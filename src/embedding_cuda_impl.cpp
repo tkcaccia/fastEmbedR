@@ -1,5 +1,6 @@
 #include <Rcpp.h>
 #include "massive_umap_cuda.h"
+#include "tsne_cuda_input.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -68,7 +69,7 @@ int fastembedr_cuda_opentsne_fft_from_knn(const int* indices,
                                           float max_step_norm,
                                           unsigned int seed,
                                           int index_offset,
-                                          float* out);
+                                          float* out, bool uniform);
 int fastembedr_cuda_opentsne_fft_from_knn_float(const int* indices,
                                                 const float* distances,
                                                 const float* init,
@@ -89,7 +90,7 @@ int fastembedr_cuda_opentsne_fft_from_knn_float(const int* indices,
                                                 float max_step_norm,
                                                 unsigned int seed,
                                                 int index_offset,
-                                                float* out);
+                                                float* out, bool uniform);
 int fastembedr_cuda_opentsne_fft_from_device_knn_float(const int* indices,
                                                        const float* distances,
                                                        const float* init,
@@ -1572,6 +1573,37 @@ NumericMatrix umap_cuda_optimize_coo_impl(IntegerVector heads,
   return result;
 }
 
+namespace {
+
+struct TsneHostAffinity {
+  int offset;
+  bool uniform;
+  double scan_seconds;
+};
+
+template <class Distance>
+TsneHostAffinity tsne_host_affinity(const IntegerMatrix& ids,
+    const Distance* distances, int dims, double perplexity) {
+  const auto start = std::chrono::steady_clock::now();
+  const int n = ids.nrow(), k = ids.ncol();
+  int offset;
+  bool uniform = false;
+  // Compare in double before converting perplexity for the CUDA kernels.
+  if (dims == 2 && perplexity == k) {
+    TsneUniformScan scan;
+    scan.scan<Distance>(ids.begin(), distances, n, k, 0, n);
+    if (!scan.valid()) Rcpp::stop("Invalid CUDA t-SNE neighbor or distance.");
+    offset = scan.offset();
+    uniform = scan.self_free();
+  } else {
+    offset = knn_index_offset(ids);
+  }
+  return {offset, uniform, std::chrono::duration<double>(
+    std::chrono::steady_clock::now() - start).count()};
+}
+
+} // namespace
+
 List knn_tsne_opentsne_cuda_impl(IntegerMatrix indices,
                                  NumericMatrix distances,
                                  NumericMatrix y_init,
@@ -1616,7 +1648,9 @@ List knn_tsne_opentsne_cuda_impl(IntegerMatrix indices,
       Rcpp::stop("CUDA openTSNE FFT-grid currently supports at most %d neighbors.", kMaxCudaNeighbors);
     }
     if (perplexity <= 0.0) Rcpp::stop("perplexity must be positive");
-    if (early_exaggeration_iter < 0 || n_iter < 0 || early_exaggeration_iter + n_iter < 1) {
+    if (early_exaggeration_iter < 0 || n_iter < 0 ||
+      early_exaggeration_iter > INT_MAX - n_iter ||
+      early_exaggeration_iter + n_iter < 1) {
       Rcpp::stop("CUDA openTSNE FFT-grid requires at least one optimization iteration.");
     }
     if (early_exaggeration <= 0.0 || exaggeration <= 0.0) {
@@ -1641,6 +1675,8 @@ List knn_tsne_opentsne_cuda_impl(IntegerMatrix indices,
       );
     }
     std::vector<float> out(init_float.size());
+    const auto affinity = tsne_host_affinity(indices,
+      distances.begin(), n_components, perplexity);
     const int status = fastembedr_cuda_opentsne_fft_from_knn(
       indices.begin(),
       distances.begin(),
@@ -1661,8 +1697,8 @@ List knn_tsne_opentsne_cuda_impl(IntegerMatrix indices,
       static_cast<float>(min_gain),
       static_cast<float>(max_step_norm),
       static_cast<unsigned int>(seed),
-      knn_index_offset(indices),
-      out.data()
+      affinity.offset,
+      out.data(), affinity.uniform
     );
     if (status != 0) {
       Rcpp::stop("CUDA openTSNE FFT-grid failed: %s", cuda_embedding_error_message());
@@ -1675,6 +1711,10 @@ List knn_tsne_opentsne_cuda_impl(IntegerMatrix indices,
       Rcpp::stop("CUDA t-SNE stage timings are unavailable.");
     }
 
+    if (n_components == 2) {
+      affinity_sec += affinity.scan_seconds;
+      native_sec += affinity.scan_seconds;
+    }
     NumericMatrix result(n, n_components);
     for (int i = 0; i < n; ++i) {
       for (int axis = 0; axis < n_components; ++axis) {
@@ -1698,7 +1738,8 @@ List knn_tsne_opentsne_cuda_impl(IntegerMatrix indices,
       Rcpp::Named("fft_grid_size") = n_components == 3 ?
         (n < 5000 ? 16 : 64) :
         fastembedr_cuda_opentsne_fft_grid_size(n),
-      Rcpp::Named("probabilities") = "symmetric_sparse_knn_cuda",
+      Rcpp::Named("probabilities") = affinity.uniform ?
+        "implicit_uniform_cuda" : "symmetric_sparse_knn_cuda",
       Rcpp::Named("n_negatives") = NA_INTEGER,
       Rcpp::Named("n_threads") = NA_INTEGER,
       Rcpp::Named("affinity_elapsed_sec") = affinity_sec,
@@ -1771,7 +1812,9 @@ List knn_tsne_opentsne_cuda_float_impl(IntegerMatrix indices,
     Rcpp::stop("CUDA openTSNE FFT-grid currently supports at most %d neighbors.", kMaxCudaNeighbors);
   }
   if (perplexity <= 0.0) Rcpp::stop("perplexity must be positive");
-  if (early_exaggeration_iter < 0 || n_iter < 0 || early_exaggeration_iter + n_iter < 1) {
+  if (early_exaggeration_iter < 0 || n_iter < 0 ||
+      early_exaggeration_iter > INT_MAX - n_iter ||
+      early_exaggeration_iter + n_iter < 1) {
     Rcpp::stop("CUDA openTSNE FFT-grid requires at least one optimization iteration.");
   }
   if (early_exaggeration <= 0.0 || exaggeration <= 0.0) {
@@ -1803,6 +1846,8 @@ List knn_tsne_opentsne_cuda_float_impl(IntegerMatrix indices,
     );
   }
   std::vector<float> out(init_float.size());
+  const auto affinity = tsne_host_affinity(indices,
+    distance_float, n_components, perplexity);
   const int status = fastembedr_cuda_opentsne_fft_from_knn_float(
     indices.begin(),
     distance_float,
@@ -1823,8 +1868,8 @@ List knn_tsne_opentsne_cuda_float_impl(IntegerMatrix indices,
     static_cast<float>(min_gain),
     static_cast<float>(max_step_norm),
     static_cast<unsigned int>(seed),
-    knn_index_offset(indices),
-    out.data()
+    affinity.offset,
+    out.data(), affinity.uniform
   );
   if (status != 0) {
     Rcpp::stop("CUDA openTSNE FFT-grid failed: %s", cuda_embedding_error_message());
@@ -1837,6 +1882,10 @@ List knn_tsne_opentsne_cuda_float_impl(IntegerMatrix indices,
     Rcpp::stop("CUDA t-SNE stage timings are unavailable.");
   }
 
+  if (n_components == 2) {
+    affinity_sec += affinity.scan_seconds;
+    native_sec += affinity.scan_seconds;
+  }
   NumericMatrix result(n, n_components);
   for (int i = 0; i < n; ++i) {
     for (int axis = 0; axis < n_components; ++axis) {
@@ -1860,7 +1909,8 @@ List knn_tsne_opentsne_cuda_float_impl(IntegerMatrix indices,
     Rcpp::Named("fft_grid_size") = n_components == 3 ?
       (n < 5000 ? 16 : 64) :
       fastembedr_cuda_opentsne_fft_grid_size(n),
-    Rcpp::Named("probabilities") = "symmetric_sparse_knn_cuda_float32",
+    Rcpp::Named("probabilities") = affinity.uniform ?
+      "implicit_uniform_cuda" : "symmetric_sparse_knn_cuda_float32",
     Rcpp::Named("precision") = "float32",
     Rcpp::Named("n_negatives") = NA_INTEGER,
     Rcpp::Named("n_threads") = NA_INTEGER,
@@ -1983,7 +2033,9 @@ List knn_tsne_opentsne_cuda_gpu_impl(SEXP gpu_knn,
     Rcpp::stop("CUDA openTSNE FFT-grid currently supports at most %d neighbors.", kMaxCudaNeighbors);
   }
   if (perplexity <= 0.0) Rcpp::stop("perplexity must be positive");
-  if (early_exaggeration_iter < 0 || n_iter < 0 || early_exaggeration_iter + n_iter < 1) {
+  if (early_exaggeration_iter < 0 || n_iter < 0 ||
+      early_exaggeration_iter > INT_MAX - n_iter ||
+      early_exaggeration_iter + n_iter < 1) {
     Rcpp::stop("CUDA openTSNE FFT-grid requires at least one optimization iteration.");
   }
   if (early_exaggeration <= 0.0 || exaggeration <= 0.0) {

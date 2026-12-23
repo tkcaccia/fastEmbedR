@@ -166,8 +166,14 @@ at least \code{local_neighbors}.}
 
 \item{devices}{Optional CUDA device indices. In resident full-data mode,
 eligible Euclidean self-KNN with multiple CUDA devices uses faissR
-CAGRA reference shards and returns host neighbors. Other eligible
-shapes use the existing FAISS GPU Flat or IVF routes.
+CAGRA and returns host neighbors. See \code{\link[=precompute_knn]{precompute_knn()}} for the
+query and reference partitioning rules. Coordinated UMAP computes
+edge contributions on each device, sums the fixed-point changes,
+and updates disjoint rows before sharing the new coordinates.
+The rows of \code{device_phase_seconds} give elapsed times for edge work
+including staging, reduction, owner updates and layout exchange.
+Device times overlap and include waits for other ranks.
+Other eligible shapes use FAISS GPU Flat or IVF.
 In experimental landmark mode, devices
 distribute query
 projection while reference fitting and KNN use the first device.

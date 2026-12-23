@@ -219,9 +219,8 @@ test_that("3D Metal FFT reaches comparable neighborhood quality", {
         abs(cpu_quality$trustworthiness -
             metal_quality$trustworthiness), 0.02
     )
-    normalized <- fastEmbedR:::normalize_opentsne_knn_input(
-        knn, NULL, 10L
-    )
+    normalized <- fastEmbedR:::select_opentsne_knn(
+        fastEmbedR:::coerce_knn_input(knn), 10L)
     kl <- function(y) fastEmbedR:::opentsne_kl_diagnostic_cpp(
         normalized$indices, normalized$distances, y, 10, 1L
     )
@@ -320,9 +319,8 @@ test_that("3D CUDA FFT preserves neighborhood quality", {
         abs(cpu_quality$trustworthiness -
             cuda_quality$trustworthiness), 0.02
     )
-    normalized <- fastEmbedR:::normalize_opentsne_knn_input(
-        knn, NULL, 10L
-    )
+    normalized <- fastEmbedR:::select_opentsne_knn(
+        fastEmbedR:::coerce_knn_input(knn), 10L)
     kl <- function(y) fastEmbedR:::opentsne_kl_diagnostic_cpp(
         normalized$indices, normalized$distances, y, 10, 1L
     )

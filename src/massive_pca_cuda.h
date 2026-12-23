@@ -7,7 +7,11 @@ extern "C" {
 void* fastembedr_massive_pca_cuda_create(int rows, int columns, int rank,
                                          const float* center,
                                          const float* scale,
-                                         const float* loadings);
+                                         const float* loadings,
+                                         bool column_major = false);
+// Pass a non-null destination on the last batch to retrieve the FP64 sum.
+int fastembedr_resident_pca_cuda_cross(void* context, const float* input,
+                                       int rows, double* final_cross);
 int fastembedr_massive_pca_cuda_cross(void* context, const float* input,
                                       int rows, float* cross);
 int fastembedr_massive_pca_cuda_project(void* context, const float* input,

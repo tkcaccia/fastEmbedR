@@ -11,6 +11,7 @@
  * retained in inst/LICENSES/APPLESILICONFFT-LICENSE.
  */
 
+#include "umap_fuzzy_union.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
@@ -761,7 +762,7 @@ void prepare_umap_graph_adjacency(const IntegerMatrix& indices,
       }
       ++pos;
     }
-    const float w = forward + reverse - forward * reverse;
+    const float w = umap_fuzzy_union(forward, reverse);
     if (w > 1.0e-6f) {
       directed[write++] = {key, w, 0u};
     }

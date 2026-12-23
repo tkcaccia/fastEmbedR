@@ -108,3 +108,49 @@ test_that("auto PCA retains the resident CUDA device request", {
         list(requested_devices = devices)
     }, .package = "fastEmbedR")
 })
+
+test_that("parallel PCA rejects invalid columns before CUDA dispatch", {
+    x <- matrix(as.double(seq_len(36)), 9L, 4L)
+    x[9L, 4L] <- .Machine$double.xmax
+    for (centered in c(FALSE, TRUE)) {
+        expect_error(fastEmbedR:::pca_cuda_resident_covariance_cpp(
+            x, c(0L, 1L), centered), "finite float32 input")
+    }
+})
+
+test_that("resident CUDA PCA accumulates all batches on each device", {
+    skip_if_not_installed("float")
+    skip_if_not(isTRUE(fastEmbedR:::embedding_cuda_available_cpp()))
+    n <- fastEmbedR:::massive_cuda_device_count_cpp()
+    skip_if(n < 1L)
+    set.seed(583)
+    x <- matrix(rnorm(16393L * 7L), 16393L, 7L)
+    x[, 7L] <- 2 * x[, 1L] + x[, 7L] + 5
+    x[, 5L] <- 3 * x[, 2L] - 1
+    for (input in list(x, float::fl(x))) {
+        data <- if (is.double(input)) x else float::dbl(input)
+        for (size in seq_len(min(n, 2L))) {
+            devices <- rev(seq_len(size) - 1L)
+            rows <- as.integer(diff(floor(0:size * nrow(data) / size)))
+            for (centered in c(FALSE, TRUE)) {
+                fit <- pca(input, ncomp = 3L, backend = "cuda",
+                    devices = devices, center = centered, scale = TRUE)
+                expect_identical(fit$mean_workers, size)
+                expect_identical(fit$covariance_reduction,
+                    "cuda_fp64_per_device")
+                expect_identical(fit$device_rows, list(
+                    covariance = rows, projection = rows))
+                means <- if (centered) colMeans(data) else rep(0, 7L)
+                expect_equal(fit$center, means, tolerance = 1e-10)
+                z <- scale(data, center = means, scale = TRUE)
+                expect_equal(fit$scale, attr(z, "scaled:scale"),
+                    tolerance = 2e-5)
+                values <- eigen(crossprod(z), symmetric = TRUE)$values
+                expect_equal(fit$singular_values, sqrt(values[1:3]),
+                    tolerance = 2e-5)
+                expect_equal(unname(fit$scores),
+                    unname(z %*% fit$loadings), tolerance = 2e-5)
+            }
+        }
+    }
+})

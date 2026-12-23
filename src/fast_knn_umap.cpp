@@ -7,6 +7,7 @@
  * copied, translated, linked, or vendored.
  */
 
+#include "umap_fuzzy_union.h"
 #include <Rcpp.h>
 #include <algorithm>
 #include <atomic>
@@ -1786,7 +1787,7 @@ auto build_graph_csr_native_direct_values_typed(
       }
 
       if (neighbor == i || (pairs && neighbor < i)) continue;
-      const float weight = forward + reverse - forward * reverse;
+      const float weight = umap_fuzzy_union(forward, reverse);
       if (!std::isfinite(weight) || weight <= 1.0e-6f) continue;
       write_edge(output_pos++, neighbor, weight);
       ++count;
@@ -2108,7 +2109,7 @@ CsrGraphNative build_graph_csr_native(const IntegerMatrix& indices,
   auto collect_undirected_edge = [&](const int i, const int j, const float forward) {
     const float reverse = csr_lookup_weight(directed_offsets, directed_neighbors, directed_weights, j, i);
     if (reverse > 0.0f && i > j) return;
-    const float weight = forward + reverse - forward * reverse;
+    const float weight = umap_fuzzy_union(forward, reverse);
     if (weight <= 1.0e-6f) return;
     candidate_edges.push_back({i, j, weight});
   };

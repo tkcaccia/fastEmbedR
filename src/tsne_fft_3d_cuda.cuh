@@ -382,11 +382,11 @@ __global__ void cuda_tsne_attractive_3d(
     const int* indices, const float* probabilities,
     const float* y, float* grad, int n, int k,
     int offset, float exaggeration) {
-  const int pos = static_cast<int>(blockIdx.x * blockDim.x +
-                                   threadIdx.x);
-  if (pos >= n * k) return;
-  const int row = pos / k;
-  const int edge = pos - row * k;
+  const auto pos = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+    threadIdx.x;
+  if (pos >= static_cast<std::size_t>(n) * k) return;
+  const int row = static_cast<int>(pos / k);
+  const auto edge = pos - static_cast<std::size_t>(row) * k;
   const int other = indices[
     static_cast<std::size_t>(edge) * n + row
   ] - offset;
@@ -547,9 +547,10 @@ int cuda_tsne_fft_3d_from_knn(
   const std::size_t layout_items =
     static_cast<std::size_t>(n) * 3u;
   const int threads = 256;
-  const int point_blocks = (n + threads - 1) / threads;
-  const int edge_blocks =
-    (static_cast<int>(input_items) + threads - 1) / threads;
+  const int point_blocks = (n - 1) / threads + 1;
+  // At most 256 neighbors per row and 256 threads per block.
+  // Divide before narrowing, even when the KNN has billions of edges.
+  const auto edge_blocks = (input_items - 1u) / threads + 1u;
   const int fft_blocks =
     (static_cast<int>(cube) + threads - 1) / threads;
   const int bound_blocks = point_blocks;
@@ -718,18 +719,29 @@ int cuda_tsne_fft_3d_from_knn(
         update, 0, layout_items * sizeof(float),
         stream
       ), "3D t-SNE update reset")) return 1;
-  fill_float_kernel<<<(static_cast<int>(layout_items) +
-                       threads - 1) / threads, threads,
-                      0, stream>>>(
-    gains, static_cast<int>(layout_items), 1.0f
-  );
+  fill_float_kernel<<<(layout_items - 1u) / threads + 1u, threads,
+                      0, stream>>>(gains, layout_items, 1.0f);
+  // The first scatter overwrites every bin link. Reuse one slot until then.
+  int* invalid = bin_next;
+  if (check_cuda(cudaMemsetAsync(invalid, 0, sizeof(int), stream),
+        "3D t-SNE validation reset")) return 1;
   opentsne_affinity_sparse_kernel<DistanceT>
       <<<point_blocks, threads, 0, stream>>>(
     d_indices, d_distances, probabilities, n, k,
-    index_offset, perplexity, n, 0, nullptr
+    index_offset, perplexity, n, 0, invalid
   );
-  if (check_cuda(cudaGetLastError(),
-                 "3D t-SNE affinity kernel")) return 1;
+  int error = 0;
+  if (check_cuda(cudaGetLastError(), "3D t-SNE affinity kernel") ||
+      check_cuda(cudaMemcpyAsync(&error, invalid, sizeof(int),
+        cudaMemcpyDeviceToHost, stream), "3D t-SNE validation") ||
+      check_cuda(cudaStreamSynchronize(stream),
+        "3D t-SNE affinity completion")) return 1;
+  if (error) {
+    set_embedding_error(error == 2 ?
+      "CUDA t-SNE requires a valid non-self neighbor in every row" :
+      "invalid CUDA t-SNE neighbor or distance");
+    return 1;
+  }
 
   cufftHandle plan = 0;
   if (check_cufft(cufftPlan3d(

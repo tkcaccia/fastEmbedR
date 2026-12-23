@@ -946,218 +946,146 @@ NumericMatrix landmark_projection_float32_cpp(SEXP data,
   return projected;
 }
 
-// [[Rcpp::export]]
-List strip_self_neighbors_cpp(IntegerMatrix indices, NumericMatrix distances) {
-  const int n = indices.nrow();
-  const int k = indices.ncol();
-  if (distances.nrow() != n || distances.ncol() != k) {
-    Rcpp::stop("KNN indices and distances must have the same dimensions");
-  }
-  if (k < 1) {
-    return List::create(
-      Rcpp::Named("indices") = indices,
-      Rcpp::Named("distances") = distances,
-      Rcpp::Named("has_self") = false,
-      Rcpp::Named("col_start") = 0,
-      Rcpp::Named("n_neighbors") = 0,
-      Rcpp::Named("materialized") = false
-    );
-  }
+namespace {
 
-  int min_idx = std::numeric_limits<int>::max();
-  int max_idx = std::numeric_limits<int>::min();
-  const double tolerance = std::max(std::sqrt(std::numeric_limits<double>::epsilon()), 1e-12);
+// Check both possible ID bases while scanning the original columns. A
+// zero-based self column can be the only place ID zero occurs. In that
+// case rebase the result so consumers of just the selected columns do
+// not interpret zero-based IDs as one-based.
+struct KnnSelfScan {
+  int offset;
+  bool first;
+  bool elsewhere;
+  bool rebase;
+};
+
+template <class ReadDistance>
+KnnSelfScan scan_knn_self(const IntegerMatrix& indices, double tolerance,
+    ReadDistance distance) {
+  const int n = indices.nrow(), k = indices.ncol();
+  const int* ids = indices.begin();
+  bool zero = false, retained_zero = false, last = false;
+  bool first[2] = {k > 0, k > 0}, elsewhere[2] = {false, false};
   for (int col = 0; col < k; ++col) {
+    const auto base = static_cast<std::size_t>(col) * n;
     for (int row = 0; row < n; ++row) {
-      const int idx = indices(row, col);
-      const double dist = distances(row, col);
-      if (idx == NA_INTEGER) Rcpp::stop("KNN indices must not contain NA values");
-      if (!std::isfinite(dist) || dist < 0.0) {
-        Rcpp::stop("KNN distances must be finite and non-negative");
+      const int id = ids[base + row];
+      if (id == NA_INTEGER)
+        Rcpp::stop("KNN indices must not contain NA values");
+      if (id < 0 || id > n)
+        Rcpp::stop("KNN index outside the valid row range");
+      if (id == 0) {
+        zero = true;
+        retained_zero |= row != 0;
       }
-      min_idx = std::min(min_idx, idx);
-      max_idx = std::max(max_idx, idx);
+      last |= id == n;
+      const auto d = distance(base + row);
+      if (!std::isfinite(d) || d < 0)
+        Rcpp::stop("KNN distances must be finite and non-negative");
+      if (col == 0) {
+        first[0] &= id == row && d <= tolerance;
+        first[1] &= id == row + 1 && d <= tolerance;
+      } else if (d <= tolerance) {
+        elsewhere[0] |= id == row;
+        elsewhere[1] |= id == row + 1;
+      }
     }
   }
-  const bool one_based = min_idx >= 1 && max_idx <= n;
-  const int offset = one_based ? 1 : 0;
+  if (zero && last)
+    Rcpp::stop("KNN indices mix zero-based and one-based row bounds");
+  const int offset = zero ? 0 : 1;
+  return {offset, first[offset], elsewhere[offset], zero && !retained_zero};
+}
 
-  bool first_self = true;
-  for (int row = 0; row < n; ++row) {
-    const int expected = row + offset;
-    if (indices(row, 0) != expected || distances(row, 0) > tolerance) {
-      first_self = false;
-      break;
+NumericMatrix self_distances(NumericMatrix distances) {
+  return distances;
+}
+
+Rcpp::S4 self_distances(IntegerMatrix payload) {
+  Rcpp::S4 out("float32");
+  out.slot("Data") = payload;
+  return out;
+}
+
+// Copy the native payload only when every row has a removable self in
+// a non-leading or variable position. In particular, keep float32 bits.
+template <typename Matrix, class ReadDistance>
+List strip_knn_self(IntegerMatrix ids, Matrix data, SEXP original,
+    double tolerance, ReadDistance distance) {
+  const int n = ids.nrow(), k = ids.ncol();
+  if (data.nrow() != n || data.ncol() != k)
+    Rcpp::stop("KNN indices and distances must have the same dimensions");
+  const auto scan = scan_knn_self(ids, tolerance, distance);
+  const auto view = [&](bool first) {
+    if (first && scan.rebase) {
+      ids = Rcpp::clone(ids);
+      for (int& id : ids) ++id;
     }
-  }
-  if (first_self) {
     return List::create(
-      Rcpp::Named("indices") = indices,
-      Rcpp::Named("distances") = distances,
-      Rcpp::Named("has_self") = true,
-      Rcpp::Named("col_start") = 1,
-      Rcpp::Named("n_neighbors") = k - 1,
-      Rcpp::Named("materialized") = false
-    );
-  }
+      Rcpp::Named("indices") = ids,
+      Rcpp::Named("distances") = original,
+      Rcpp::Named("has_self") = first,
+      Rcpp::Named("col_start") = static_cast<int>(first),
+      Rcpp::Named("n_neighbors") = k - first,
+      Rcpp::Named("materialized") = first && scan.rebase);
+  };
+  if (scan.first || !scan.elsewhere) return view(scan.first);
 
-  std::vector<int> self_pos(static_cast<std::size_t>(n), -1);
-  bool all_rows_have_self = true;
+  std::vector<int> skip(n, -1);
   for (int row = 0; row < n; ++row) {
-    const int expected = row + offset;
     for (int col = 0; col < k; ++col) {
-      if (indices(row, col) == expected && distances(row, col) <= tolerance) {
-        self_pos[static_cast<std::size_t>(row)] = col;
+      const auto pos = static_cast<std::size_t>(col) * n + row;
+      if (ids.begin()[pos] == row + scan.offset &&
+          distance(pos) <= tolerance) {
+        skip[row] = col;
         break;
       }
     }
-    if (self_pos[static_cast<std::size_t>(row)] < 0) {
-      all_rows_have_self = false;
-      break;
+    if (skip[row] < 0) return view(false);
+  }
+
+  IntegerMatrix out(n, k - 1);
+  Matrix payload(n, k - 1);
+  for (int col = 0; col < k; ++col) {
+    for (int row = 0; row < n; ++row) {
+      if (col == skip[row]) continue;
+      const auto pos = static_cast<std::size_t>(col) * n + row;
+      const auto dest = col < skip[row] ? pos : pos - n;
+      out.begin()[dest] = ids.begin()[pos] + scan.rebase;
+      payload.begin()[dest] = data.begin()[pos];
     }
   }
-
-  if (!all_rows_have_self) {
-    return List::create(
-      Rcpp::Named("indices") = indices,
-      Rcpp::Named("distances") = distances,
-      Rcpp::Named("has_self") = false,
-      Rcpp::Named("col_start") = 0,
-      Rcpp::Named("n_neighbors") = k,
-      Rcpp::Named("materialized") = false
-    );
-  }
-
-  if (k == 1) {
-    IntegerMatrix out_indices(n, 0);
-    NumericMatrix out_distances(n, 0);
-    return List::create(
-      Rcpp::Named("indices") = out_indices,
-      Rcpp::Named("distances") = out_distances,
-      Rcpp::Named("has_self") = true,
-      Rcpp::Named("col_start") = 0,
-      Rcpp::Named("n_neighbors") = 0,
-      Rcpp::Named("materialized") = true
-    );
-  }
-
-  IntegerMatrix out_indices(n, k - 1);
-  NumericMatrix out_distances(n, k - 1);
-  for (int row = 0; row < n; ++row) {
-    int out_col = 0;
-    const int skip = self_pos[static_cast<std::size_t>(row)];
-    for (int col = 0; col < k; ++col) {
-      if (col == skip) continue;
-      out_indices(row, out_col) = indices(row, col);
-      out_distances(row, out_col) = distances(row, col);
-      ++out_col;
-    }
-  }
-
   return List::create(
-    Rcpp::Named("indices") = out_indices,
-    Rcpp::Named("distances") = out_distances,
+    Rcpp::Named("indices") = out,
+    Rcpp::Named("distances") = self_distances(payload),
     Rcpp::Named("has_self") = true,
     Rcpp::Named("col_start") = 0,
     Rcpp::Named("n_neighbors") = k - 1,
-    Rcpp::Named("materialized") = true
-  );
+    Rcpp::Named("materialized") = true);
+}
+
+} // namespace
+
+// [[Rcpp::export]]
+List strip_self_neighbors_cpp(IntegerMatrix indices, NumericMatrix distances) {
+  const double tolerance =
+    std::max(std::sqrt(std::numeric_limits<double>::epsilon()), 1e-12);
+  const double* values = distances.begin();
+  return strip_knn_self(indices, distances, distances, tolerance,
+    [values](std::size_t i) { return values[i]; });
 }
 
 // [[Rcpp::export]]
 List strip_self_neighbors_float_cpp(IntegerMatrix indices, SEXP distances) {
-  if (!is_float32_s4(distances)) {
-    NumericMatrix numeric_distances(distances);
-    return strip_self_neighbors_cpp(indices, numeric_distances);
-  }
+  if (!is_float32_s4(distances))
+    return strip_self_neighbors_cpp(indices, NumericMatrix(distances));
   IntegerMatrix payload = float32_data_slot(distances);
-  const int n = indices.nrow();
-  const int k = indices.ncol();
-  if (payload.nrow() != n || payload.ncol() != k) {
-    Rcpp::stop("KNN indices and distances must have the same dimensions");
-  }
-  if (k < 1) {
-    return List::create(
-      Rcpp::Named("indices") = indices,
-      Rcpp::Named("distances") = distances,
-      Rcpp::Named("has_self") = false,
-      Rcpp::Named("col_start") = 0,
-      Rcpp::Named("n_neighbors") = 0,
-      Rcpp::Named("materialized") = false,
-      Rcpp::Named("distance_type") = "float32"
-    );
-  }
-
-  int min_idx = std::numeric_limits<int>::max();
-  int max_idx = std::numeric_limits<int>::min();
-  const float tolerance = std::max(std::sqrt(std::numeric_limits<float>::epsilon()), 1.0e-6f);
-  for (int col = 0; col < k; ++col) {
-    for (int row = 0; row < n; ++row) {
-      const int idx = indices(row, col);
-      const float dist = int_bits_to_float(payload(row, col));
-      if (idx == NA_INTEGER) Rcpp::stop("KNN indices must not contain NA values");
-      if (!std::isfinite(dist) || dist < 0.0f) {
-        Rcpp::stop("KNN distances must be finite and non-negative");
-      }
-      min_idx = std::min(min_idx, idx);
-      max_idx = std::max(max_idx, idx);
-    }
-  }
-  const bool one_based = min_idx >= 1 && max_idx <= n;
-  const int offset = one_based ? 1 : 0;
-
-  bool first_self = true;
-  for (int row = 0; row < n; ++row) {
-    const int expected = row + offset;
-    if (indices(row, 0) != expected ||
-        int_bits_to_float(payload(row, 0)) > tolerance) {
-      first_self = false;
-      break;
-    }
-  }
-  if (first_self) {
-    return List::create(
-      Rcpp::Named("indices") = indices,
-      Rcpp::Named("distances") = distances,
-      Rcpp::Named("has_self") = true,
-      Rcpp::Named("col_start") = 1,
-      Rcpp::Named("n_neighbors") = k - 1,
-      Rcpp::Named("materialized") = false,
-      Rcpp::Named("distance_type") = "float32"
-    );
-  }
-
-  bool has_self_elsewhere = false;
-  for (int row = 0; row < n && !has_self_elsewhere; ++row) {
-    const int expected = row + offset;
-    for (int col = 1; col < k; ++col) {
-      if (indices(row, col) == expected &&
-          int_bits_to_float(payload(row, col)) <= tolerance) {
-        has_self_elsewhere = true;
-        break;
-      }
-    }
-  }
-  if (!has_self_elsewhere) {
-    return List::create(
-      Rcpp::Named("indices") = indices,
-      Rcpp::Named("distances") = distances,
-      Rcpp::Named("has_self") = false,
-      Rcpp::Named("col_start") = 0,
-      Rcpp::Named("n_neighbors") = k,
-      Rcpp::Named("materialized") = false,
-      Rcpp::Named("distance_type") = "float32"
-    );
-  }
-
-  NumericMatrix numeric_distances(n, k);
-  for (int col = 0; col < k; ++col) {
-    for (int row = 0; row < n; ++row) {
-      numeric_distances(row, col) = static_cast<double>(int_bits_to_float(payload(row, col)));
-    }
-  }
-  List out = strip_self_neighbors_cpp(indices, numeric_distances);
-  out["distance_type"] = "double_materialized_from_float32";
+  const float tolerance =
+    std::max(std::sqrt(std::numeric_limits<float>::epsilon()), 1.0e-6f);
+  const int* values = payload.begin();
+  List out = strip_knn_self(indices, payload, distances, tolerance,
+    [values](std::size_t i) { return int_bits_to_float(values[i]); });
+  out["distance_type"] = "float32";
   return out;
 }
 

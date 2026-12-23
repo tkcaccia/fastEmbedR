@@ -13,8 +13,10 @@ tsne_reference_probabilities <- function(indices, distances, perplexity) {
         beta_max <- Inf
         d2 <- distances[i, ]^2
         shifted <- d2 - min(d2)
-        if (max(shifted) <= .Machine$double.eps * max(1, max(d2))) {
-            directed[i, indices[i, ]] <- 1 / k
+        if (perplexity == k ||
+            max(shifted) <= .Machine$double.eps * max(1, max(d2))) {
+            directed[i, ] <- tabulate(indices[i, ], nbins = n) / k
+            directed[i, i] <- 0
             next
         }
         for (iteration in seq_len(200L)) {

@@ -43,6 +43,7 @@
 #include "tsne_affinity_common.h"
 #include "massive_graph_attraction.h"
 #include "massive_tsne_cuda.h"
+#include "tsne_cuda_input.h"
 #include "tsne_compact_ids.h"
 #include "embedding_neighbor_corrections.h"
 #include "resident_tsne_attraction.h"
@@ -322,6 +323,10 @@ void compute_row_probabilities_flat(const NumericMatrix& distances,
                                     const double perplexity,
                                     double* row_p) {
   const int k = distances.ncol();
+  if (k > 0 && perplexity == k) {
+    std::fill(row_p, row_p + k, 1.0 / static_cast<double>(k));
+    return;
+  }
   std::fill(row_p, row_p + k, 0.0);
 
   double min_d2 = DBL_MAX;
@@ -1598,6 +1603,13 @@ void compute_tsne_transform_gradient_2d_flat(const std::vector<double>& referenc
   });
 }
 
+// A padded final shard can end past INT_MAX even when all row IDs fit.
+constexpr int resident_tsne_block_end(int first, int block, int n) {
+  return first + std::min(block, n - first);
+}
+static_assert(resident_tsne_block_end(INT_MAX / 2 + 1, INT_MAX / 2 + 1,
+              INT_MAX) == INT_MAX, "Last t-SNE shard must not wrap");
+
 } // namespace
 
 #if defined(FASTEMBEDR_HAS_CUDA) && defined(FASTEMBEDR_HAS_NCCL)
@@ -1661,7 +1673,9 @@ List knn_tsne_opentsne_cuda_multigpu_cpp(
       (n_components != 2 && n_components != 3) ||
       devices.size() < 2 || devices.size() > n ||
       early_iter < 0 || normal_iter < 0 ||
-      early_iter + normal_iter < 1 || perplexity <= 0 ||
+      early_iter > INT_MAX - normal_iter ||
+      early_iter + normal_iter < 1 || !std::isfinite(perplexity) ||
+      perplexity <= 0 || perplexity > k ||
       early_exag <= 0 || exag <= 0 || min_gain <= 0 ||
       (!learning_rate_auto && learning_rate <= 0)) {
     Rcpp::stop("Invalid resident multi-GPU t-SNE request.");
@@ -1684,19 +1698,44 @@ List knn_tsne_opentsne_cuda_multigpu_cpp(
     context(raw, fastembedr_massive_tsne_multigpu_destroy);
   const auto context_end = std::chrono::steady_clock::now();
   auto shard_upload_end = context_end;
+  bool uniform = n_components == 2 && perplexity == k;
+  std::vector<float> layout;
   if (n_components == 2) {
-    const int offset = resolve_index_offset(indices);
     const bool float_input = is_float32_s4(distances);
     IntegerMatrix payload;
+    NumericMatrix matrix;
     const void* distance_data = nullptr;
     if (float_input) {
       payload = float32_data_slot(distances);
       distance_data = payload.begin();
     } else {
-      NumericMatrix matrix(distances);
+      matrix = NumericMatrix(distances);
       distance_data = matrix.begin();
     }
     const int* index_data = indices.begin();
+    int offset;
+    if (uniform) {
+      std::vector<TsneUniformScan> scans(threads);
+      parallel_for(n, threads, [&](int first, int last, int worker) {
+        TsneUniformScan local;
+        if (float_input)
+          local.scan<float>(index_data, distance_data, n, k,
+            first, last);
+        else
+          local.scan<double>(index_data, distance_data, n, k,
+            first, last);
+        scans[worker] = local;
+      });
+      TsneUniformScan scan;
+      for (const auto& part : scans) scan.merge(part);
+      if (!scan.valid())
+        Rcpp::stop("Invalid multi-GPU t-SNE neighbor or distance.");
+      offset = scan.offset();
+      // Self edges change the row denominator. Use the regular solver.
+      uniform = scan.self_free();
+    } else {
+      offset = resolve_index_offset(indices);
+    }
     std::vector<std::future<std::string>> uploads;
     uploads.reserve(devices.size());
     for (int rank = 0; rank < devices.size(); ++rank) {
@@ -1705,13 +1744,16 @@ List knn_tsne_opentsne_cuda_multigpu_cpp(
           const int status = fastembedr_massive_tsne_multigpu_knn_upload(
             context.get(), rank, k, offset, index_data,
             distance_data, float_input ? 4 : 8,
-            static_cast<float>(perplexity));
+            static_cast<float>(perplexity), uniform);
           if (status == 0) return {};
           const char* error = fastembedr_cuda_embedding_last_error();
           return error != nullptr && error[0] != '\0' ?
             std::string(error) : "CUDA KNN shard upload failed";
         }));
     }
+    // Pack the independent starting layout while the GPUs load graph
+    // shards. Both input matrices stay rooted until all futures complete.
+    layout = copy_distances_float_sexp(y_init, threads);
     std::string upload_error;
     for (auto& upload : uploads) {
       try {
@@ -1730,18 +1772,20 @@ List knn_tsne_opentsne_cuda_multigpu_cpp(
       fastembedr_massive_tsne_multigpu_knn_ready(context.get()));
   }
   const auto affinity_end = std::chrono::steady_clock::now();
-  auto layout = copy_distances_float_sexp(y_init, threads);
+  if (n_components == 3)
+    layout = copy_distances_float_sexp(y_init, threads);
   if (std::any_of(layout.begin(), layout.end(),
       [](float value) { return !std::isfinite(value); })) {
     Rcpp::stop("Initial t-SNE coordinates must be finite.");
   }
   constexpr int transfer_rows = 1000000;
-  for (int first = 0; first < n; first += transfer_rows) {
-    const int rows = std::min(transfer_rows, n - first);
+  for (int first = 0; first < n;) {
+    const int last = resident_tsne_block_end(first, transfer_rows, n);
     resident_tsne_cuda_check(
       fastembedr_massive_tsne_multigpu_upload(context.get(), 0,
-        first, rows, layout.data() +
+        first, last - first, layout.data() +
           static_cast<std::size_t>(first) * n_components));
+    first = last;
   }
   const auto layout_upload_end = std::chrono::steady_clock::now();
   double fft_seconds = 0.0;
@@ -1754,7 +1798,7 @@ List knn_tsne_opentsne_cuda_multigpu_cpp(
   std::vector<unsigned long long> rank_edges(devices.size());
   for (int rank = 0; rank < devices.size(); ++rank) {
     const int first = rank * block_rows;
-    const int last = std::min(n, first + block_rows);
+    const int last = resident_tsne_block_end(first, block_rows, n);
     rank_edges[rank] = n_components == 2 ?
       static_cast<unsigned long long>(last - first) * k :
       graph.row_ptr[last] - graph.row_ptr[first];
@@ -1795,7 +1839,7 @@ List knn_tsne_opentsne_cuda_multigpu_cpp(
       std::vector<std::future<void>> pending;
       for (int rank = 0; rank < devices.size(); ++rank) {
         const int first = rank * block_rows;
-        const int last = std::min(n, first + block_rows);
+        const int last = resident_tsne_block_end(first, block_rows, n);
         pending.emplace_back(std::async(std::launch::async,
           [&, rank, first, last, phase_exag]() {
             resident_tsne_attract(context.get(), graph, rank,
@@ -1821,12 +1865,19 @@ List knn_tsne_opentsne_cuda_multigpu_cpp(
     Rcpp::checkUserInterrupt();
   }
   const auto optimization_end = std::chrono::steady_clock::now();
-  for (int first = 0; first < n; first += transfer_rows) {
-    const int rows = std::min(transfer_rows, n - first);
+  NumericVector device_attraction(n_components == 2 ? devices.size() : 0);
+  if (n_components == 2) {
+    resident_tsne_cuda_check(
+      fastembedr_massive_tsne_multigpu_attraction_seconds(
+        context.get(), devices.size(), device_attraction.begin()));
+  }
+  for (int first = 0; first < n;) {
+    const int last = resident_tsne_block_end(first, transfer_rows, n);
     resident_tsne_cuda_check(
       fastembedr_massive_tsne_multigpu_download(context.get(), 0,
-        first, rows, layout.data() +
+        first, last - first, layout.data() +
           static_cast<std::size_t>(first) * n_components));
+    first = last;
   }
   const auto layout_download_end = std::chrono::steady_clock::now();
   NumericMatrix output(n, n_components);
@@ -1840,13 +1891,20 @@ List knn_tsne_opentsne_cuda_multigpu_cpp(
   const auto seconds = [](auto first, auto last) {
     return std::chrono::duration<double>(last - first).count();
   };
+  const int grid = n_components == 2 ?
+    fastembedr_cuda_opentsne_fft_grid_size(n) : (n < 5000 ? 16 : 64);
   return List::create(
     Rcpp::Named("Y") = output,
     Rcpp::Named("optimizer") = "cuda_resident_coordinated_nccl",
+    Rcpp::Named("fft_grid_size") = grid,
+    Rcpp::Named("fft_ownership") = "coordinator_global_fft",
+    Rcpp::Named("per_device_repulsion_rows") =
+      tsne_repulsion_rows(n, devices.size()),
     Rcpp::Named("repulsion") = n_components == 3 ?
       "fft_grid_3d" : "fft_grid",
     Rcpp::Named("precision") = "float32",
-    Rcpp::Named("probabilities") = n_components == 2 ?
+    Rcpp::Named("probabilities") = uniform ?
+      "implicit_uniform_cuda_shards" : n_components == 2 ?
       "symmetric_sparse_knn_cuda_shards" :
       "symmetric_sparse_knn_host_linear",
     Rcpp::Named("affinity_upload_mode") = n_components == 2 ?
@@ -1867,6 +1925,7 @@ List knn_tsne_opentsne_cuda_multigpu_cpp(
         seconds(affinity_end, layout_upload_end),
       Rcpp::Named("iteration_begin") = begin_seconds,
       Rcpp::Named("iteration_attract") = attract_seconds,
+      Rcpp::Named("per_device_attraction") = device_attraction,
       Rcpp::Named("iteration_finish") = finish_seconds,
       Rcpp::Named("layout_download") =
         seconds(optimization_end, layout_download_end),
@@ -1876,12 +1935,13 @@ List knn_tsne_opentsne_cuda_multigpu_cpp(
     Rcpp::Named("optimization_elapsed_sec") =
       seconds(affinity_end, optimization_end),
     Rcpp::Named("native_total_elapsed_sec") = seconds(started, finished),
-    Rcpp::Named("graph_cache_mode") = n_components == 2 ?
+    Rcpp::Named("graph_cache_mode") = uniform ?
+      "resident_uniform_ids" : n_components == 2 ?
       "resident_knn_shards" : cached ?
       "resident_device_shards" : "staged_batches",
     Rcpp::Named("graph_cache_bytes") = n_components == 2 ?
       static_cast<double>(n) * k *
-        (is_float32_s4(distances) ? 12.0 : 16.0) : cached ?
+        (uniform ? 4.0 : is_float32_s4(distances) ? 12.0 : 16.0) : cached ?
       static_cast<double>(graph.col.size()) * 12.0 : 0.0,
     Rcpp::Named("gpu_devices") = devices,
     Rcpp::Named("per_device_attraction_edges") = attraction_edges);

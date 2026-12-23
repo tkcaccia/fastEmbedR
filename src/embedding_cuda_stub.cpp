@@ -9,8 +9,13 @@ using Rcpp::NumericMatrix;
 using Rcpp::NumericVector;
 
 extern "C" void* fastembedr_massive_pca_cuda_create(
-    int, int, int, const float*, const float*, const float*) {
+    int, int, int, const float*, const float*, const float*, bool) {
   return nullptr;
+}
+
+extern "C" int fastembedr_resident_pca_cuda_cross(
+    void*, const float*, int, double*) {
+  return 1;
 }
 
 extern "C" int fastembedr_massive_pca_cuda_cross(
