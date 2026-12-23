@@ -79,10 +79,24 @@ CUDA results include host-call stage times. In coordinated CUDA fits,
 }
 \description{
 Optimizes a normalized symmetric CSR affinity graph from disk.
-The CPU optimizer keeps its float32 coordinates and update state in RAM,
-reads the affinities in bounded row blocks, and writes the final
-coordinates to a file. It supports 2D and 3D FFT repulsion and uses 64-bit
-row indexing for wide CSR layouts. CUDA streams affinities through a 2D or 3D
+The CPU optimizer keeps coordinates and update state in RAM and writes
+the final coordinates to disk. It normally reads the graph in bounded
+row blocks. It supports 2D and 3D FFT repulsion and uses 64-bit row
+indexing for wide CSR layouts.
+}
+\details{
+For 2D CPU fits with 30 neighbors and perplexity 30, each affinity has
+one of two weights. A reciprocal edge has twice the weight of a one-way
+edge. The optimizer can cache the graph in RAM by marking reciprocal
+edges in the high bit of each 32-bit neighbor ID. Row offsets remain
+64-bit. The on-disk graph and the order of neighbors are unchanged.
+The cache requires a float32 layout below 64 MiB, at least 64 remaining
+iterations and room for the optimizer and cache within 80\% of the smaller
+of available RAM and the requested RAM limit. The optimizer checks these
+conditions again on resume. A fit that used the cache can therefore
+resume from the same checkpoint by reading the graph in blocks.
+
+CUDA streams affinities through a 2D or 3D
 FFT optimizer. Metal maps the complete read-only graph into shared memory
 for its 2D or 3D FFT optimizer, or streams bounded graph chunks from SSD.
 Metal retains coordinates and update state in memory and reserves space

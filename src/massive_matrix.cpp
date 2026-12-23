@@ -9924,6 +9924,8 @@ List massive_tsne_optimize_cuda_cpp(
   const auto started = std::chrono::steady_clock::now();
   const auto graph_edges = direct ? compact_edges : graph->edges();
   constexpr int validation_rows = 65536;
+  int reverse_rows = 0;
+  double reverse_bytes = 0;
   double compact_prepare_seconds = 0.0;
   double graph_upload_bytes = 0.0;
   if (direct) {
@@ -9964,6 +9966,9 @@ List massive_tsne_optimize_cuda_cpp(
       first += rows;
       Rcpp::checkUserInterrupt();
     }
+    massive_tsne_cuda_check(fastembedr_massive_tsne_cuda_ids_reverse(
+      context.get(), graph_cache_budget, total - start_iter, &reverse_rows,
+      &reverse_bytes));
     compact_prepare_seconds = std::chrono::duration<double>(
       std::chrono::steady_clock::now() - started).count();
   }
@@ -10333,11 +10338,13 @@ List massive_tsne_optimize_cuda_cpp(
     Rcpp::Named("per_device_expected_edges") = expected_edges,
     Rcpp::Named("owner_wall_seconds") = owner_wall_seconds,
     Rcpp::Named("device_graph_cache_bytes") =
-      direct ? 4.0 * cached_rows * kTsneCompactDegree :
+      direct ? 4.0 * cached_rows * kTsneCompactDegree + reverse_bytes :
       coo_cache ? 12.0 * graph_edges : 8.0 * csr_capacity,
     Rcpp::Named("compact_ids") = direct,
     Rcpp::Named("neighbor_corrections_applied") = !corrected.empty(),
     Rcpp::Named("compact_cached_rows") = cached_rows,
+    Rcpp::Named("reverse_rows") = reverse_rows,
+    Rcpp::Named("reverse_bytes") = reverse_bytes,
     Rcpp::Named("compact_prepare_seconds") = compact_prepare_seconds,
     Rcpp::Named("compact_graph_io") = List::create(
       Rcpp::Named("prefetch") = prefetch != nullptr,

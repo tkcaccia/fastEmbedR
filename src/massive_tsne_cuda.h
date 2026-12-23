@@ -11,6 +11,8 @@ extern "C" int fastembedr_massive_tsne_cuda_ids_prepare(
     void* context, std::uint64_t cached_rows);
 extern "C" int fastembedr_massive_tsne_cuda_ids_upload(
     void* context, int first, int rows, const void* ids);
+extern "C" int fastembedr_massive_tsne_cuda_ids_reverse(
+    void* raw, double budget, int iterations, int* rows, double* bytes);
 extern "C" int fastembedr_massive_tsne_cuda_ids_host_slot(
     void* context, int ahead, void** output);
 extern "C" int fastembedr_massive_tsne_cuda_ids_attract(

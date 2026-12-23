@@ -1,10 +1,23 @@
 #' Optimize experimental disk-backed t-SNE affinities
 #'
 #' Optimizes a normalized symmetric CSR affinity graph from disk.
-#' The CPU optimizer keeps its float32 coordinates and update state in RAM,
-#' reads the affinities in bounded row blocks, and writes the final
-#' coordinates to a file. It supports 2D and 3D FFT repulsion and uses 64-bit
-#' row indexing for wide CSR layouts. CUDA streams affinities through a 2D or 3D
+#' The CPU optimizer keeps coordinates and update state in RAM and writes
+#' the final coordinates to disk. It normally reads the graph in bounded
+#' row blocks. It supports 2D and 3D FFT repulsion and uses 64-bit row
+#' indexing for wide CSR layouts.
+#'
+#' For 2D CPU fits with 30 neighbors and perplexity 30, each affinity has
+#' one of two weights. A reciprocal edge has twice the weight of a one-way
+#' edge. The optimizer can cache the graph in RAM by marking reciprocal
+#' edges in the high bit of each 32-bit neighbor ID. Row offsets remain
+#' 64-bit. The on-disk graph and the order of neighbors are unchanged.
+#' The cache requires a float32 layout below 64 MiB, at least 64 remaining
+#' iterations and room for the optimizer and cache within 80% of the smaller
+#' of available RAM and the requested RAM limit. The optimizer checks these
+#' conditions again on resume. A fit that used the cache can therefore
+#' resume from the same checkpoint by reading the graph in blocks.
+#'
+#' CUDA streams affinities through a 2D or 3D
 #' FFT optimizer. Metal maps the complete read-only graph into shared memory
 #' for its 2D or 3D FFT optimizer, or streams bounded graph chunks from SSD.
 #' Metal retains coordinates and update state in memory and reserves space
@@ -67,6 +80,8 @@ massive_tsne_optimize <- function(graph, init, output,
         " rows; ", graph$n_edges, " edges; backend=", backend)
     saved <- massive_tsne_checkpoint_prepare(plan, checkpoint,
         resume, checkpoint_every)
+    if (backend == "cpu")
+        plan <- massive_tsne_cpu_cache(plan, graph, saved, memory_limit)
     narrow <- backend != "cpu" && is.null(plan$packed_graph)
     rows <- if (narrow) as.integer(graph$n_vertices) else
         as.double(graph$n_vertices)
@@ -88,6 +103,26 @@ massive_tsne_optimize <- function(graph, init, output,
     result <- massive_tsne_result(plan, graph, init, fit, saved)
     if (!is.null(saved$sidecar)) unlink(c(saved$latest(), saved$sidecar))
     result
+}
+
+massive_tsne_cpu_cache <- function(plan, graph, saved, memory_limit) {
+    n <- as.double(graph$n_vertices)
+    left <- plan$early_iter + plan$normal_iter - saved$iteration
+    if (!identical(graph$weight_method, "tsne_compact_affinity") ||
+        !identical(graph$index_dtype, "uint32") ||
+        !isTRUE(graph$symmetrized) || !isTRUE(graph$source_k == 30) ||
+        !isTRUE(graph$perplexity == 30) || plan$dimensions != 2 ||
+        n <= 30 || n >= 2^23 || left < 64 || graph$n_edges < 30 * n ||
+        graph$n_edges > 60 * n) return(plan)
+    # Reserve even a fully asymmetric graph and one float32 staging tile.
+    peak <- plan$peak_ram + 8 * (n + 1) + 4 * 60 * n + 4 * 65536
+    available <- massive_available_ram_bytes()
+    if (!is.finite(available) || available <= 0 ||
+        peak > 0.8 * massive_auto_memory_limit(memory_limit, available))
+        return(plan)
+    plan$peak_ram <- peak
+    plan$graph_access <- "cached_uniform_csr"
+    plan
 }
 
 massive_tsne_native_fit <- function(args, plan, saved, backend) {
@@ -113,7 +148,7 @@ massive_tsne_native_fit <- function(args, plan, saved, backend) {
                 saved$progress, plan$graph_access,
                 plan$edge_chunk_capacity, plan$neighbor_corrections))))
     }
-    if (identical(plan$graph_access, "resident_ids"))
+    if (plan$graph_access %in% c("resident_ids", "cached_uniform_csr"))
         args[[4L]] <- plan$graph_access
     fit <- do.call(massive_tsne_optimize_cpp, c(args,
         list(plan$workers, saved$iteration, saved$state_path,
@@ -248,11 +283,28 @@ massive_tsne_cuda_resources <- function(resources, plan, fit) {
     if (isTRUE(fit$compact_ids)) {
         resources$graph_feeder <- "compact_ids_device_and_host"
         resources$compact_cached_rows <- fit$compact_cached_rows
+        resources$reverse_rows <- fit$reverse_rows
+        resources$reverse_bytes <- fit$reverse_bytes
         resources$compact_prepare_seconds <- fit$compact_prepare_seconds
         resources$compact_graph_io <- fit$compact_graph_io
         resources$graph_upload_payload_bytes <- fit$graph_upload_payload_bytes
-        resources$pinned_batch_bytes <- 8 * plan$edge_capacity
+        resources$pinned_batch_bytes <-
+            if (fit$compact_cached_rows == plan$n_vertices) 0 else
+                8 * plan$edge_capacity
     }
+    resources
+}
+
+massive_tsne_cpu_resources <- function(resources, plan, graph, fit) {
+    cached <- identical(plan$graph_access, "cached_uniform_csr")
+    if (!cached && !massive_tsne_is_direct(graph)) return(resources)
+    resources$graph_access <- plan$graph_access
+    resources$streaming_scope <- if (cached) "graph_preparation" else "none"
+    ids <- if (cached) 4 * graph$n_edges else 2 * resources$graph_bytes
+    resources$resident_index_bytes <- ids + 8 * (graph$n_vertices + 1)
+    resources$compact_prepare_seconds <- fit$graph_prepare_seconds
+    resources$attraction_lookahead <- fit$resident_attraction_lookahead
+    resources$attraction_premerged <- fit$resident_attraction_premerged
     resources
 }
 
@@ -266,15 +318,8 @@ massive_tsne_result_resources <- function(plan, graph, fit, saved) {
             fit$n_threads else NULL)
     if (identical(plan$backend, "cuda"))
         resources <- massive_tsne_cuda_resources(resources, plan, fit)
-    if (identical(plan$backend, "cpu") && massive_tsne_is_direct(graph)) {
-        resources$graph_access <- "resident_ids"
-        resources$streaming_scope <- "none"
-        resources$resident_index_bytes <- 2 * resources$graph_bytes +
-            8 * (graph$n_vertices + 1)
-        resources$compact_prepare_seconds <- fit$graph_prepare_seconds
-        resources$attraction_lookahead <- fit$resident_attraction_lookahead
-        resources$attraction_premerged <- fit$resident_attraction_premerged
-    }
+    if (identical(plan$backend, "cpu"))
+        resources <- massive_tsne_cpu_resources(resources, plan, graph, fit)
     if (identical(plan$backend, "metal")) {
         resources$graph_access <- switch(plan$graph_access,
             stream = "bounded_stream", stream_ids = "bounded_stream_ids",

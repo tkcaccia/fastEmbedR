@@ -8893,31 +8893,61 @@ struct CompactTsneCudaUpload {
   bool used = false;
 };
 
+// File IDs are one-based and row-major. A cached reverse row holds
+// zero-based source IDs. Both arrays stay on the device for the fit.
+template<bool Fill>
+__global__ void tsne_compact_transpose(TsneIncoming graph, int covered,
+    TsneOffset* count, std::size_t edges) {
+  const auto pos = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (pos >= edges) return;
+  const int j = graph.out[pos] - 1;
+  if (j >= covered) return;
+  const auto slot = atomicAdd(count + j, 1ull);
+  if (Fill) graph.in[graph.row[j] + slot] = int(pos / kTsneCompactDegree);
+}
+
+template<bool Reverse>
 __global__ void massive_tsne_compact_attraction(const int* ids,
-    const float* current, float* gradient, int first, int rows, float mass) {
+    const float* current, float* gradient, int first, int rows, float mass,
+    TsneIncoming graph = {}, int covered = 0) {
   const int lane = threadIdx.x & 31;
   const auto local = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (local >= static_cast<unsigned int>(rows)) return;
-  const auto from = 2 * (static_cast<std::size_t>(first) + local);
+  const auto i = std::size_t(first) + local;
+  const bool owner = Reverse && i < std::size_t(covered);
+  const auto from = 2 * i;
+  const auto start = owner ? graph.row[i] : 0;
+  const auto degree = kTsneCompactDegree +
+    (owner ? graph.row[i + 1] - start : 0);
   float dx = 0.0f, dy = 0.0f;
-  if (lane < kTsneCompactDegree) {
-    const auto to = 2 * std::size_t(
-      ids[std::size_t(local) * kTsneCompactDegree + lane] - 1);
-    dx = current[from] - current[to];
-    dy = current[from + 1] - current[to + 1];
-    const float weight = mass / (1.0f + dx * dx + dy * dy);
-    dx *= weight;
-    dy *= weight;
-    atomicAdd(gradient + to, -dx);
-    atomicAdd(gradient + to + 1, -dy);
+  for (TsneOffset p = lane; p < degree; p += 32) {
+    const int j = p < kTsneCompactDegree ?
+      ids[std::size_t(local) * kTsneCompactDegree + p] - 1 :
+      graph.in[start + p - kTsneCompactDegree];
+    const auto to = 2 * std::size_t(j);
+    const float x = current[from] - current[to];
+    const float y = current[from + 1] - current[to + 1];
+    const float weight = mass / (1.0f + x * x + y * y);
+    const float fx = x * weight, fy = y * weight;
+    dx += fx;
+    dy += fy;
+    if (!Reverse || (p < kTsneCompactDegree && j >= covered)) {
+      atomicAdd(gradient + to, -fx);
+      atomicAdd(gradient + to + 1, -fy);
+    }
   }
   for (int step = 16; step > 0; step >>= 1) {
     dx += __shfl_down_sync(0xffffffffu, dx, step);
     dy += __shfl_down_sync(0xffffffffu, dy, step);
   }
   if (lane == 0) {
-    atomicAdd(gradient + from, dx);
-    atomicAdd(gradient + from + 1, dy);
+    if (owner) {
+      gradient[from] += dx;
+      gradient[from + 1] += dy;
+    } else {
+      atomicAdd(gradient + from, dx);
+      atomicAdd(gradient + from + 1, dy);
+    }
   }
 }
 
@@ -8936,6 +8966,8 @@ struct MassiveTsneCudaContext {
   std::array<CompactTsneCudaUpload, 2> compact_uploads;
   std::size_t compact_slot = 0;
   std::uint64_t compact_rows = 0;
+  TsneIncoming reverse;
+  int reverse_rows = 0;
   bool csr_validation_pending = false;
   cudaStream_t csr_transfer = nullptr;
   std::array<TsneCsrUpload, 2> csr_uploads{};
@@ -9016,6 +9048,7 @@ struct MassiveTsneCudaContext {
       if (slot.host) cudaFreeHost(slot.host);
     }
     if (compact_transfer) cudaStreamDestroy(compact_transfer);
+    if (reverse.row) cudaFree(reverse.row);
     if (fft3d != 0) cufftDestroy(fft3d);
     if (repulsion_start != nullptr) cudaEventDestroy(repulsion_start);
     if (repulsion_end != nullptr) cudaEventDestroy(repulsion_end);
@@ -9284,6 +9317,86 @@ extern "C" int fastembedr_massive_tsne_cuda_ids_upload(
     check_cuda(cudaStreamSynchronize(ctx.stream), "CUDA compact cache ready");
 }
 
+extern "C" int fastembedr_massive_tsne_cuda_ids_reverse(
+    void* raw, double budget, int iterations, int* rows, double* bytes) {
+  auto& c = *static_cast<MassiveTsneCudaContext*>(raw);
+  *rows = 0;
+  *bytes = 0;
+  const auto n = std::size_t(c.n);
+  if (c.compact_rows != n || iterations < 64) return 0;
+  const auto edges = n * kTsneCompactDegree;
+  const auto spare = budget - sizeof(int) * edges;
+  constexpr auto row_bytes = 4 * kTsneCompactDegree + sizeof(TsneOffset);
+  if (spare <= sizeof(TsneOffset)) return 0;
+  int device, l2;
+  std::size_t available, total;
+  if (check_cuda(cudaGetDevice(&device), "compact t-SNE device") ||
+      check_cuda(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize,
+        device), "compact t-SNE L2") ||
+      check_cuda(cudaMemGetInfo(&available, &total), "compact free memory"))
+    return 1;
+  const auto room = std::min(double(available - available / 20), spare);
+  if (16 * n <= std::size_t(l2) || room <= sizeof(TsneOffset)) return 0;
+  const auto slots = std::min(n,
+    std::size_t((room - sizeof(TsneOffset)) / row_bytes));
+  if (slots * 3 < n) return 0;
+  auto& g = c.reverse;
+  auto* cursor = reinterpret_cast<TsneOffset*>(c.gradient);
+  std::size_t scratch = 0;
+  if (check_cuda(cub::DeviceScan::InclusiveSum(nullptr, scratch, cursor,
+        cursor, int(slots), c.stream), "size compact reverse scan")) return 1;
+  if (scratch > n * sizeof(TsneOffset)) return 0;
+  const auto size = slots * row_bytes + sizeof(TsneOffset);
+  const auto directory = (slots + 1) * sizeof(TsneOffset);
+  const auto status = cudaMalloc(&g.row, size);
+  if (status == cudaErrorMemoryAllocation) {
+    cudaGetLastError();
+    g.row = nullptr;
+    return 0;
+  }
+  if (check_cuda(status, "allocate compact reverse") ||
+      check_cuda(cudaMemsetAsync(g.row, 0, directory, c.stream),
+        "clear compact incoming counts")) return 1;
+  g.out = c.graph_cache;
+  g.in = reinterpret_cast<int*>(g.row + slots + 1);
+  const unsigned blocks = unsigned((edges - 1) / 256 + 1);
+  tsne_compact_transpose<false><<<blocks, 256, 0, c.stream>>>(
+    g, int(slots), g.row + 1, edges);
+  if (check_cuda(cudaGetLastError(), "count compact incoming edges") ||
+      check_cuda(cub::DeviceScan::InclusiveSum(c.gradient, scratch,
+        g.row + 1, g.row + 1, int(slots), c.stream),
+        "scan compact incoming edges")) return 1;
+  // Skew can fill the ID space before the last requested row. Keep only
+  // complete rows. The full-coverage case needs a single scalar read.
+  int left = 0, right = int(slots);
+  while (left < right) {
+    const int mid = right == int(slots) ? right :
+      left + (right - left + 1) / 2;
+    TsneOffset end;
+    if (check_cuda(cudaMemcpyAsync(&end, g.row + mid, sizeof(end),
+          cudaMemcpyDeviceToHost, c.stream), "read compact boundary") ||
+        check_cuda(cudaStreamSynchronize(c.stream), "check reverse size"))
+      return 1;
+    if (end <= slots * kTsneCompactDegree) left = mid;
+    else right = mid - 1;
+  }
+  if (left * 3ull < n) {
+    if (check_cuda(cudaFree(g.row), "release compact reverse")) return 1;
+    g = {};
+    return 0;
+  }
+  if (check_cuda(cudaMemsetAsync(cursor, 0, left * sizeof(TsneOffset),
+        c.stream), "reset incoming cursors")) return 1;
+  tsne_compact_transpose<true><<<blocks, 256, 0, c.stream>>>(
+    g, left, cursor, edges);
+  if (check_cuda(cudaGetLastError(), "fill compact reverse") ||
+      check_cuda(cudaStreamSynchronize(c.stream), "compact reverse ready"))
+    return 1;
+  *rows = c.reverse_rows = left;
+  *bytes = double(size);
+  return 0;
+}
+
 extern "C" int fastembedr_massive_tsne_cuda_ids_host_slot(
     void* raw, int ahead, void** output) {
   auto& ctx = *static_cast<MassiveTsneCudaContext*>(raw);
@@ -9332,9 +9445,15 @@ extern "C" int fastembedr_massive_tsne_cuda_ids_attract(
   const float mass = static_cast<float>(exaggeration /
     (2.0 * ctx.n * kTsneCompactDegree));
   constexpr int threads = 256, warp_rows = threads / 32;
-  massive_tsne_compact_attraction<<<
-    (rows - 1) / warp_rows + 1, threads, 0, ctx.stream>>>(
+  const auto blocks = (rows - 1) / warp_rows + 1;
+  if (ctx.reverse_rows) {
+    massive_tsne_compact_attraction<true><<<blocks, threads, 0, ctx.stream>>>(
+      targets, ctx.current, ctx.gradient, first, rows, mass, ctx.reverse,
+      ctx.reverse_rows);
+  } else {
+    massive_tsne_compact_attraction<false><<<blocks, threads, 0, ctx.stream>>>(
       targets, ctx.current, ctx.gradient, first, rows, mass);
+  }
   if (check_cuda(cudaGetLastError(), "CUDA compact attraction launch"))
     return 1;
   if (!slot) return 0;

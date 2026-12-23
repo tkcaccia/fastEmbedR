@@ -4,6 +4,18 @@
   separate host and device memory limits to faissR. The wrapper reports
   when the installed faissR needs an update to enforce those limits.
 
+* File-backed CPU t-SNE can cache the symmetric rank-30 affinity graph
+  in RAM for uniform 2D fits. The cache preserves neighbor order and
+  records mutual edges in the IDs. It is rebuilt on restart only when
+  the memory budget and remaining iterations justify it.
+
+* File-backed 2D t-SNE on one CUDA device can use spare graph cache
+  space to group incoming contributions by destination. This requires a
+  full cache of outgoing rank-30 IDs with uniform weights, enough space
+  for at least one third of the incoming rows, and at least 64 remaining
+  iterations. The result records the number of complete incoming rows
+  and their allocated storage in `reverse_rows` and `reverse_bytes`.
+
 * Resident CPU t-SNE can merge reciprocal neighbors once when using a saved
   32-bit rank-30 graph with uniform affinities. This applies to 2D layouts
   below 64 MiB with at least 64 iterations left. The result records the

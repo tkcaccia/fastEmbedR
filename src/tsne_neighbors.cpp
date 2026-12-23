@@ -47,6 +47,7 @@
 #include "tsne_compact_ids.h"
 #include "embedding_neighbor_corrections.h"
 #include "resident_tsne_attraction.h"
+#include "tsne_cached_csr.h"
 
 extern "C" const char* fastembedr_cuda_embedding_last_error();
 
@@ -2830,7 +2831,20 @@ List massive_tsne_optimize_impl(const std::string& offsets_path,
     Rcpp::stop("CPU t-SNE corrections require resident compact IDs.");
   const EmbeddingNeighborCorrections corrected(corrections, n,
                                                 kTsneCompactDegree);
-  if (compact) {
+  const bool cached = access == "cached_uniform_csr";
+  if (cached) {
+    auto graph = std::make_shared<tsne_cached::Cache>(
+      offsets_path, indices_path, weights_path, n, dims,
+      early_iter + normal_iter - start_iter);
+    attraction_premerged = true;
+    resident = [graph, n, threads](const std::vector<float>& y,
+                                  float exag, std::vector<float>& grad) {
+      parallel_for(n, threads, [&](int first, int last, int) {
+        for (int i = first; i < last; ++i)
+          graph->row(y.data(), grad.data(), exag, i);
+      });
+    };
+  } else if (compact) {
     const auto width = tsne_compact_file_id_bytes(
       n, std::filesystem::file_size(indices_path));
     if (!corrected.empty() && n > INT_MAX)
@@ -2939,9 +2953,10 @@ List massive_tsne_optimize_impl(const std::string& offsets_path,
   const auto elapsed = std::chrono::duration<double>(
     std::chrono::steady_clock::now() - started).count();
   return List::create(
-    Rcpp::Named("backend_used") = compact ?
+    Rcpp::Named("backend_used") = cached ?
+      "native_cpu_fft_graph_cached" : compact ?
       "native_cpu_fft_resident_compact_knn_ids" : "native_cpu_fft_graph_stream",
-    Rcpp::Named("graph_prepare_seconds") = compact ?
+    Rcpp::Named("graph_prepare_seconds") = (cached || compact) ?
       graph_prepare_seconds : 0.0,
     Rcpp::Named("neighbor_corrections_applied") = !corrected.empty(),
     Rcpp::Named("resident_attraction_lookahead") = attraction_lookahead,
