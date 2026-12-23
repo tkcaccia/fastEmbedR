@@ -306,6 +306,21 @@ class DisjointSet {
     return true;
   }
 
+  int root_size(int row) const {
+    return parent_[row] == row ? size_[row] : 0;
+  }
+
+  std::vector<bool> majority_members() {
+    // Union by size leaves the maximum size at a root.
+    const auto largest = std::max_element(size_.begin(), size_.end());
+    if (*largest <= static_cast<int>(size_.size() / 2)) return {};
+    const int root = static_cast<int>(largest - size_.begin());
+    std::vector<bool> members(size_.size());
+    for (int row = 0; row < static_cast<int>(size_.size()); ++row)
+      members[row] = find(row) == root;
+    return members;
+  }
+
  private:
   std::vector<int> parent_;
   std::vector<int> size_;
@@ -4107,7 +4122,11 @@ Rcpp::List knn_connectivity_range_cpp(IntegerMatrix indices,
   std::uint64_t self_edges = 0;
   std::uint64_t invalid_edges = 0;
   int component_count = n;
+  std::vector<bool> members;
   for (int col = 0; col < k; ++col) {
+    // Freeze the large component after the first two neighbors. Components
+    // only merge, so later edges inside this set need no further union.
+    if (col == 2 && component_count > 1) members = dsu.majority_members();
     const int* values = begin + static_cast<std::size_t>(col) * n;
     for (int row = 0; row < n; ++row) {
       const int neighbor = values[row] - index_offset;
@@ -4117,7 +4136,9 @@ Rcpp::List knn_connectivity_range_cpp(IntegerMatrix indices,
         ++self_edges;
       } else {
         ++valid_edges;
-        if (component_count > 1 && dsu.unite(row, neighbor)) {
+        if (component_count > 1 &&
+            (members.empty() || !members[row] || !members[neighbor]) &&
+            dsu.unite(row, neighbor)) {
           --component_count;
         }
       }
@@ -4127,12 +4148,9 @@ Rcpp::List knn_connectivity_range_cpp(IntegerMatrix indices,
   int singleton_count = 0;
   int largest_component_size = n;
   if (component_count > 1) {
-    std::vector<int> component_sizes(static_cast<std::size_t>(n), 0);
-    for (int row = 0; row < n; ++row) {
-      ++component_sizes[static_cast<std::size_t>(dsu.find(row))];
-    }
     largest_component_size = 0;
-    for (int size : component_sizes) {
+    for (int row = 0; row < n; ++row) {
+      const int size = dsu.root_size(row);
       if (size == 1) ++singleton_count;
       largest_component_size = std::max(largest_component_size, size);
     }

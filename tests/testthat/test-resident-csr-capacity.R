@@ -50,6 +50,27 @@ test_that("connected KNN still counts the remaining inputs", {
     expect_equal(info$invalid_edge_count, 2)
 })
 
+test_that("late bridges in either direction join the large component", {
+    check <- fastEmbedR:::knn_connectivity_range_cpp
+    groups <- c(2:7, 1L, 9L, 8L, 11L, 10L, 12L)
+    bridges <- seq_along(groups)
+    bridges[c(1L, 10L)] <- c(8L, 6L)
+    edges <- cbind(groups, groups, bridges)
+    for (base in 0:1) {
+        graph <- cbind(0L, edges - (1L - base))
+        info <- check(graph, 1L, 3L)
+        expect_identical(info$index_offset, base)
+        expect_identical(info$component_count, 2L)
+        expect_identical(info$largest_component_size, 11L)
+        expect_identical(info$singleton_count, 1L)
+        expect_equal(info$valid_edge_count, 24)
+        expect_equal(info$self_edge_count, 12)
+        joined <- check(cbind(graph, base), 1L, 4L)
+        expect_true(joined$connected)
+        expect_identical(joined$largest_component_size, 12L)
+    }
+})
+
 test_that("resident CSR stage model keeps wide offsets and float32 edges", {
     plan <- fastEmbedR:::umap_resident_csr_stage_bytes(
         50000000, 30, 16L)

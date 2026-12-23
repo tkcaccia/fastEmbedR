@@ -1062,11 +1062,11 @@ trim_supplied_knn <- function(knn, n_neighbors) {
                 call. = FALSE
             )
         }
-        knn$indices <- knn$indices[, seq_len(n_neighbors), drop = FALSE]
-        knn$distances <- knn$distances[
-            , seq_len(n_neighbors),
-            drop = FALSE
-        ]
+        if (n_neighbors < ncol(knn$indices)) {
+            keep <- seq_len(n_neighbors)
+            knn$indices <- knn$indices[, keep, drop = FALSE]
+            knn$distances <- knn$distances[, keep, drop = FALSE]
+        }
     }
     list(
         indices = knn$indices,

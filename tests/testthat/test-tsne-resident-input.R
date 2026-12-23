@@ -107,3 +107,27 @@ test_that("slicing preserves float distances and unambiguous zero IDs", {
     ids[2L, c(2, 3)] <- c(0L, 4L)
     expect_identical(trim(ids)$indices, ids[, 1:2])
 })
+
+test_that("supplied KNN keeps full-width matrices and trims only a prefix", {
+    skip_if_not_installed("float")
+    ids <- matrix(1:12, 4, 3)
+    d <- matrix(seq_len(12) / 10, 4, 3)
+    for (as_distance in list(identity, float::fl)) {
+        knn <- list(indices = ids, distances = as_distance(d), has_self = FALSE)
+        trim <- fastEmbedR:::trim_supplied_knn
+        full <- trim(knn, 3L)
+        expect_identical(full, trim(knn, NULL))
+        expect_identical(full$indices, ids)
+        expect_identical(full$distances, knn$distances)
+        if (capabilities("profmem")) {
+            for (key in c("indices", "distances")) {
+                expect_identical(tracemem(full[[key]]), tracemem(knn[[key]]))
+                untracemem(knn[[key]])
+            }
+        }
+        sub <- trim(knn, 1L)
+        expect_identical(sub$indices, ids[, 1L, drop = FALSE])
+        expect_identical(sub$distances, knn$distances[, 1L, drop = FALSE])
+        expect_error(trim(knn, 4L), "larger")
+    }
+})
