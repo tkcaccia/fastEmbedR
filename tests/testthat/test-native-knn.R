@@ -704,7 +704,8 @@ test_that("file-backed fbin views allow automatic CUDA CAGRA planning", {
             expect_equal(c(n, p), c(view$nrow, view$ncol))
             expect_true(file_backed)
             expect_true(allow_cuda_profile)
-            expect_equal(memory_limit_bytes, 12 * 1024^3)
+            expect_equal(memory_limit_bytes,
+                c(ram = 22, vram = 12) * 1024^3)
             list(backend = backend, method = "cagra_sharded")
         },
         precompute_knn_file_cagra_sharded = function(data, ...) {

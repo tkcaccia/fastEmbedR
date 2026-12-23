@@ -1,5 +1,9 @@
 # fastEmbedR 0.2
 
+* File-backed multi-GPU CUDA CAGRA forwards the CPU worker budget and
+  separate host and device memory limits to faissR. The wrapper reports
+  when the installed faissR needs an update to enforce those limits.
+
 * Resident CPU t-SNE can merge reciprocal neighbors once when using a saved
   32-bit rank-30 graph with uniform affinities. This applies to 2D layouts
   below 64 MiB with at least 64 iterations left. The result records the

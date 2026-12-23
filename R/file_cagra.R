@@ -5,6 +5,18 @@ file_cagra_working_memory <- function(limit, backend) {
     massive_memory_bytes(limit)
 }
 
+file_cagra_limits <- function(limit, backend, shared) {
+    if (backend != "cuda" || !is.list(limit)) return(shared)
+    requested <- fastembedr_memory_component(limit, "ram")
+    vram <- fastembedr_device_memory_limit(limit)
+    if (identical(requested, "available")) {
+        if (is.infinite(vram)) return(shared)
+    } else if (massive_memory_bytes(requested) == vram) return(shared)
+    ram <- massive_auto_memory_limit(limit)
+    if (ram == vram) return(shared)
+    c(ram = unname(ram), vram = unname(vram))
+}
+
 precompute_knn_selected_cagra <- function(data, k, output, selection,
         audit_rows, devices, checkpoint, workers, limit, cuda_auto,
         memory_bytes, format) {
@@ -122,6 +134,20 @@ precompute_knn_spatial_graph <- function(data, paths, selection, audit_rows,
     massive_full_knn_audit(graph, data, audit_rows, setup)
 }
 
+file_cagra_multi_select <- function(request) {
+    build <- get0("cuvs_cagra_wide_file_multi", envir = asNamespace("faissR"),
+        mode = "function", inherits = FALSE)
+    required <- c("build_workers", "merge_workers", "device_limit")
+    if (is.function(build) && all(required %in% names(formals(build))))
+        return(faissr_knn_select_cpp(request))
+    message <- paste("Update faissR to enforce CPU worker and memory limits",
+        "for file-backed multi-GPU CAGRA.")
+    plan <- tryCatch(faissr_knn_select_cpp(request), error = function(e)
+        stop(conditionMessage(e), "\n", message, call. = FALSE))
+    if (identical(plan$method, "cagra_width4")) stop(message, call. = FALSE)
+    plan
+}
+
 precompute_knn_file_cagra <- function(data, k, output, memory_bytes,
         selection, audit_rows, devices, checkpoint, workers = 1L) {
     multi <- length(devices) > 1L && selection$backend == "cuda" &&
@@ -134,9 +160,8 @@ precompute_knn_file_cagra <- function(data, k, output, memory_bytes,
     entry <- if (multi) "cuvs_cagra_wide_file_multi" else if (
         selection$backend == "metal") "metal_cagra_file" else
         "cuvs_cagra_wide_file"
-    builder <- get0(entry, envir = asNamespace("faissR"), inherits = FALSE)
-    if (!is.function(builder)) stop(
-        "The installed faissR lacks file-backed CAGRA support.", call. = FALSE)
+    builder <- get(entry, asNamespace("faissR"), mode = "function",
+        inherits = FALSE)
     profile <- selection$cuda_cagra_profile
     resources <- list(chunk_rows = profile$batch_rows %||%
         (if (multi) 4096L else 1024L),
@@ -144,11 +169,14 @@ precompute_knn_file_cagra <- function(data, k, output, memory_bytes,
         reference_chunk_rows = min(data$nrow, floor(192e6 / (4 * data$ncol))))
     paths <- massive_knn_paths(output, resources$output_bytes)
     identity <- massive_checkpoint_source_identity(data)
+    admission <- selection$cuda_cagra_admission
+    if (!is.null(admission$device_limit_bytes))
+        memory_bytes <- admission$memory_limit_bytes
     arguments <- list(data, k, resources$chunk_rows, memory_bytes,
         selection$target_recall, selection$method == "cagra_width4")
-    if (multi) arguments$devices <- devices
-    if (multi && "merge_workers" %in% names(formals(builder)))
-        arguments$merge_workers <- min(2L, workers)
+    arguments$device_limit <- admission$device_limit_bytes
+    if (multi) arguments <- c(arguments, list(devices = devices,
+        merge_workers = min(2L, workers), build_workers = workers))
     if (!is.null(profile)) arguments$profile <- profile
     index <- do.call(builder, arguments)
     on.exit(index$release(), add = TRUE)
@@ -156,6 +184,7 @@ precompute_knn_file_cagra <- function(data, k, output, memory_bytes,
         index$query_batch_rows %||% resources$chunk_rows
     resources$memory_limit_bytes <-
         index$params$memory_limit_bytes %||% memory_bytes
+    resources$device_limit_bytes <- index$params$device_limit_bytes
     massive_full_knn_assert_source(data, identity)
     setup <- list(paths = paths, k = k, workers = 1L, resources = resources,
         target_recall = selection$target_recall, exact = FALSE,
@@ -251,6 +280,7 @@ file_cagra_shard_index <- function(builder, reference, k, selection) {
             intermediate_degree = resources$intermediate_degree,
             batch_rows = resources$chunk_rows,
             memory_limit_bytes = resources$memory_limit_bytes)
+        arguments$device_limit <- resources$device_limit_bytes
         if (!is.null(resources$builder))
             arguments$profile$builder <- resources$builder
     }

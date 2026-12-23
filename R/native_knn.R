@@ -147,12 +147,10 @@ fastembedr_knn_selection <- function(backend, n, p, k, metric,
         allow_cuda_profile = FALSE, memory_limit_bytes = NULL,
         cuda_devices = NULL, allow_metal_tiled = FALSE) {
     backend <- resolve_embedding_backend(backend)
-    cuda_method <- if (backend == "cuda" && self_query) {
-        getOption("fastEmbedR.cuda_knn_method", "auto")
-    } else "auto"
-    metal_method <- if (backend == "metal" && self_query) {
-        getOption("fastEmbedR.metal_knn_method", "auto")
-    } else "auto"
+    cuda_method <- if (backend == "cuda" && self_query)
+        getOption("fastEmbedR.cuda_knn_method", "auto") else "auto"
+    metal_method <- if (backend == "metal" && self_query)
+        getOption("fastEmbedR.metal_knn_method", "auto") else "auto"
     if (!is.character(cuda_method) || length(cuda_method) != 1L ||
         !cuda_method %in% c("auto", "cagra", "cagra_width4", "cagra_sharded")) {
         stop("Invalid `fastEmbedR.cuda_knn_method` option.", call. = FALSE)
@@ -174,7 +172,9 @@ fastembedr_knn_selection <- function(backend, n, p, k, metric,
         allow_cuda_profile = allow_cuda_profile && !cuda_multi,
         target_recall = fastembedr_target_recall(target_recall))
     if (!is.null(memory_limit_bytes))
-        request$memory_limit_bytes <- memory_limit_bytes
+        request$memory_limit_bytes <- min(memory_limit_bytes)
+    if (length(memory_limit_bytes) == 2L)
+        request$cuda_file_limits <- memory_limit_bytes
     if (backend == "cuda" && (allow_cuda_profile || file_backed))
         request$host_available_bytes <- massive_available_ram_bytes()
     if (cuda_multi && allow_cuda_profile && cuda_method == "auto" &&
@@ -183,12 +183,12 @@ fastembedr_knn_selection <- function(backend, n, p, k, metric,
         request$cuda_device_count <- length(cuda_devices)
         request$cuda_free_bytes <- massive_auto_cuda_free(cuda_devices, n)
     }
-    selection <- faissr_knn_select_cpp(request)
+    selection <- if (cuda_multi && file_backed)
+        file_cagra_multi_select(request) else faissr_knn_select_cpp(request)
     requested <- if (backend == "cuda") cuda_method else metal_method
-    if (requested != "auto" && !identical(selection$method, requested)) {
+    if (requested != "auto" && !identical(selection$method, requested))
         stop("The installed faissR does not support CAGRA selection.",
             call. = FALSE)
-    }
     selection
 }
 
@@ -537,7 +537,7 @@ precompute_knn_backed <- function(data, k, metric, backend, n.cores,
         data$ncol, k, metric, target_recall, file_backed = TRUE,
         allow_ivf = allow,
         memory_limit_bytes = if (!cuda_auto || length(devices) > 1L)
-            memory_bytes,
+            file_cagra_limits(limit, backend, memory_bytes),
         allow_cuda_profile = origin$format %in% c("f32", "fbin") &&
             length(devices) != 1L && !checkpoint && !resume,
         cuda_devices = devices, allow_metal_tiled = !checkpoint && !resume)

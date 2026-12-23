@@ -105,3 +105,93 @@ test_that("CUDA file CAGRA searches disjoint reference shards", {
     expect_true(graph$validated)
     expect_true(is.finite(graph$observed_recall))
 })
+
+test_that("file CAGRA forwards distinct CPU build and merge limits", {
+    skip_if_not_installed("faissR")
+    seen <- NULL
+    testthat::local_mocked_bindings(
+        cuvs_cagra_wide_file_multi = function(..., merge_workers,
+                build_workers) {
+            seen <<- c(merge_workers, build_workers)
+            stop("observed build")
+        }, .package = "faissR")
+    testthat::local_mocked_bindings(
+        massive_knn_paths = function(...) NULL,
+        massive_checkpoint_source_identity = function(...) NULL,
+        .package = "fastEmbedR")
+    selection <- list(backend = "cuda", method = "cagra_width4",
+        target_recall = .99)
+    for (workers in c(1L, 2L, 8L)) {
+        expect_error(fastEmbedR:::precompute_knn_file_cagra(
+            list(nrow = 100001L, ncol = 96L), 30L, "unused", 2^34,
+            selection, 0L, 0:1, FALSE, workers), "observed build")
+        expect_identical(seen, c(min(2L, workers), workers))
+    }
+})
+
+test_that("file CAGRA forwards independent caps and workers together", {
+    skip_if_not_installed("faissR")
+    seen <- NULL
+    testthat::local_mocked_bindings(
+        file_cagra_multi_build_cpp = function(source, k, batch, limit, ...,
+                merge_workers, build_workers) {
+            seen <<- list(batch, limit, merge_workers, build_workers)
+            stop("observed budgets")
+        }, .package = "faissR")
+    testthat::local_mocked_bindings(
+        massive_knn_paths = function(...) NULL,
+        massive_checkpoint_source_identity = function(...) NULL,
+        .package = "fastEmbedR")
+    caps <- list(memory_limit_bytes = 24 * 2^30, device_limit_bytes = 12 * 2^30)
+    profile <- list(graph_degree = 32L, intermediate_degree = 64L,
+        batch_rows = 256L, memory_limit_bytes = caps$memory_limit_bytes,
+        builder = "nn_descent")
+    sel <- list(backend = "cuda", method = "cagra_width4", target_recall = .99,
+        cuda_cagra_admission = caps, cuda_cagra_profile = profile)
+    for (workers in c(1L, 5L, 8L)) {
+        expect_error(fastEmbedR:::precompute_knn_file_cagra(
+            list(nrow = 10000000L, ncol = 96L), 30L, "unused", 12 * 2^30,
+            sel, 0L, 0:1, FALSE, workers), "observed budgets")
+        expect_identical(seen, list(256L, c(ram = 24, vram = 12) * 2^30,
+            min(2L, workers), workers))
+    }
+})
+
+test_that("file CAGRA keeps the scalar guard and forwards paired limits", {
+    limits <- list(ram = 24 * 2^30, vram = 12 * 2^30)
+    testthat::local_mocked_bindings(cuvs_available = function() TRUE,
+        .package = "faissR")
+    testthat::local_mocked_bindings(resolve_embedding_backend = identity,
+        massive_available_ram_bytes = function() 32 * 2^30,
+        massive_auto_cuda_free = function(...) 13 * 2^30,
+        faissr_knn_select_cpp = function(spec) {
+            expect_equal(spec$memory_limit_bytes, limits$vram)
+            expect_equal(spec$cuda_file_limits, unlist(limits))
+            list(backend = "cuda", method = "cagra_width4")
+        },
+        precompute_knn_selected_cagra = function(...) TRUE,
+        .package = "fastEmbedR")
+    src <- list(nrow = 10000003L, ncol = 96L, format = "f32")
+    for (devices in list(NULL, 0:1)) {
+        expect_true(fastEmbedR:::precompute_knn_backed(src, 30L,
+            "euclidean", "cuda", 1L, "unused", limits, devices,
+            FALSE, FALSE, 100L, .99, 0L))
+    }
+})
+
+test_that("old faissR cannot lose multi-GPU file CAGRA limits", {
+    testthat::local_mocked_bindings(
+        cuvs_cagra_wide_file_multi = function(..., merge_workers) NULL,
+        .package = "faissR")
+    outcome <- "ivf"
+    testthat::local_mocked_bindings(faissr_knn_select_cpp = function(spec) {
+        if (outcome == "error") stop("old capacity check")
+        list(method = outcome)
+    }, .package = "fastEmbedR")
+    select <- function() fastEmbedR:::file_cagra_multi_select(list())
+    expect_identical(select()$method, "ivf")
+    outcome <- "cagra_width4"
+    expect_error(select(), "Update faissR")
+    outcome <- "error"
+    expect_error(select(), "old capacity check\nUpdate faissR")
+})
