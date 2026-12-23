@@ -1,5 +1,9 @@
 # fastEmbedR 0.2
 
+* GitHub installs now select the faissR revision that merges ranked
+  candidate lists across file-backed KNN partitions without sorting their
+  union. This change applies to the shared rolling merge.
+
 * Resident multi-GPU CAGRA can distribute disjoint batches of queries when
   faissR can place the same index on each card. The allocation policy and
   query counts are recorded in the KNN result. Parallel construction on

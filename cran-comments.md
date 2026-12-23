@@ -25,6 +25,7 @@ stopifnot(package_version(db["faissR", "Version"]) >= "0.1.3")
 
 ## Preparation check
 
+The checks below used [faissR before the merge update][checked].
 On Linux, `R CMD check --as-cran` completed with 0 errors, 0 warnings
 and 1 note. The note covers the new submission and the development
 `Remotes` field. This field lets `remotes` and `pak` install the same
@@ -46,7 +47,9 @@ steps resolved faissR 0.1.3 in a clean Linux dependency check.
 - The Linux check cannot validate Metal, CUDA, Windows or Apple toolchains.
   Separate hardware tests are required for accelerator claims.
 
-[faiss]: https://github.com/tkcaccia/faissR/commit/d3b3a0dd4d4251682eaf79233c7a89254ed7a1ed
+[faiss]: https://github.com/tkcaccia/faissR/commit/65957da60f739ce2f638223d726d2d09d4b3f751
 [cran]: https://cran.r-project.org/package=faissR
 [checks]: CONTRIBUTING.md
 [extra]: https://github.com/tkcaccia/fastEmbed-extra
+
+[checked]: https://github.com/tkcaccia/faissR/commit/d3b3a0dd4d4251682eaf79233c7a89254ed7a1ed
