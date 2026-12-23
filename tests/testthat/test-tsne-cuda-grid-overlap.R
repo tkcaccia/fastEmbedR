@@ -143,7 +143,9 @@ test_that("one CUDA card uses IDs only on self-free uniform graphs", {
             Y_init = initial, backend = "cuda", devices = 0L,
             early_exaggeration_iter = 0L, n_iter = 2L, auto_config = FALSE)
         expect_true(all(is.finite(as.matrix(x))))
-        attr(x, "fastEmbedR_config")$probabilities
+        cfg <- attr(x, "fastEmbedR_config")
+        expect_identical(cfg$attraction_storage, "direct")
+        cfg$probabilities
     }
     for (convert in list(identity, float::fl)) {
         expect_identical(run(ids, convert(d), k), "implicit_uniform_cuda")

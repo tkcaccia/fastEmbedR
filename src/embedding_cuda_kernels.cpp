@@ -96,6 +96,7 @@ struct KnnPrepParams {
 
 thread_local std::string embedding_last_error;
 thread_local bool last_tsne_cuda_graph_capture = false;
+thread_local bool last_tsne_incoming = false;
 thread_local bool last_umap_cuda_graph_capture = false;
 thread_local int last_umap_union_edges = 0;
 thread_local std::size_t last_umap_union_bytes = 0;
@@ -2645,6 +2646,8 @@ __global__ void opentsne_fft_repulsive_gradient_kernel(const float* current,
   grad[base + 1u] = add ? grad[base + 1u] + gy : gy;
 }
 
+#include "tsne_incoming_rows.cuh"
+
 __global__ void opentsne_sparse_attractive_kernel(const int* indices,
                                                   const float* probabilities,
                                                   const float* current,
@@ -4387,6 +4390,10 @@ extern "C" const char* fastembedr_cuda_workspace_allocator() {
 #else
   return "cuda_legacy_workspace";
 #endif
+}
+
+extern "C" int fastembedr_cuda_last_tsne_incoming() {
+  return last_tsne_incoming;
 }
 
 extern "C" int fastembedr_cuda_last_tsne_graph_capture() {
@@ -10573,6 +10580,7 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
                                             bool uniform = false) {
   embedding_last_error.clear();
   last_tsne_cuda_graph_capture = false;
+  last_tsne_incoming = false;
   last_tsne_affinity_seconds =
     std::numeric_limits<double>::quiet_NaN();
   last_tsne_optimization_seconds =
@@ -10687,13 +10695,34 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
       n, pca_init_p, n_components, pca_init_double != nullptr
     ) :
     0u;
-  const std::size_t workspace_bytes = required_bytes +
+  std::size_t workspace_bytes = required_bytes +
     cufft_work_bytes +
     pca_score_bytes +
     pca_tsvd_workspace_bytes +
     (input_on_device ? 0u : input_items *
       (sizeof(int) + (uniform ? 0u : sizeof(DistanceT)))) +
     32u * 256u;
+  TsneIncoming graph;
+  // Gather when coordinates and gradients outgrow the device cache.
+  // Smaller graphs and short fits do not amortize the extra index.
+  if (uniform && k == 30 && early_exaggeration_iter + n_iter >= 64) {
+    int device, l2;
+    std::size_t available, total, scratch = 0;
+    TsneOffset* counts = nullptr;
+    if (check_cuda(cudaGetDevice(&device), "get t-SNE device") ||
+        check_cuda(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize,
+          device), "get L2 size") ||
+        check_cuda(cudaMemGetInfo(&available, &total), "query memory") ||
+        check_cuda(cub::DeviceScan::InclusiveSum(nullptr, scratch,
+          counts, counts, n), "size incoming scan")) return 1;
+    const auto extra = input_items * sizeof(int) +
+      (std::size_t(n) + 1) * sizeof(TsneOffset);
+    if (2 * embed_bytes > std::size_t(l2) && scratch <= embed_bytes &&
+        workspace_bytes + extra <= available - available / 20u) {
+      workspace_bytes += extra;
+      last_tsne_incoming = true;
+    }
+  }
   CudaWorkspace workspace;
   if (check_embedding_memory_available(workspace_bytes, "CUDA openTSNE FFT-grid allocation preflight")) return 1;
   if (workspace.init(workspace_bytes, "opentsne fft-grid")) {
@@ -10719,6 +10748,13 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
     if (!d_indices_owned || (!uniform && !d_distances_owned)) {
       cleanup();
       return 1;
+    }
+    if (last_tsne_incoming) {
+      graph.in = d_indices_owned;
+      graph.out = workspace.alloc<int>(input_items, "outgoing IDs");
+      graph.row = workspace.alloc<TsneOffset>(
+        std::size_t(n) + 1, "incoming offsets");
+      if (!graph.out || !graph.row) return 1;
     }
     d_indices = d_indices_owned;
     d_distances = d_distances_owned;
@@ -10761,6 +10797,8 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
     return 1;
   }
 
+  if (graph.in && tsne_build_incoming(graph, d_grad, d_current, n, k,
+      index_offset, edge_blocks, threads)) return 1;
   if (has_init) {
     if (check_cuda(cudaMemcpy(d_current, init, embed_bytes, cudaMemcpyHostToDevice), "cudaMemcpy(opentsne init H2D)")) {
       cleanup();
@@ -10881,10 +10919,18 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
                               float current_learning_rate,
                               bool check_launches) -> int {
     if (repulsion.repulsion(check_launches)) return 1;
-    opentsne_sparse_attractive_kernel<<<edge_blocks, threads, 0, stream>>>(
-      d_indices, d_probabilities, d_current, d_grad, n, k,
-      index_offset, n, 0, current_exaggeration, uniform_weight
-    );
+    if (graph.in) {
+      const int blocks = (n - 1) / (threads / 32) + 1;
+      tsne_gather_incoming<<<blocks, threads, 0, stream>>>(
+        graph, reinterpret_cast<const float2*>(d_current),
+        reinterpret_cast<float2*>(d_grad), n, k,
+        current_exaggeration * uniform_weight);
+    } else {
+      opentsne_sparse_attractive_kernel<<<edge_blocks, threads, 0, stream>>>(
+        d_indices, d_probabilities, d_current, d_grad, n, k,
+        index_offset, n, 0, current_exaggeration, uniform_weight
+      );
+    }
     if (check_launches &&
         check_cuda(cudaGetLastError(), "opentsne_sparse_attractive_kernel launch")) {
       return 1;

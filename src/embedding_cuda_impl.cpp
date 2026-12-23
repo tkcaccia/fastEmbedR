@@ -32,6 +32,7 @@ bool fastembedr_cuda_available();
 const char* fastembedr_cuda_embedding_last_error();
 const char* fastembedr_cuda_workspace_allocator();
 int fastembedr_cuda_last_tsne_graph_capture();
+int fastembedr_cuda_last_tsne_incoming();
 int fastembedr_cuda_last_tsne_stage_times(
     double* affinity, double* optimization, double* total);
 int fastembedr_cuda_last_umap_graph_capture();
@@ -1738,6 +1739,8 @@ List knn_tsne_opentsne_cuda_impl(IntegerMatrix indices,
       Rcpp::Named("fft_grid_size") = n_components == 3 ?
         (n < 5000 ? 16 : 64) :
         fastembedr_cuda_opentsne_fft_grid_size(n),
+      Rcpp::Named("attraction_storage") =
+        fastembedr_cuda_last_tsne_incoming() ? "row_gather" : "direct",
       Rcpp::Named("probabilities") = affinity.uniform ?
         "implicit_uniform_cuda" : "symmetric_sparse_knn_cuda",
       Rcpp::Named("n_negatives") = NA_INTEGER,
@@ -1909,6 +1912,8 @@ List knn_tsne_opentsne_cuda_float_impl(IntegerMatrix indices,
     Rcpp::Named("fft_grid_size") = n_components == 3 ?
       (n < 5000 ? 16 : 64) :
       fastembedr_cuda_opentsne_fft_grid_size(n),
+    Rcpp::Named("attraction_storage") =
+      fastembedr_cuda_last_tsne_incoming() ? "row_gather" : "direct",
     Rcpp::Named("probabilities") = affinity.uniform ?
       "implicit_uniform_cuda" : "symmetric_sparse_knn_cuda_float32",
     Rcpp::Named("precision") = "float32",

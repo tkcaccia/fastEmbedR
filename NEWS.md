@@ -1,5 +1,11 @@
 # fastEmbedR 0.2
 
+* Large resident 2D CUDA t-SNE fits on one GPU can gather attraction by
+  row when host-supplied neighbors have uniform weights. The package
+  checks device cache size, iteration count and free memory before
+  building the reverse index. The result records `attraction_storage`
+  as `row_gather` or `direct`. File-backed fits retain bounded storage.
+
 * GitHub installs now select the faissR revision that merges ranked
   candidate lists across file-backed KNN partitions without sorting their
   union. This change applies to the shared rolling merge.

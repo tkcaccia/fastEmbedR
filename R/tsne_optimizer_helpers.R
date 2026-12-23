@@ -367,6 +367,7 @@ opentsne_result_runtime <- function(
         precision = out$precision %||% "float32",
         output_precision = if (return_float32) "float32" else "double",
         probabilities = out$probabilities %||% "symmetric_sparse_knn_cpu",
+        attraction_storage = out$attraction_storage %||% NA_character_,
         n_negatives = out$n_negatives %||% NA_integer_,
         n.cores = out$n_threads_requested %||% out$n_threads,
         n.cores_requested = out$n_threads_requested %||% out$n_threads,
