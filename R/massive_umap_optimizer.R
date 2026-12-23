@@ -440,18 +440,17 @@ massive_umap_cuda_result <- function(result, plan, built,
         if (is.null(plan$devices)) "host_submission_and_wait" else
         "host_pack_copy_enqueue_and_slot_wait"
     if (is.null(plan$devices)) return(result)
-    if (length(plan$devices) > 1L &&
-        (length(built$owner_wall_seconds) != 1L ||
-        !is.finite(built$owner_wall_seconds) ||
-        built$owner_wall_seconds <= 0)) stop(
-        "Coordinated CUDA UMAP lacks owner wall time.",
-        call. = FALSE)
+    wall <- built$owner_wall_seconds
+    final <- isTRUE(result$parameters$resumed_from_epoch == plan$n_epochs)
+    if (length(plan$devices) > 1L && (length(wall) != 1L ||
+        !is.finite(wall) || wall < 0 || (wall == 0 && !final))) stop(
+        "Coordinated CUDA UMAP lacks owner wall time.", call. = FALSE)
     result$resources$per_device_edge_visits <- built$per_device_edge_visits
     result$resources$device_phase_seconds <-
         umap_device_phases(built, built$devices)
     result$resources$per_device_row_visits <-
         built$per_device_row_visits
-    result$resources$owner_wall_seconds <- built$owner_wall_seconds
+    result$resources$owner_wall_seconds <- wall
     result$resources$delta_scale <- built$delta_scale
     result$resources$synchronization_seconds <-
         built$synchronization_seconds
