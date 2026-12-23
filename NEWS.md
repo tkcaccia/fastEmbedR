@@ -1,5 +1,10 @@
 # fastEmbedR 0.2
 
+* Resident CPU t-SNE can merge reciprocal neighbors once when using a saved
+  32-bit rank-30 graph with uniform affinities. This applies to 2D layouts
+  below 64 MiB with at least 64 iterations left. The result records the
+  choice in `resources$attraction_premerged`.
+
 * Large resident 2D CUDA t-SNE fits on one GPU can gather attraction by
   row when host-supplied neighbors have uniform weights. The package
   checks device cache size, iteration count and free memory before

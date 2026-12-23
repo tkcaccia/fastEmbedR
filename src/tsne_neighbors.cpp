@@ -2581,7 +2581,7 @@ template <typename Id>
 class ResidentTsneIds {
  public:
   ResidentTsneIds(const std::string& path, std::uint64_t rows, int threads,
-      int dims, std::uint64_t stored_width,
+      int dims, std::uint64_t stored_width, int remaining,
       const EmbeddingNeighborCorrections& corrections) : rows_(rows) {
     const std::uint16_t order = 1;
     if (*reinterpret_cast<const unsigned char*>(&order) != 1 ||
@@ -2661,12 +2661,43 @@ class ResidentTsneIds {
     weight_ = static_cast<float>(0.5 / static_cast<double>(edges));
     lookahead_ = resident_tsne_prefetch_worthwhile(rows, dims, outgoing_.get(),
       incoming_.get(), offsets_.data());
+    if constexpr (std::is_same_v<Id, std::uint32_t>) {
+      premerged_ = !lookahead_ && resident_tsne_can_premerge(
+        rows, dims, stored_width, remaining);
+      if (premerged_) {
+        parallel_for(rows, threads, [&](std::int64_t begin,
+                                        std::int64_t end, int) {
+          for (auto i = begin; i < end; ++i)
+            tsne_merge_resident_ids(
+              outgoing_.get() + i * kTsneCompactDegree,
+              incoming_.get() + offsets_[i],
+              incoming_.get() + offsets_[i + 1]);
+        });
+      }
+    }
   }
 
+  bool attraction_premerged() const { return premerged_; }
   bool attraction_lookahead() const { return lookahead_; }
 
   void attract(const std::vector<float>& y, int dims, float exaggeration,
                int threads, std::vector<float>& grad) const {
+    if constexpr (std::is_same_v<Id, std::uint32_t>) {
+      if (premerged_) {
+        const float mass = exaggeration * weight_;
+        parallel_for(rows_, threads, [&](std::int64_t begin,
+                                         std::int64_t end, int) {
+          for (auto i = begin; i < end; ++i) {
+            const auto* out = outgoing_.get() + i * kTsneCompactDegree;
+            const auto* tail = incoming_.get() + offsets_[i];
+            const auto* last = incoming_.get() + offsets_[i + 1];
+            tsne_tagged_attraction(y.data(), grad.data(), out, tail, last,
+              i, mass);
+          }
+        });
+        return;
+      }
+    }
     if (lookahead_) {
       if (dims == 2) attract_prefetch<2>(y, exaggeration, threads, grad);
       else attract_prefetch<3>(y, exaggeration, threads, grad);
@@ -2727,6 +2758,7 @@ class ResidentTsneIds {
   std::uint64_t rows_;
   float weight_ = 0.0f;
   bool lookahead_ = false;
+  bool premerged_ = false;
   std::unique_ptr<Id[]> outgoing_, incoming_;
   std::vector<std::uint64_t> offsets_;
 };
@@ -2791,6 +2823,7 @@ List massive_tsne_optimize_impl(const std::string& offsets_path,
                                          std::vector<float>&)>;
   Attraction resident;
   bool attraction_lookahead = false;
+  bool attraction_premerged = false;
   const bool compact = access == "resident_ids";
   const auto resident_id_width = tsne_compact_id_bytes(n);
   if (!compact && corrections != R_NilValue)
@@ -2804,8 +2837,10 @@ List massive_tsne_optimize_impl(const std::string& offsets_path,
       Rcpp::stop("CPU t-SNE corrections require signed 32-bit rows.");
     const auto load = [&](auto id) -> Attraction {
       auto graph = std::make_shared<ResidentTsneIds<decltype(id)>>(
-        indices_path, n, threads, dims, width, corrected);
+        indices_path, n, threads, dims, width,
+        early_iter + normal_iter - start_iter, corrected);
       attraction_lookahead = graph->attraction_lookahead();
+      attraction_premerged = graph->attraction_premerged();
       return [graph, dims, threads](const std::vector<float>& y,
                                    float exag, std::vector<float>& grad) {
         graph->attract(y, dims, exag, threads, grad);
@@ -2910,6 +2945,7 @@ List massive_tsne_optimize_impl(const std::string& offsets_path,
       graph_prepare_seconds : 0.0,
     Rcpp::Named("neighbor_corrections_applied") = !corrected.empty(),
     Rcpp::Named("resident_attraction_lookahead") = attraction_lookahead,
+    Rcpp::Named("resident_attraction_premerged") = attraction_premerged,
     Rcpp::Named("row_index_bits") = static_cast<int>(sizeof(Row) * CHAR_BIT),
     Rcpp::Named("resident_id_index_bits") = compact ?
       static_cast<int>(resident_id_width * CHAR_BIT) : NA_INTEGER,

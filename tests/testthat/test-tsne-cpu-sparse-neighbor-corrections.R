@@ -30,7 +30,7 @@ test_that("resident CPU t-SNE applies sparse corrections before index build", {
     fit <- function(input, workers, name, ...) tsne(input, perplexity = 30,
         Y_init = init, output = file.path(root, paste0(name, ".f32")),
         backend = "cpu", storage = "resident", n.cores = workers,
-        early_exaggeration_iter = 1L, n_iter = 2L, memory_limit = "2GB", ...)
+        early_exaggeration_iter = 1L, n_iter = 63L, memory_limit = "2GB", ...)
     plain <- fit(graph, 1L, "unchanged")
     cores <- if (identical(Sys.getenv("NOT_CRAN"), "true")) c(1L, 4L) else 1L
     for (workers in cores) {
@@ -40,6 +40,7 @@ test_that("resident CPU t-SNE applies sparse corrections before index build", {
         expect_identical(left$backend,
             "native_cpu_fft_resident_compact_knn_ids")
         expect_identical(left$resources$effective_cpu_workers, workers)
+        expect_true(left$resources$attraction_premerged)
         expect_true(left$resources$neighbor_corrections_applied)
         expect_false(right$resources$neighbor_corrections_applied)
         expect_identical(left$parameters$neighbor_repair,
@@ -54,7 +55,7 @@ test_that("resident CPU t-SNE applies sparse corrections before index build", {
     compact <- massive_tsne_saved_direct_ids(sparse, 30L)
     resume_path <- file.path(root, "resume.f32")
     run <- function(input = compact, resume = FALSE) massive_tsne_optimize(
-        input, init, resume_path, early_exaggeration_iter = 1L, n_iter = 2L,
+        input, init, resume_path, early_exaggeration_iter = 1L, n_iter = 63L,
         max_step_norm = 5, n.cores = max(cores), memory_limit = "2GB",
         checkpoint = TRUE, resume = resume, checkpoint_every = 1L)
     checkpoint_prepare <- massive_tsne_checkpoint_prepare
@@ -78,6 +79,7 @@ test_that("resident CPU t-SNE applies sparse corrections before index build", {
     expect_error(run(changed, resume = TRUE), "does not match inputs")
     resumed <- run(resume = TRUE)
     expect_identical(resumed$parameters$resumed_from_iteration, 1L)
+    expect_false(resumed$resources$attraction_premerged)
     expect_true(resumed$resources$neighbor_corrections_applied)
     expect_identical(unname(tools::md5sum(resumed$path)),
         unname(tools::md5sum(left$path)))

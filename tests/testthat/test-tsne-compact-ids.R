@@ -328,6 +328,7 @@ test_that("public resident CPU t-SNE consumes a saved rank-30 graph", {
         expect_identical(fit$resources$graph_access, "resident_ids")
         expect_identical(fit$resources$streaming_scope, "none")
         expect_false(fit$resources$attraction_lookahead)
+        expect_false(fit$resources$attraction_premerged)
         expect_identical(fit$graph_index$row_id_dtype, knn$index_dtype)
         expect_equal(file.size(fit$path), 4 * input$n * dims)
         expect_true(all(is.finite(massive_read_rows(fit, 1L, input$n))))
@@ -379,4 +380,46 @@ test_that("ordinary weighted and in-memory t-SNE keep their storage routes", {
         n_iter = 1L, n.cores = 1L)
     expect_s3_class(resident, "fastEmbedR_embedding")
     expect_true(all(is.finite(resident$layout)))
+})
+
+test_that("premerged CPU t-SNE preserves mutual, one-way and hub rows", {
+    root <- tempfile("cpu-tsne-premerge-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    n <- 101L
+    one <- matrix(seq_len(n), 30L, n, byrow = TRUE)
+    step <- c(-7:-1, 1:23)
+    ids <- (one + step - 1L) %% n + 1L
+    ids[30L, 40:60] <- 1L
+    for (dims in 2:3) {
+        path <- file.path(root, paste0("start", dims, ".f32"))
+        writeBin(sin(seq_len(n * dims)) / 100, path, size = 4L,
+            endian = "little")
+        init <- massive_matrix(path, n, dims)
+        fit <- function(width, early = 63L) {
+            stem <- file.path(root, paste(dims, width, early, sep = "-"))
+            payload <- if (width == 4L) ids else rbind(as.integer(ids), 0L)
+            suffix <- if (width == 4L) ".indices.u32" else ".indices.u64"
+            writeBin(as.integer(payload), paste0(stem, suffix), size = 4L,
+                endian = "little")
+            writeBin(rep(seq_len(30L) / 30, n), paste0(stem, ".distances.f32"),
+                size = 4L, endian = "little")
+            tsne(massive_knn_graph(stem, n, 30L), Y_init = init,
+                perplexity = 30L,
+                n_components = dims, backend = "cpu", storage = "resident",
+                output = paste0(stem, ".f32"), memory_limit = "2GB",
+                learning_rate = 50, early_exaggeration_iter = early,
+                n_iter = 1L, n.cores = 2L)
+        }
+        narrow <- fit(4L)
+        wide <- fit(8L)
+        expect_identical(narrow$resources$attraction_premerged, dims == 2L)
+        expect_false(wide$resources$attraction_premerged)
+        if (dims == 2L)
+            expect_false(fit(4L, 62L)$resources$attraction_premerged)
+        expect_identical(unname(tools::md5sum(narrow$path)),
+            unname(tools::md5sum(wide$path)))
+    }
+    ids[30L, 40L] <- ids[1L, 40L]
+    expect_error(fit(4L, 64L), "duplicate neighbors")
 })

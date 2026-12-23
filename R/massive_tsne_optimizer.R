@@ -273,6 +273,7 @@ massive_tsne_result_resources <- function(plan, graph, fit, saved) {
             8 * (graph$n_vertices + 1)
         resources$compact_prepare_seconds <- fit$graph_prepare_seconds
         resources$attraction_lookahead <- fit$resident_attraction_lookahead
+        resources$attraction_premerged <- fit$resident_attraction_premerged
     }
     if (identical(plan$backend, "metal")) {
         resources$graph_access <- switch(plan$graph_access,
@@ -302,8 +303,7 @@ massive_tsne_result_resources <- function(plan, graph, fit, saved) {
         resources$per_device_attraction_edges <-
             fit$per_device_attraction_edges
     if (!is.null(fit$per_device_expected_edges))
-        resources$per_device_expected_edges <-
-            fit$per_device_expected_edges
+        resources$per_device_expected_edges <- fit$per_device_expected_edges
     resources
 }
 
