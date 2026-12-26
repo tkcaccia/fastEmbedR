@@ -222,3 +222,47 @@ test_that("KNN index-base scan handles missing values without copies", {
     expect_identical(base(matrix(NA_integer_, 2L, 2L), 2L),
         "zero")
 })
+
+test_that("threaded KNN connectivity preserves counts and late bridges", {
+    check <- fastEmbedR:::knn_connectivity_range_cpp
+    n <- 4099L
+    next_id <- c(1L, 3:2049, 2L, 2051:n, 2050L)
+    bridge <- seq_len(n)
+    bridge[2050L] <- 2L
+    ids <- cbind(next_id, next_id, bridge, 1L)
+    bad <- ids - 1L
+    bad[c(1L, n), 4L] <- c(NA_integer_, n)
+    for (graph in list(ids, ids - 1L, bad)) {
+        input <- cbind(0L, graph)
+        for (k in 1:4) {
+            serial <- check(input, 1L, k)
+            threaded <- check(input, 1L, k, 3L)
+            expect_identical(serial$threads, 1L)
+            expect_identical(threaded$threads, 3L)
+            threaded$threads <- serial$threads <- NULL
+            expect_identical(threaded, serial)
+        }
+    }
+    expect_error(check(ids, .Machine$integer.max, 2L), "column range")
+    expect_error(check(ids, 0L, 1L, 0L), "positive")
+})
+
+test_that("resident connectivity respects the resolved worker count", {
+    resolve <- fastEmbedR:::apply_umap_thread_override
+    rule <- fastEmbedR:::apply_umap_connectivity_spectral_rule
+    old <- options(n.cores = 2L)
+    on.exit(options(old))
+    cfg <- list(n_threads = 1L, backend = "cuda")
+    ids <- matrix(rep(c(2:10001, 1L), 30L), ncol = 30L)
+    auto <- rule(resolve(cfg, NULL), ids)
+    explicit <- rule(resolve(cfg, 1L), ids)
+    expect_identical(auto$spectral_connectivity_threads, 2L)
+    expect_identical(explicit$spectral_connectivity_threads, 1L)
+    expect_identical(auto$spectral_n_iter, 20L)
+    expect_identical(auto$spectral_n_iter, explicit$spectral_n_iter)
+    ids[1L, ] <- 1L
+    ids[10001L, ] <- 2L
+    expect_identical(rule(resolve(cfg, NULL), ids)$spectral_n_iter, 25L)
+    ids[2:1001, ] <- 2:1001
+    expect_identical(rule(resolve(cfg, NULL), ids)$spectral_n_iter, 30L)
+})

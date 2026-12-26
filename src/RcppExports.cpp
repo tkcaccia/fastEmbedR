@@ -1710,15 +1710,16 @@ BEGIN_RCPP
 END_RCPP
 }
 // knn_connectivity_range_cpp
-Rcpp::List knn_connectivity_range_cpp(IntegerMatrix indices, int col_start, int n_cols);
-RcppExport SEXP _fastEmbedR_knn_connectivity_range_cpp(SEXP indicesSEXP, SEXP col_startSEXP, SEXP n_colsSEXP) {
+Rcpp::List knn_connectivity_range_cpp(IntegerMatrix indices, int col_start, int n_cols, int n_threads);
+RcppExport SEXP _fastEmbedR_knn_connectivity_range_cpp(SEXP indicesSEXP, SEXP col_startSEXP, SEXP n_colsSEXP, SEXP n_threadsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< IntegerMatrix >::type indices(indicesSEXP);
     Rcpp::traits::input_parameter< int >::type col_start(col_startSEXP);
     Rcpp::traits::input_parameter< int >::type n_cols(n_colsSEXP);
-    rcpp_result_gen = Rcpp::wrap(knn_connectivity_range_cpp(indices, col_start, n_cols));
+    Rcpp::traits::input_parameter< int >::type n_threads(n_threadsSEXP);
+    rcpp_result_gen = Rcpp::wrap(knn_connectivity_range_cpp(indices, col_start, n_cols, n_threads));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -3616,7 +3617,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_faissr_hnsw_index_calibrate_cpp", (DL_FUNC) &_fastEmbedR_faissr_hnsw_index_calibrate_cpp, 8},
     {"_fastEmbedR_faissr_flat_index_build_cpp", (DL_FUNC) &_fastEmbedR_faissr_flat_index_build_cpp, 2},
     {"_fastEmbedR_faissr_flat_index_search_cpp", (DL_FUNC) &_fastEmbedR_faissr_flat_index_search_cpp, 4},
-    {"_fastEmbedR_knn_connectivity_range_cpp", (DL_FUNC) &_fastEmbedR_knn_connectivity_range_cpp, 3},
+    {"_fastEmbedR_knn_connectivity_range_cpp", (DL_FUNC) &_fastEmbedR_knn_connectivity_range_cpp, 4},
     {"_fastEmbedR_umap_graph_csr_cpp", (DL_FUNC) &_fastEmbedR_umap_graph_csr_cpp, 6},
     {"_fastEmbedR_umap_graph_csr_float_cpp", (DL_FUNC) &_fastEmbedR_umap_graph_csr_float_cpp, 8},
     {"_fastEmbedR_umap_graph_csr_binary_union_cpp", (DL_FUNC) &_fastEmbedR_umap_graph_csr_binary_union_cpp, 5},

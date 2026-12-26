@@ -1693,11 +1693,14 @@ fast_knn_umap_prune_min_degree <- function(k) {
     24L
 }
 
-compute_umap_connectivity <- function(indices, col_start, n_neighbors) {
+compute_umap_connectivity <- function(
+    indices, col_start, n_neighbors, n_threads = 1L
+) {
     tryCatch(
-        knn_connectivity_range_cpp(indices, as.integer(col_start), as.integer(
-            n_neighbors
-        )),
+        knn_connectivity_range_cpp(
+            indices, as.integer(col_start), as.integer(n_neighbors),
+            as.integer(n_threads)
+        ),
         error = function(e) {
             structure(
                 list(),
@@ -1715,6 +1718,7 @@ record_umap_connectivity <- function(cfg, stats) {
         return(cfg)
     }
     cfg$spectral_connectivity_checked <- TRUE
+    cfg$spectral_connectivity_threads <- stats$threads
     cfg$graph_connected <- isTRUE(stats$connected)
     cfg$graph_component_count <- as.integer(stats$component_count)
     cfg$graph_largest_component_fraction <- as.numeric(
@@ -1762,9 +1766,7 @@ apply_umap_connectivity_spectral_rule <- function(
         return(cfg)
     }
     stats <- compute_umap_connectivity(
-        indices,
-        col_start,
-        n_neighbors
+        indices, col_start, n_neighbors, cfg$n_threads %||% 1L
     )
     cfg <- record_umap_connectivity(cfg, stats)
     if (!isTRUE(cfg$spectral_connectivity_checked)) {

@@ -405,8 +405,8 @@ faissr_flat_index_search_cpp <- function(index, query, k, n_threads) {
     .Call(`_fastEmbedR_faissr_flat_index_search_cpp`, index, query, k, n_threads)
 }
 
-knn_connectivity_range_cpp <- function(indices, col_start, n_cols) {
-    .Call(`_fastEmbedR_knn_connectivity_range_cpp`, indices, col_start, n_cols)
+knn_connectivity_range_cpp <- function(indices, col_start, n_cols, n_threads = 1L) {
+    .Call(`_fastEmbedR_knn_connectivity_range_cpp`, indices, col_start, n_cols, n_threads)
 }
 
 umap_graph_csr_cpp <- function(indices, distances, col_start, n_cols, edge_budget, n_threads) {

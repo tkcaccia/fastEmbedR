@@ -326,6 +326,119 @@ class DisjointSet {
   std::vector<int> size_;
 };
 
+// Atomic parents always point to a smaller row or to themselves. A successful
+// root link therefore merges exactly two components, even if its target has
+// moved. Workers publish no other node data. Each pass joins before the next.
+class ConcurrentComponents {
+ public:
+  explicit ConcurrentComponents(int n) : parent_(n) {}
+
+  void init(int row) { std::atomic_init(&parent_[row], row); }
+
+  int root(int row) {
+    for (;;) {
+      int next = parent_[row].load(relaxed);
+      if (next == row) return row;
+      const int grand = parent_[next].load(relaxed);
+      if (grand == next) return next;
+      parent_[row].compare_exchange_weak(next, grand, relaxed);
+      row = grand;
+    }
+  }
+
+  bool unite(int a, int b) {
+    for (;;) {
+      a = root(a);
+      b = root(b);
+      if (a == b) return false;
+      if (a < b) std::swap(a, b);
+      int expected = a;
+      if (parent_[a].compare_exchange_strong(expected, b, relaxed)) {
+        return true;
+      }
+      a = expected;
+    }
+  }
+
+ private:
+  static constexpr auto relaxed = std::memory_order_relaxed;
+  std::vector<std::atomic<int>> parent_;
+};
+
+struct ConnectivityCounts {
+  int joins = 0;
+  std::uint64_t self = 0;
+  std::uint64_t invalid = 0;
+};
+
+ConnectivityCounts parallel_connectivity(const int* begin, int n, int k,
+                                         int threads, int& offset,
+                                         int& largest, int& singletons) {
+  ConcurrentComponents dsu(n);
+  std::vector<int> bases(threads, 1);
+  parallel_for_chunks(n, threads, [&](int lo, int hi, int worker) {
+    for (int i = lo; i < hi; ++i) dsu.init(i);
+    for (int col = 0; col < k; ++col) {
+      const int* values = begin + static_cast<std::size_t>(col) * n;
+      if (!std::all_of(values + lo, values + hi,
+          [n](int id) { return id >= 1 && id <= n; })) {
+        bases[worker] = 0;
+        break;
+      }
+    }
+  });
+  offset = *std::min_element(bases.begin(), bases.end());
+
+  ConnectivityCounts total;
+  std::vector<ConnectivityCounts> counts(threads);
+  std::vector<unsigned char> members;
+  auto merge = [&](int first, int last) {
+    parallel_for_chunks(n, threads, [&](int lo, int hi, int worker) {
+      ConnectivityCounts local;
+      for (int col = first; col < last; ++col) {
+        const int* values = begin + static_cast<std::size_t>(col) * n;
+        for (int row = lo; row < hi; ++row) {
+          const int id = values[row] - offset;
+          if (id < 0 || id >= n) {
+            ++local.invalid;
+          } else if (id == row) {
+            ++local.self;
+          } else if (total.joins < n - 1 &&
+                     (members.empty() || !members[row] || !members[id])) {
+            local.joins += dsu.unite(row, id);
+          }
+        }
+      }
+      counts[worker] = local;
+    });
+    for (const auto& chunk : counts) {
+      total.joins += chunk.joins;
+      total.invalid += chunk.invalid;
+      total.self += chunk.self;
+    }
+  };
+  merge(0, std::min(k, 2));
+  if (k > 2) {
+    if (total.joins < n - 1) {
+      // The component containing row zero can only grow. Its size affects
+      // the work saved, never the answer. Distinct bytes allow safe writes.
+      members.resize(n);
+      parallel_for_chunks(n, threads, [&](int lo, int hi, int) {
+        for (int row = lo; row < hi; ++row) members[row] = dsu.root(row) == 0;
+      });
+    }
+    merge(2, k);
+    release_vector(members);
+  }
+  if (total.joins < n - 1) {
+    std::vector<int> sizes(n);
+    for (int row = 0; row < n; ++row) ++sizes[dsu.root(row)];
+    largest = *std::max_element(sizes.begin(), sizes.end());
+    singletons = static_cast<int>(std::count(sizes.begin(), sizes.end(), 1));
+  }
+  return total;
+}
+
 std::vector<float> copy_distances_float(const NumericMatrix& distances,
                                         const int n_threads,
                                         const int col_start = 0,
@@ -4101,61 +4214,71 @@ std::uint64_t fastembedr_umap_negative_vertex(std::uint64_t n, int seed,
 // [[Rcpp::export]]
 Rcpp::List knn_connectivity_range_cpp(IntegerMatrix indices,
                                       int col_start,
-                                      int n_cols) {
+                                      int n_cols,
+                                      int n_threads = 1) {
   const int n = indices.nrow();
   const int matrix_k = indices.ncol();
-  if (col_start < 0 || n_cols < 1 || col_start + n_cols > matrix_k) {
+  if (col_start < 0 || n_cols < 1 || n_cols > matrix_k - col_start) {
     Rcpp::stop("invalid KNN column range");
   }
   const int k = n_cols;
   if (n < 2) Rcpp::stop("indices must have at least two rows");
-  if (k < 1) Rcpp::stop("indices must have at least one neighbor column");
+  if (n_threads < 1) Rcpp::stop("n_threads must be positive");
+  const int threads = effective_cpu_threads(n_threads, n);
 
   const int* begin = indices.begin() +
     static_cast<std::size_t>(col_start) * n;
-  const int* end = begin + static_cast<std::size_t>(k) * n;
-  const int index_offset = std::all_of(begin, end,
-    [n](const int id) { return id >= 1 && id <= n; }) ? 1 : 0;
-
-  DisjointSet dsu(n);
-  std::uint64_t valid_edges = 0;
+  int index_offset = 0;
   std::uint64_t self_edges = 0;
   std::uint64_t invalid_edges = 0;
   int component_count = n;
-  std::vector<bool> members;
-  for (int col = 0; col < k; ++col) {
-    // Freeze the large component after the first two neighbors. Components
-    // only merge, so later edges inside this set need no further union.
-    if (col == 2 && component_count > 1) members = dsu.majority_members();
-    const int* values = begin + static_cast<std::size_t>(col) * n;
-    for (int row = 0; row < n; ++row) {
-      const int neighbor = values[row] - index_offset;
-      if (neighbor < 0 || neighbor >= n) {
-        ++invalid_edges;
-      } else if (neighbor == row) {
-        ++self_edges;
-      } else {
-        ++valid_edges;
-        if (component_count > 1 &&
-            (members.empty() || !members[row] || !members[neighbor]) &&
-            dsu.unite(row, neighbor)) {
+  int singleton_count = 0;
+  int largest_component_size = n;
+  if (threads > 1) {
+    const auto total = parallel_connectivity(
+      begin, n, k, threads, index_offset,
+      largest_component_size, singleton_count
+    );
+    self_edges = total.self;
+    invalid_edges = total.invalid;
+    component_count -= total.joins;
+  } else {
+    const int* end = begin + static_cast<std::size_t>(k) * n;
+    index_offset = std::all_of(begin, end,
+      [n](const int id) { return id >= 1 && id <= n; }) ? 1 : 0;
+
+    DisjointSet dsu(n);
+    std::vector<bool> members;
+    for (int col = 0; col < k; ++col) {
+      // Freeze the large component after the first two neighbors. Components
+      // only merge, so later edges inside this set need no further union.
+      if (col == 2 && component_count > 1) members = dsu.majority_members();
+      const int* values = begin + static_cast<std::size_t>(col) * n;
+      for (int row = 0; row < n; ++row) {
+        const int neighbor = values[row] - index_offset;
+        if (neighbor < 0 || neighbor >= n) {
+          ++invalid_edges;
+        } else if (neighbor == row) {
+          ++self_edges;
+        } else if (component_count > 1 &&
+                   (members.empty() || !members[row] || !members[neighbor]) &&
+                   dsu.unite(row, neighbor)) {
           --component_count;
         }
       }
     }
-  }
 
-  int singleton_count = 0;
-  int largest_component_size = n;
-  if (component_count > 1) {
-    largest_component_size = 0;
-    for (int row = 0; row < n; ++row) {
-      const int size = dsu.root_size(row);
-      if (size == 1) ++singleton_count;
-      largest_component_size = std::max(largest_component_size, size);
+    if (component_count > 1) {
+      largest_component_size = 0;
+      for (int row = 0; row < n; ++row) {
+        const int size = dsu.root_size(row);
+        if (size == 1) ++singleton_count;
+        largest_component_size = std::max(largest_component_size, size);
+      }
     }
   }
-
+  const auto valid_edges = static_cast<std::uint64_t>(n) * k -
+    self_edges - invalid_edges;
   const double largest_fraction =
     static_cast<double>(largest_component_size) / static_cast<double>(n);
 
@@ -4173,7 +4296,8 @@ Rcpp::List knn_connectivity_range_cpp(IntegerMatrix indices,
       static_cast<double>(self_edges),
     Rcpp::Named("invalid_edge_count") =
       static_cast<double>(invalid_edges),
-    Rcpp::Named("index_offset") = index_offset
+    Rcpp::Named("index_offset") = index_offset,
+    Rcpp::Named("threads") = threads
   );
 }
 
