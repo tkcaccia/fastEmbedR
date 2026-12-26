@@ -1,5 +1,9 @@
 # fastEmbedR 0.2
 
+* CPU t-SNE now applies the same floating-point rounding rule to cached,
+  resident and streamed attractive forces. This keeps coordinates consistent
+  when resuming a checkpoint with a different graph storage layout.
+
 * Resident t-SNE now reuses the checked neighbor graph on four and
   eight CUDA devices as well as two. For 2D fits with 30 supplied
   neighbors, float32 distances and perplexity 30, this avoids checking

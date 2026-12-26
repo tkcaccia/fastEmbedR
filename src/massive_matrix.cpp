@@ -2372,12 +2372,14 @@ void massive_csr_attraction(const std::string& offsets_path,
                 float squared = 0.0f;
                 for (int axis = 0; axis < dims; ++axis) {
                   difference[axis] = y[from + axis] - y[to + axis];
-                  squared += difference[axis] * difference[axis];
+                  squared = tsne_add_product(
+                    squared, difference[axis], difference[axis]);
                 }
                 const float factor = exaggeration *
                   static_cast<float>(weight) / (1.0f + squared);
                 for (int axis = 0; axis < dims; ++axis) {
-                  grad[from + axis] += factor * difference[axis];
+                  grad[from + axis] = tsne_add_product(
+                    grad[from + axis], factor, difference[axis]);
                 }
               }, false);
             first += count;

@@ -2764,12 +2764,13 @@ class ResidentTsneIds {
           float squared = 0.0f;
           for (int d = 0; d < dims; ++d) {
             difference[d] = y[from + d] - y[to + d];
-            squared += difference[d] * difference[d];
+            squared = tsne_add_product(squared, difference[d], difference[d]);
           }
           const float weight = forward && reverse ? 2 * weight_ : weight_;
           const float factor = exaggeration * weight / (1.0f + squared);
           for (int d = 0; d < dims; ++d) {
-            grad[from + d] += factor * difference[d];
+            grad[from + d] = tsne_add_product(
+              grad[from + d], factor, difference[d]);
           }
         }
       }

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "massive_graph_attraction.h"
 #include "tsne_compact_ids.h"
 
 template <int Dimensions, typename Id>
@@ -44,11 +45,11 @@ inline void resident_tsne_attraction_row(const float* coordinates,
       for (int axis = 0; axis < Dimensions; ++axis) {
         difference[axis] = origin[axis] -
           coordinates[destination[entry] + axis];
-        squared += difference[axis] * difference[axis];
+        squared = tsne_add_product(squared, difference[axis], difference[axis]);
       }
       const float factor = strength[entry] / (1.0f + squared);
       for (int axis = 0; axis < Dimensions; ++axis)
-        force[axis] += factor * difference[axis];
+        force[axis] = tsne_add_product(force[axis], factor, difference[axis]);
     }
   }
   for (int axis = 0; axis < Dimensions; ++axis)
@@ -131,12 +132,12 @@ inline void tsne_tagged_attraction(const float* y, float* grad,
     float squared = 0.0f;
     for (int axis = 0; axis < D; ++axis) {
       delta[axis] = y[from + axis] - y[to + axis];
-      squared += delta[axis] * delta[axis];
+      squared = tsne_add_product(squared, delta[axis], delta[axis]);
     }
     const float weight = (id & tsne_mutual_bit) ? 2 * mass : mass;
     const float factor = weight / (1.0f + squared);
     for (int axis = 0; axis < D; ++axis)
-      sum[axis] += factor * delta[axis];
+      sum[axis] = tsne_add_product(sum[axis], factor, delta[axis]);
   };
   for (int i = 0; i < kTsneCompactDegree; ++i) add(out[i]);
   while (tail != end && *tail) add(*tail++);
