@@ -369,11 +369,14 @@ test_that("one-call 3D Metal UMAP resumes without CPU fallback", {
         resume = resume)
     expect_error(testthat::with_mocked_bindings(
         run(output),
-        massive_umap_fuzzy_graph = function(...) stop(
+        umap_pair_graph = function(...) stop(
             "injected Metal graph interruption"),
         .package = "fastEmbedR"),
         "injected Metal graph interruption")
+    sidecar <- sub("\\.f32$", ".pipeline.rds", output)
+    expect_identical(names(readRDS(sidecar)$stages), "knn")
     resumed <- run(output, resume = TRUE)
+    expect_false(file.exists(sidecar))
     reference <- run(file.path(work, "reference.f32"))
     expect_match(resumed$backend, "metal")
     expect_equal(massive_read_rows(resumed, 1L, nrow(x)),
