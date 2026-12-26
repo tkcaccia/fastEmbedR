@@ -1,5 +1,10 @@
 # fastEmbedR 0.2
 
+* Resident t-SNE now reuses the checked neighbor graph on four and
+  eight CUDA devices as well as two. For 2D fits with 30 supplied
+  neighbors, float32 distances and perplexity 30, this avoids checking
+  the same graph a second time before optimization.
+
 * For eligible resident two-GPU t-SNE fits with a supplied rank-30
   graph and perplexity 30, each GPU now computes complete attractive
   forces for its own rows. The devices share one FFT field. The extra

@@ -380,12 +380,17 @@ test_that("resident t-SNE reuses the supplied float graph after repair", {
     state <- host_tsne_matrix_knn(float::fl(fixture$data), nn, 100L,
         30L, TRUE, "supplied", 1L, TRUE)
     expect_equal(state$input$neighbor_repair$changed_rows, 34L)
-    prepared <- tsne_matrix_fit_input(state, settings)
-    expect_s3_class(prepared, "fastEmbedR_tsne_prepared")
-    raw <- resolve_host_tsne_knn(state$input, NULL, 30L, 30, "cuda", 0:1, 2L)
-    expect_true(prepared$supplied_float)
-    expect_identical(prepared$knn, raw$knn)
-    for (g in c(1L, 3L, 4L, 8L)) {
+    for (g in c(2L, 4L, 8L)) {
+        alt <- settings
+        alt$devices <- seq_len(g) - 1L
+        prepared <- tsne_matrix_fit_input(state, alt)
+        raw <- resolve_host_tsne_knn(state$input, NULL, 30L, 30,
+            "cuda", alt$devices, 2L)
+        expect_s3_class(prepared, "fastEmbedR_tsne_prepared")
+        expect_true(prepared$supplied_float)
+        expect_identical(prepared$knn, raw$knn)
+    }
+    for (g in c(1L, 3L, 5L, 6L, 7L)) {
         alt <- settings
         alt$devices <- seq_len(g) - 1L
         expect_identical(tsne_matrix_fit_input(state, alt), state$input)

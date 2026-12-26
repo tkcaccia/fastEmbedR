@@ -158,3 +158,32 @@ test_that("threaded validation preserves bases and first failures", {
     ids[1L, 4L] <- 0L
     expect_error(scan(ids, d, 4L), "mix zero-based and one-based")
 })
+
+test_that("multi-GPU t-SNE scans a supplied float graph only once", {
+    skip_if_not_installed("float")
+    original <- fastEmbedR:::strip_self_neighbors_float_cpp
+    scans <- 0L
+    local_mocked_bindings(strip_self_neighbors_float_cpp = function(...) {
+        scans <<- scans + 1L
+        original(...)
+    }, .package = "fastEmbedR")
+    n <- 101L
+    idx <- outer(0:(n - 1L), 1:30, function(i, j) (i + j) %% n)
+    for (base in 0:1) {
+        nn <- list(indices = idx + base,
+            distances = float::fl(matrix(1, n, 30)))
+        for (g in c(2L, 4L, 8L)) {
+            settings <- list(backend = "cuda", devices = rev(seq_len(g) - 1L),
+                n_components = 2L, perplexity = 30)
+            scans <- 0L
+            state <- host_tsne_matrix_knn(NULL, nn, n, 30L, FALSE,
+                "supplied", 1L, FALSE)
+            input <- tsne_matrix_fit_input(state, settings)
+            fit <- resolve_host_tsne_knn(input, NULL, 30L, 30, "cuda",
+                settings$devices, 2L)
+            expect_identical(scans, 1L)
+            expect_identical(fit$knn$indices, nn$indices)
+            expect_identical(fit$knn$distances, nn$distances)
+        }
+    }
+})

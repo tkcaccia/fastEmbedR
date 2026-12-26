@@ -538,7 +538,7 @@ tsne_matrix_fit_input <- function(state, settings) {
     raw <- state$input
     if (!identical(state$engine, "supplied") || is.null(graph$indices) ||
         !identical(settings$backend, "cuda") || settings$n_components != 2L ||
-        length(settings$devices) != 2L || k != 30L ||
+        !length(settings$devices) %in% c(2L, 4L, 8L) || k != 30L ||
         settings$perplexity != k || graph$has_self ||
         !is.matrix(raw$indices) || !is.integer(raw$indices) ||
         ncol(raw$indices) != k || !is_float32_matrix(graph$distances)) {
