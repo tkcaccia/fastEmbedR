@@ -365,3 +365,44 @@ test_that("UMAP neighbor repair accepts fractional byte budgets", {
         memory_limit = "0.1GB", n.cores = 1L)
     expect_identical(explicit$neighbor_repair, fit$knn$neighbor_repair)
 })
+
+test_that("resident t-SNE reuses the supplied float graph after repair", {
+    skip_if_not_installed("float")
+    skip_if_not(is.function(get0("faissr_duplicate_graph_repairs",
+        envir = asNamespace("faissR"), inherits = FALSE)))
+    fixture <- neighbor_repair_fixture()
+    nn <- fixture$nn
+    nn$distances <- float::fl(nn$distances)
+    nn$index_base <- 1L
+    attr(nn, "backend") <- "test"
+    settings <- list(backend = "cuda", devices = 0:1, n_components = 2L,
+        perplexity = 30)
+    state <- host_tsne_matrix_knn(float::fl(fixture$data), nn, 100L,
+        30L, TRUE, "supplied", 1L, TRUE)
+    expect_equal(state$input$neighbor_repair$changed_rows, 34L)
+    prepared <- tsne_matrix_fit_input(state, settings)
+    expect_s3_class(prepared, "fastEmbedR_tsne_prepared")
+    raw <- resolve_host_tsne_knn(state$input, NULL, 30L, 30, "cuda", 0:1, 2L)
+    expect_true(prepared$supplied_float)
+    expect_identical(prepared$knn, raw$knn)
+    for (g in c(1L, 3L, 4L, 8L)) {
+        alt <- settings
+        alt$devices <- seq_len(g) - 1L
+        expect_identical(tsne_matrix_fit_input(state, alt), state$input)
+    }
+    other <- state
+    other$engine <- "cagra"
+    expect_identical(tsne_matrix_fit_input(other, settings), state$input)
+    for (alt in list(list(n_components = 3L), list(backend = "cpu"),
+        list(backend = "metal"))) {
+        changed <- utils::modifyList(settings, alt)
+        expect_identical(tsne_matrix_fit_input(state, changed), state$input)
+    }
+    expect_equal(prepared$knn$indices[1L, 29:30], 35:36)
+    expect_equal(float::dbl(nn$distances)[1L, 30L], 0)
+    settings$perplexity <- 10
+    expect_identical(tsne_matrix_fit_input(state, settings), state$input)
+    settings$perplexity <- 30
+    state$result$has_self <- TRUE
+    expect_identical(tsne_matrix_fit_input(state, settings), state$input)
+})

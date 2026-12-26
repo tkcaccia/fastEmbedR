@@ -112,8 +112,10 @@ after graph construction when this is \code{FALSE}.}
 
 \item{n.cores}{Number of CPU cores used by CPU PCA preprocessing, KNN, and
 t-SNE optimization. With \code{NULL}, PCA uses \code{options(n.cores)} (one by
-default), while KNN and t-SNE use their stage defaults. Native GPU stages
-ignore this argument.}
+default), while KNN and t-SNE use their stage defaults. Validation
+of supplied float32 graphs also uses this worker limit, with
+\code{options(n.cores)} or one worker as the default. The setting does
+not determine the number of GPU threads.}
 
 \item{learning_rate}{Positive number or \code{"auto"}. With \code{"auto"}, the native
 optimizer uses \code{n / exaggeration} separately for each phase.}
@@ -214,10 +216,16 @@ file-backed input, uses \code{options(memory_limit = ...)}, or
 detected available RAM.
 Use \code{list(ram = "16GB", vram = "8GB")} for separate CUDA budgets.}
 
-\item{devices}{Optional CUDA device indices. In resident full-data mode,
-one-call matrix KNN currently uses faissR on GPU 0 and returns host
-neighbors. Multiple-device one-call fits use an experimental faissR
-FAISS GPU replica KNN route with host results; its scaling needs audit.
+\item{devices}{Optional CUDA device indices. For resident matrix fits
+without a supplied graph, faissR selects the KNN strategy. With two
+devices and a supplied graph of 30 non-self neighbors per row,
+integer IDs and float32 distances, 2D fits at perplexity 30 can
+assign rows to each GPU. Each device sums contributions from both
+incoming and outgoing neighbors and interpolates the same global
+FFT field. This requires at least 64 iterations and space for the
+incoming lists and row order. When space is insufficient the GPUs
+use direct edge updates. Check \code{fit$parameters$attraction_storage}
+for \code{"ordered_gather_shards"} to confirm row ownership.
 The experimental file-backed full-graph route
 also accepts multiple CUDA devices.
 Resident landmark fits coordinate the reference optimizer across

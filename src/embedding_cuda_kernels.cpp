@@ -2542,8 +2542,14 @@ __global__ void opentsne_fft_multiply_all_kernel(const cufftComplex* mass,
   yq2[gid].y = my.x * kq2.y + my.y * kq2.x;
 }
 
+__device__ inline float tsne_grid_real(cufftComplex x) { return x.x; }
+#ifdef FASTEMBEDR_HAS_NCCL
+__device__ inline float tsne_grid_real(float x) { return x; }
+#endif
+
+template <typename Sample>
 static __device__ __forceinline__ float bilinear_grid_complex_real(
-                                            const cufftComplex* values,
+                                            const Sample* values,
                                             int fft_size,
                                             int grid_size,
                                             float gx,
@@ -2560,10 +2566,10 @@ static __device__ __forceinline__ float bilinear_grid_complex_real(
   const float w10 = tx * (1.0f - ty);
   const float w01 = (1.0f - tx) * ty;
   const float w11 = tx * ty;
-  return w00 * values[y0 * fft_size + x0].x +
-    w10 * values[y0 * fft_size + x1].x +
-    w01 * values[y1 * fft_size + x0].x +
-    w11 * values[y1 * fft_size + x1].x;
+  return w00 * tsne_grid_real(values[y0 * fft_size + x0]) +
+    w10 * tsne_grid_real(values[y0 * fft_size + x1]) +
+    w01 * tsne_grid_real(values[y1 * fft_size + x0]) +
+    w11 * tsne_grid_real(values[y1 * fft_size + x1]);
 }
 
 __global__ void opentsne_fft_sum_q_kernel(const cufftComplex* q_grid,
@@ -2614,18 +2620,12 @@ __global__ void opentsne_fft_finalize_sum_q_kernel(const double* partial,
   if (tid == 0) stats[2] = shared[0];
 }
 
-__global__ void opentsne_fft_repulsive_gradient_kernel(const float* current,
-                                                       float* grad,
-                                                       const cufftComplex* q2_grid,
-                                                       const cufftComplex* xq2_grid,
-                                                       const cufftComplex* yq2_grid,
-                                                       const double* stats,
-                                                       std::uint64_t n,
-                                                       int fft_size,
-                                                       int grid_size,
-                                                       float fft_scale,
-                                              std::uint64_t normalization_n,
-                                              bool add = false) {
+template <typename Sample>
+__global__ void opentsne_fft_repulsive_gradient_kernel(
+    const float* current, float* grad, const Sample* q2_grid,
+    const Sample* xq2_grid, const Sample* yq2_grid, const double* stats,
+    std::uint64_t n, int fft_size, int grid_size, float fft_scale,
+    std::uint64_t normalization_n, bool add = false) {
   const auto row = std::uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (row >= n) return;
   const std::size_t base = static_cast<std::size_t>(row) * 2u;
@@ -10152,6 +10152,13 @@ struct MassiveTsneCachedBatch {
 };
 
 struct MassiveTsneKnnShard {
+  TsneIncoming incoming;
+  TsneOffset incoming_edges = 0;
+  cudaEvent_t centered = nullptr, gathered = nullptr;
+  double gathered_seconds = 0.0, joined_seconds = 0.0;
+  double interpolation_seconds = 0.0;
+  int* order = nullptr;
+  float2* grouped = nullptr;
   int* indices = nullptr;
   void* distances = nullptr;
   float* probabilities = nullptr;
@@ -10181,7 +10188,12 @@ struct MassiveTsneMultiCudaContext {
   std::vector<std::size_t> cached_used;
   std::vector<std::vector<MassiveTsneCachedBatch>> cached_batches;
   std::vector<MassiveTsneKnnShard> knn_shards;
+  std::size_t grid_bytes = 0;
+  cudaEvent_t grid_packed = nullptr, grid_sent = nullptr;
+  double pack_seconds = 0.0, broadcast_seconds = 0.0;
 };
+
+#include "tsne_owned_grid.cuh"
 
 // Wait for the one global FFT only after launching every attraction shard.
 static int tsne_grid_join(MassiveTsneMultiCudaContext& ctx) {
@@ -10206,6 +10218,10 @@ extern "C" void fastembedr_massive_tsne_multigpu_destroy(void* raw) {
       if (ctx->workers[rank]->grid_stream.get())
         cudaStreamSynchronize(ctx->workers[rank]->grid_stream.get());
     }
+    if (!rank) {
+      if (ctx->grid_sent) cudaEventDestroy(ctx->grid_sent);
+      if (ctx->grid_packed) cudaEventDestroy(ctx->grid_packed);
+    }
     for (int slot = 0; slot < 2; ++slot) {
       auto& batch = ctx->staged[2 * rank + slot];
       if (batch.done != nullptr) cudaEventDestroy(batch.done);
@@ -10217,6 +10233,12 @@ extern "C" void fastembedr_massive_tsne_multigpu_destroy(void* raw) {
       cudaFree(ctx->cached_edges[rank]);
     if (rank < ctx->knn_shards.size()) {
       auto& shard = ctx->knn_shards[rank];
+      if (shard.centered) cudaEventDestroy(shard.centered);
+      if (shard.gathered) cudaEventDestroy(shard.gathered);
+      if (shard.grouped) cudaFree(shard.grouped);
+      if (shard.incoming.row) cudaFree(shard.incoming.row);
+      if (shard.incoming.out) cudaFree(shard.incoming.out);
+      if (shard.incoming.in) cudaFree(shard.incoming.in);
       if (shard.start) cudaEventDestroy(shard.start);
       if (shard.end) cudaEventDestroy(shard.end);
       if (shard.indices != nullptr) cudaFree(shard.indices);
@@ -10433,8 +10455,14 @@ extern "C" int fastembedr_massive_tsne_multigpu_knn_upload(
     "cudaSetDevice(t-SNE KNN upload restore)");
 }
 
+#include "tsne_team_order.cuh"
+#include "tsne_incoming_shards.cuh"
+
 extern "C" int fastembedr_massive_tsne_multigpu_knn_ready(
-    void* raw) {
+    void* raw, bool gather, bool* enabled, double* incoming,
+    std::uint64_t* grid_bytes) {
+  if (!enabled || !incoming || !grid_bytes) return 1;
+  *enabled = false;
   auto* ctx = static_cast<MassiveTsneMultiCudaContext*>(raw);
   if (ctx == nullptr || ctx->dimensions != 2) {
     set_embedding_error("invalid multi-GPU t-SNE KNN context");
@@ -10459,8 +10487,18 @@ extern "C" int fastembedr_massive_tsne_multigpu_knn_ready(
         "invalid multi-GPU t-SNE neighbor or distance");
       return 1;
     }
+    if (shard.probabilities) gather = false;
     shard.ready = true;
   }
+  const auto& root = *ctx->workers[0];
+  const auto payload = gather && root.grid_stream.get() ?
+    tsne_grid_payload(int(ctx->devices.size()), ctx->block_rows,
+                      root.grid_size) : 0;
+  if (payload && tsne_prepare_incoming(*ctx, *enabled)) return 1;
+  if (*enabled && tsne_prepare_owner_grid(*ctx, payload)) return 1;
+  *grid_bytes = ctx->grid_bytes;
+  for (std::size_t r = 0; r < ctx->knn_shards.size(); ++r)
+    incoming[r] = double(ctx->knn_shards[r].incoming_edges);
   return check_cuda(cudaSetDevice(ctx->previous_device),
     "cudaSetDevice(t-SNE KNN ready restore)");
 }
@@ -10488,12 +10526,23 @@ extern "C" int fastembedr_massive_tsne_multigpu_knn_attract(
         "cudaSetDevice(t-SNE KNN attraction)") ||
       check_cuda(cudaEventRecord(shard.start, worker->stream),
         "cudaEventRecord(t-SNE attraction start)")) return 1;
-  opentsne_sparse_attractive_kernel
-      <<<blocks, 256, 0, worker->stream>>>(
-        shard.indices, shard.probabilities, worker->current,
-        worker->gradient, shard.rows, shard.k, shard.offset,
-        ctx->n, shard.first, exaggeration,
-        static_cast<float>(0.5 / (static_cast<double>(ctx->n) * shard.k)));
+  const auto weight = static_cast<float>(
+    0.5 / (static_cast<double>(ctx->n) * shard.k));
+  if (shard.incoming.out) {
+    const auto* xy = reinterpret_cast<const float2*>(worker->current);
+    auto* grad = reinterpret_cast<float2*>(worker->gradient);
+    tsne_team::order_layout<<<(ctx->n - 1) / 256 + 1, 256,
+      0, worker->stream>>>(xy, shard.order, shard.grouped, ctx->n);
+    tsne_team::independent<<<(shard.rows - 1) / 8 + 1, 256,
+      0, worker->stream>>>(shard.incoming, shard.grouped, grad,
+      shard.rows, shard.order, exaggeration * weight, shard.first);
+  } else {
+    opentsne_sparse_attractive_kernel
+        <<<blocks, 256, 0, worker->stream>>>(
+          shard.indices, shard.probabilities, worker->current,
+          worker->gradient, shard.rows, shard.k, shard.offset,
+          ctx->n, shard.first, exaggeration, weight);
+  }
   if (check_cuda(cudaGetLastError(),
         "opentsne_sparse_attractive_kernel(t-SNE shard)") ||
       check_cuda(cudaEventRecord(shard.end, worker->stream),
@@ -10513,6 +10562,13 @@ extern "C" int fastembedr_massive_tsne_multigpu_begin(void* raw) {
       fastembedr_massive_tsne_cuda_begin(ctx->workers[0])) return 1;
   const auto padded = ctx->devices.size() * ctx->block_rows;
   const bool overlap = ctx->workers[0]->grid_stream.get() != nullptr;
+  if (ctx->grid_bytes) {
+    // The owner kernel overwrites each live gradient. Unowned rows
+    // contain the FFT grid and must never be cleared in this mode.
+    if (tsne_pack_owner_grid(*ctx)) return 1;
+    return check_cuda(cudaSetDevice(ctx->previous_device),
+      "cudaSetDevice(t-SNE restore)");
+  }
   if (!overlap && static_cast<std::size_t>(ctx->n) != padded &&
       check_cuda(cudaMemsetAsync(ctx->workers[0]->gradient +
         static_cast<std::size_t>(ctx->dimensions) * ctx->n, 0,
@@ -10525,8 +10581,8 @@ extern "C" int fastembedr_massive_tsne_multigpu_begin(void* raw) {
     if (check_cuda(cudaSetDevice(ctx->devices[rank]),
           "cudaSetDevice(t-SNE gradient)") ||
         check_cuda(cudaMemsetAsync(ctx->workers[rank]->gradient, 0,
-          static_cast<std::size_t>(padded) * ctx->dimensions *
-            sizeof(float), ctx->workers[rank]->stream),
+          padded * ctx->dimensions * sizeof(float),
+          ctx->workers[rank]->stream),
           "cudaMemsetAsync(t-SNE gradient)")) return 1;
   }
   return check_cuda(cudaSetDevice(ctx->previous_device),
@@ -10704,25 +10760,29 @@ extern "C" int fastembedr_massive_tsne_multigpu_finish(
   }
   const auto count = static_cast<std::size_t>(ctx->block_rows) *
     ctx->dimensions;
-  // Add each row's repulsion exactly once, after this rank's attraction.
-  if (ctx->workers[0]->grid_stream.get() && tsne_grid_join(*ctx)) return 1;
-  if (massive_umap_nccl_check(ncclGroupStart(),
-        "ncclGroupStart(t-SNE reduce)")) return 1;
   int failed = 0;
-  for (int rank = 0; rank < static_cast<int>(ctx->devices.size());
-       ++rank) {
-    failed |= check_cuda(cudaSetDevice(ctx->devices[rank]),
-      "cudaSetDevice(t-SNE reduce)");
-    if (!failed) failed |= massive_umap_nccl_check(
-      ncclReduceScatter(ctx->workers[rank]->gradient,
-        ctx->workers[rank]->gradient + rank * count,
-        count, ncclFloat32, ncclSum, ctx->comms[rank],
-        ctx->workers[rank]->stream),
-      "ncclReduceScatter(t-SNE gradient)");
+  if (ctx->grid_bytes) {
+    if (tsne_interpolate_owner_grid(*ctx)) return 1;
+  } else {
+    // Add each row's repulsion exactly once, after this rank's attraction.
+    if (ctx->workers[0]->grid_stream.get() && tsne_grid_join(*ctx)) return 1;
+    if (massive_umap_nccl_check(ncclGroupStart(),
+          "ncclGroupStart(t-SNE reduce)")) return 1;
+    for (int rank = 0; rank < static_cast<int>(ctx->devices.size());
+         ++rank) {
+      failed |= check_cuda(cudaSetDevice(ctx->devices[rank]),
+        "cudaSetDevice(t-SNE reduce)");
+      if (!failed) failed |= massive_umap_nccl_check(
+        ncclReduceScatter(ctx->workers[rank]->gradient,
+          ctx->workers[rank]->gradient + rank * count,
+          count, ncclFloat32, ncclSum, ctx->comms[rank],
+          ctx->workers[rank]->stream),
+        "ncclReduceScatter(t-SNE gradient)");
+    }
+    failed |= massive_umap_nccl_check(ncclGroupEnd(),
+      "ncclGroupEnd(t-SNE reduce)");
+    if (failed) return 1;
   }
-  failed |= massive_umap_nccl_check(ncclGroupEnd(),
-    "ncclGroupEnd(t-SNE reduce)");
-  if (failed) return 1;
   for (int rank = 0; rank < static_cast<int>(ctx->devices.size());
        ++rank) {
     if (check_cuda(cudaSetDevice(ctx->devices[rank]),
@@ -10805,6 +10865,9 @@ extern "C" int fastembedr_massive_tsne_multigpu_finish(
     }
     if (check_cuda(cudaGetLastError(),
           "t-SNE owner centering kernel")) return 1;
+    if (ctx->grid_bytes && check_cuda(cudaEventRecord(
+          ctx->knn_shards[rank].centered, worker->stream),
+          "record t-SNE centered layout")) return 1;
   }
   if (massive_umap_nccl_check(ncclGroupStart(),
         "ncclGroupStart(t-SNE gather)")) return 1;
@@ -10822,6 +10885,14 @@ extern "C" int fastembedr_massive_tsne_multigpu_finish(
   failed |= massive_umap_nccl_check(ncclGroupEnd(),
     "ncclGroupEnd(t-SNE gather)");
   if (failed) return 1;
+  // Queue every marker before the first host wait.
+  if (ctx->grid_bytes) {
+    for (std::size_t rank = 0; rank < ctx->devices.size(); ++rank) {
+      if (check_cuda(cudaSetDevice(ctx->devices[rank]), "layout timer") ||
+          check_cuda(cudaEventRecord(ctx->knn_shards[rank].gathered,
+            ctx->workers[rank]->stream), "record gathered layout")) return 1;
+    }
+  }
   for (int rank = 0; rank < static_cast<int>(ctx->devices.size());
        ++rank) {
     if (check_cuda(cudaSetDevice(ctx->devices[rank]),
@@ -10836,21 +10907,30 @@ extern "C" int fastembedr_massive_tsne_multigpu_finish(
             "cudaEventElapsedTime(t-SNE attraction)")) return 1;
       shard.attraction_seconds += milliseconds / 1000.0;
     }
+    if (ctx->grid_bytes && tsne_time_owner_grid(*ctx, rank)) return 1;
   }
   return check_cuda(cudaSetDevice(ctx->previous_device),
     "cudaSetDevice(t-SNE restore)");
 }
 
 extern "C" int fastembedr_massive_tsne_multigpu_attraction_seconds(
-    void* raw, int count, double* seconds) {
+    void* raw, int count, double* seconds, double* grid_times) {
   const auto* ctx = static_cast<const MassiveTsneMultiCudaContext*>(raw);
-  if (!ctx || !seconds || ctx->dimensions != 2 ||
+  if (!ctx || !seconds || !grid_times || ctx->dimensions != 2 ||
       count != static_cast<int>(ctx->knn_shards.size())) {
     set_embedding_error("invalid multi-GPU t-SNE attraction timers");
     return 1;
   }
   for (int rank = 0; rank < count; ++rank)
     seconds[rank] = ctx->knn_shards[rank].attraction_seconds;
+  grid_times[0] = ctx->pack_seconds;
+  grid_times[1] = ctx->broadcast_seconds;
+  for (std::size_t r = 0; r < ctx->knn_shards.size(); ++r) {
+    const auto& s = ctx->knn_shards[r];
+    grid_times[2 + r] = s.interpolation_seconds;
+    grid_times[2 + r + count] = s.gathered_seconds;
+    grid_times[2 + r + 2u * count] = s.joined_seconds;
+  }
   return 0;
 }
 

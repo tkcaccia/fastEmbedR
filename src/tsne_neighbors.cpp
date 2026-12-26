@@ -1663,7 +1663,7 @@ List knn_tsne_opentsne_cuda_multigpu_cpp(
     double learning_rate, bool learning_rate_auto,
     double initial_momentum, double final_momentum,
     double min_gain, double max_step_norm, int n_threads,
-    IntegerVector devices) {
+    IntegerVector devices, bool supplied_float = false) {
 #if defined(FASTEMBEDR_HAS_CUDA) && defined(FASTEMBEDR_HAS_NCCL)
   const int n = indices.nrow();
   const int k = indices.ncol();
@@ -1699,6 +1699,9 @@ List knn_tsne_opentsne_cuda_multigpu_cpp(
     context(raw, fastembedr_massive_tsne_multigpu_destroy);
   const auto context_end = std::chrono::steady_clock::now();
   auto shard_upload_end = context_end;
+  bool gather_active = false;
+  std::uint64_t grid_bytes = 0;
+  NumericVector incoming_edges(devices.size());
   bool uniform = n_components == 2 && perplexity == k;
   std::vector<float> layout;
   if (n_components == 2) {
@@ -1770,7 +1773,11 @@ List knn_tsne_opentsne_cuda_multigpu_cpp(
     }
     shard_upload_end = std::chrono::steady_clock::now();
     resident_tsne_cuda_check(
-      fastembedr_massive_tsne_multigpu_knn_ready(context.get()));
+      fastembedr_massive_tsne_multigpu_knn_ready(
+        context.get(), supplied_float && devices.size() == 2 &&
+          is_float32_s4(distances) && uniform && k == 30 &&
+          early_iter + normal_iter >= 64,
+        &gather_active, incoming_edges.begin(), &grid_bytes));
   }
   const auto affinity_end = std::chrono::steady_clock::now();
   if (n_components == 3)
@@ -1867,10 +1874,17 @@ List knn_tsne_opentsne_cuda_multigpu_cpp(
   }
   const auto optimization_end = std::chrono::steady_clock::now();
   NumericVector device_attraction(n_components == 2 ? devices.size() : 0);
+  std::vector<double> grid_times(2 + 3 * std::size_t(devices.size()));
+  auto device_times = [&](int field) {
+    if (!grid_bytes) return NumericVector();
+    const auto begin = grid_times.data() + 2 + field * devices.size();
+    return NumericVector(begin, begin + devices.size());
+  };
   if (n_components == 2) {
     resident_tsne_cuda_check(
       fastembedr_massive_tsne_multigpu_attraction_seconds(
-        context.get(), devices.size(), device_attraction.begin()));
+        context.get(), devices.size(), device_attraction.begin(),
+        grid_times.data()));
   }
   for (int first = 0; first < n;) {
     const int last = resident_tsne_block_end(first, transfer_rows, n);
@@ -1894,13 +1908,17 @@ List knn_tsne_opentsne_cuda_multigpu_cpp(
   };
   const int grid = n_components == 2 ?
     fastembedr_cuda_opentsne_fft_grid_size(n) : (n < 5000 ? 16 : 64);
-  return List::create(
+  auto interpolation_rows = tsne_repulsion_rows(n, devices.size());
+  if (grid_bytes) {
+    for (int r = 0; r < devices.size(); ++r)
+      interpolation_rows[r] = std::min(block_rows, n - r * block_rows);
+  }
+  List result = List::create(
     Rcpp::Named("Y") = output,
     Rcpp::Named("optimizer") = "cuda_resident_coordinated_nccl",
     Rcpp::Named("fft_grid_size") = grid,
     Rcpp::Named("fft_ownership") = "coordinator_global_fft",
-    Rcpp::Named("per_device_repulsion_rows") =
-      tsne_repulsion_rows(n, devices.size()),
+    Rcpp::Named("per_device_repulsion_rows") = interpolation_rows,
     Rcpp::Named("repulsion") = n_components == 3 ?
       "fft_grid_3d" : "fft_grid",
     Rcpp::Named("precision") = "float32",
@@ -1936,16 +1954,36 @@ List knn_tsne_opentsne_cuda_multigpu_cpp(
     Rcpp::Named("optimization_elapsed_sec") =
       seconds(affinity_end, optimization_end),
     Rcpp::Named("native_total_elapsed_sec") = seconds(started, finished),
-    Rcpp::Named("graph_cache_mode") = uniform ?
+    Rcpp::Named("graph_cache_mode") = gather_active ?
+      "resident_uniform_owned_rows" : uniform ?
       "resident_uniform_ids" : n_components == 2 ?
       "resident_knn_shards" : cached ?
       "resident_device_shards" : "staged_batches",
-    Rcpp::Named("graph_cache_bytes") = n_components == 2 ?
+    Rcpp::Named("graph_cache_bytes") = gather_active ?
+      static_cast<double>(n) * k * 8.0 +
+        (static_cast<double>(block_rows) + 1) * devices.size() * 8.0 :
+      n_components == 2 ?
       static_cast<double>(n) * k *
         (uniform ? 4.0 : is_float32_s4(distances) ? 12.0 : 16.0) : cached ?
       static_cast<double>(graph.col.size()) * 12.0 : 0.0,
     Rcpp::Named("gpu_devices") = devices,
     Rcpp::Named("per_device_attraction_edges") = attraction_edges);
+  if (gather_active) {
+    result["attraction_storage"] = "ordered_gather_shards";
+    result["schedule_bytes_per_device"] = 12.0 * devices.size() * block_rows;
+    result["per_device_incoming_edges"] = incoming_edges;
+    result["repulsion_distribution"] = "owner_interpolation";
+    result["grid_broadcast_bytes_per_iteration"] =
+      static_cast<double>(grid_bytes);
+    List stages = result["cuda_stage_seconds"];
+    stages["grid_pack"] = grid_times[0];
+    stages["grid_broadcast"] = grid_times[1];
+    stages["layout_allgather"] = device_times(1);
+    stages["grid_join_wait"] = device_times(2);
+    stages["owner_interpolation"] = device_times(0);
+    result["cuda_stage_seconds"] = stages;
+  }
+  return result;
 #else
   Rcpp::stop("Resident multi-GPU t-SNE requires CUDA and NCCL.");
 #endif

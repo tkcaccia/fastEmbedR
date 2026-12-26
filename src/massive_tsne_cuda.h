@@ -57,15 +57,17 @@ extern "C" int fastembedr_massive_tsne_multigpu_knn_upload(
     const int* indices, const void* distances,
     int distance_bytes, float perplexity, bool uniform);
 extern "C" int fastembedr_massive_tsne_multigpu_knn_ready(
-    void* context);
+    void* context, bool gather, bool* enabled, double* incoming,
+    std::uint64_t* grid_bytes);
 extern "C" int fastembedr_massive_tsne_multigpu_knn_attract(
     void* context, int rank, float exaggeration);
 extern "C" int fastembedr_massive_tsne_multigpu_begin(
     void* context);
 extern "C" int fastembedr_massive_tsne_multigpu_repulsion_ms(
     void* context, float* elapsed_ms);
+// grid_times holds pack, broadcast, then three vectors of length count.
 extern "C" int fastembedr_massive_tsne_multigpu_attraction_seconds(
-    void* context, int count, double* seconds);
+    void* context, int count, double* seconds, double* grid_times);
 extern "C" int fastembedr_massive_tsne_multigpu_cache_begin(
     void* context, const unsigned long long* rank_edges);
 extern "C" int fastembedr_massive_tsne_multigpu_cache_replay(

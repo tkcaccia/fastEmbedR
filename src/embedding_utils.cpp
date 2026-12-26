@@ -182,12 +182,18 @@ void parallel_for_rows(const int n, const int n_threads, Function fn) {
   }
   std::vector<std::thread> workers;
   workers.reserve(static_cast<std::size_t>(threads));
-  for (int t = 0; t < threads; ++t) {
-    const int begin = (n * t) / threads;
-    const int end = (n * (t + 1)) / threads;
-    workers.emplace_back([&, begin, end, t]() {
-      fn(begin, end, t);
-    });
+  try {
+    const auto rows = static_cast<long long>(n);
+    for (int t = 0; t < threads; ++t) {
+      const int begin = static_cast<int>((rows * t) / threads);
+      const int end = static_cast<int>((rows * (t + 1)) / threads);
+      workers.emplace_back([&, begin, end, t]() {
+        fn(begin, end, t);
+      });
+    }
+  } catch (...) {
+    for (auto& worker : workers) worker.join();
+    throw;
   }
   for (auto& worker : workers) worker.join();
 }
@@ -959,42 +965,69 @@ struct KnnSelfScan {
   bool rebase;
 };
 
+struct KnnSelfPart {
+  bool zero = false, retained_zero = false, last = false;
+  bool first[2] = {true, true}, elsewhere[2] = {false, false};
+  const char* error = nullptr;
+};
+
 template <class ReadDistance>
 KnnSelfScan scan_knn_self(const IntegerMatrix& indices, double tolerance,
-    ReadDistance distance) {
+    ReadDistance distance, int workers) {
   const int n = indices.nrow(), k = indices.ncol();
   const int* ids = indices.begin();
-  bool zero = false, retained_zero = false, last = false;
-  bool first[2] = {k > 0, k > 0}, elsewhere[2] = {false, false};
-  for (int col = 0; col < k; ++col) {
-    const auto base = static_cast<std::size_t>(col) * n;
-    for (int row = 0; row < n; ++row) {
-      const int id = ids[base + row];
-      if (id == NA_INTEGER)
-        Rcpp::stop("KNN indices must not contain NA values");
-      if (id < 0 || id > n)
-        Rcpp::stop("KNN index outside the valid row range");
-      if (id == 0) {
-        zero = true;
-        retained_zero |= row != 0;
-      }
-      last |= id == n;
-      const auto d = distance(base + row);
-      if (!std::isfinite(d) || d < 0)
-        Rcpp::stop("KNN distances must be finite and non-negative");
-      if (col == 0) {
-        first[0] &= id == row && d <= tolerance;
-        first[1] &= id == row + 1 && d <= tolerance;
-      } else if (d <= tolerance) {
-        elsewhere[0] |= id == row;
-        elsewhere[1] |= id == row + 1;
+  // Keep small graphs serial. Workers read contiguous columns and never
+  // use R objects. Report the earliest error in original column order.
+  const int threads = indices.size() < 262144 ? 1 :
+    resolve_projection_threads(workers, k);
+  std::vector<KnnSelfPart> parts(threads);
+  const int missing = NA_INTEGER;
+  parallel_for_rows(k, threads, [&](int begin, int end, int t) {
+    KnnSelfPart part;
+    for (int col = begin; col < end && !part.error; ++col) {
+      const auto base = static_cast<std::size_t>(col) * n;
+      for (int row = 0; row < n; ++row) {
+        const int id = ids[base + row];
+        if (id < 0 || id > n) {
+          part.error = id == missing ?
+            "KNN indices must not contain NA values" :
+            "KNN index outside the valid row range";
+          break;
+        }
+        if (id == 0) {
+          part.zero = true;
+          part.retained_zero |= row != 0;
+        }
+        part.last |= id == n;
+        const auto d = distance(base + row);
+        if (!std::isfinite(d) || d < 0) {
+          part.error = "KNN distances must be finite and non-negative";
+          break;
+        }
+        if (col == 0) {
+          part.first[0] &= id == row && d <= tolerance;
+          part.first[1] &= id == row + 1 && d <= tolerance;
+        } else if (d <= tolerance) {
+          part.elsewhere[0] |= id == row;
+          part.elsewhere[1] |= id == row + 1;
+        }
       }
     }
+    parts[t] = part;
+  });
+  KnnSelfPart all;
+  for (const auto& part : parts) {
+    if (part.error) Rcpp::stop("%s", part.error);
+    all.zero |= part.zero;
+    all.retained_zero |= part.retained_zero;
+    all.last |= part.last;
+    for (int b = 0; b < 2; ++b) all.elsewhere[b] |= part.elsewhere[b];
   }
-  if (zero && last)
+  if (all.zero && all.last)
     Rcpp::stop("KNN indices mix zero-based and one-based row bounds");
-  const int offset = zero ? 0 : 1;
-  return {offset, first[offset], elsewhere[offset], zero && !retained_zero};
+  const int offset = all.zero ? 0 : 1;
+  return {offset, k > 0 && parts.front().first[offset],
+    all.elsewhere[offset], all.zero && !all.retained_zero};
 }
 
 NumericMatrix self_distances(NumericMatrix distances) {
@@ -1011,11 +1044,11 @@ Rcpp::S4 self_distances(IntegerMatrix payload) {
 // a non-leading or variable position. In particular, keep float32 bits.
 template <typename Matrix, class ReadDistance>
 List strip_knn_self(IntegerMatrix ids, Matrix data, SEXP original,
-    double tolerance, ReadDistance distance) {
+    double tolerance, ReadDistance distance, int threads = 1) {
   const int n = ids.nrow(), k = ids.ncol();
   if (data.nrow() != n || data.ncol() != k)
     Rcpp::stop("KNN indices and distances must have the same dimensions");
-  const auto scan = scan_knn_self(ids, tolerance, distance);
+  const auto scan = scan_knn_self(ids, tolerance, distance, threads);
   const auto view = [&](bool first) {
     if (first && scan.rebase) {
       ids = Rcpp::clone(ids);
@@ -1076,7 +1109,8 @@ List strip_self_neighbors_cpp(IntegerMatrix indices, NumericMatrix distances) {
 }
 
 // [[Rcpp::export]]
-List strip_self_neighbors_float_cpp(IntegerMatrix indices, SEXP distances) {
+List strip_self_neighbors_float_cpp(IntegerMatrix indices, SEXP distances,
+    int n_threads = 1) {
   if (!is_float32_s4(distances))
     return strip_self_neighbors_cpp(indices, NumericMatrix(distances));
   IntegerMatrix payload = float32_data_slot(distances);
@@ -1084,7 +1118,8 @@ List strip_self_neighbors_float_cpp(IntegerMatrix indices, SEXP distances) {
     std::max(std::sqrt(std::numeric_limits<float>::epsilon()), 1.0e-6f);
   const int* values = payload.begin();
   List out = strip_knn_self(indices, payload, distances, tolerance,
-    [values](std::size_t i) { return int_bits_to_float(values[i]); });
+    [values](std::size_t i) { return int_bits_to_float(values[i]); },
+    n_threads);
   out["distance_type"] = "float32";
   return out;
 }

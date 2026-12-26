@@ -224,7 +224,8 @@ run_opentsne_cuda_host_optimizer <- function(state, controls) {
             state$normal_iter, ex$early, ex$normal, lr$value,
             lr$auto, args$momentum, args$final_momentum,
             controls$min_gain, controls$max_step_norm,
-            as.integer(state$n_threads), state$devices)
+            as.integer(state$n_threads), state$devices,
+            isTRUE(controls$supplied_float))
         out$gpu_identity <- identity
         return(out)
     }
@@ -395,7 +396,7 @@ opentsne_result_runtime <- function(
 
 opentsne_result_cuda_coordination <- function(out) {
     if (is.null(out$gpu_devices)) return(list())
-    list(gpu_devices = out$gpu_devices,
+    info <- list(gpu_devices = out$gpu_devices,
         gpu_identity = out$gpu_identity,
         per_device_attraction_edges = out$per_device_attraction_edges,
         fft_ownership = out$fft_ownership,
@@ -406,6 +407,10 @@ opentsne_result_cuda_coordination <- function(out) {
             out[c("graph_cache_mode", "graph_cache_bytes")] else NULL,
         input_storage = "resident_knn",
         layout_storage = "resident")
+    if (!identical(out$repulsion_distribution, "owner_interpolation"))
+        return(info)
+    c(info, out[c("per_device_incoming_edges", "schedule_bytes_per_device",
+        "repulsion_distribution", "grid_broadcast_bytes_per_iteration")])
 }
 
 finalize_opentsne_native_result <- function(

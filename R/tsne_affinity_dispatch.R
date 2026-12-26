@@ -145,6 +145,7 @@ prepare_opentsne_materialized_controls <- function(request) {
         request$optimizer_backend, request$gradient_method,
         request$record_costs
     )
+    controls$supplied_float <- isTRUE(request$supplied_float)
     list(init_info = init_info, controls = controls)
 }
 
@@ -177,7 +178,8 @@ fast_knn_opentsne_materialized <- function(
     record_costs = FALSE, n_threads = NULL, seed = 42L, verbose = FALSE,
     backend = NULL, auto_config = TRUE, input_had_self = FALSE,
     input_backend = NA_character_, gpu_knn = NULL, gpu_n = NULL,
-    gpu_k = NULL, cuda_init_data = NULL, devices = NULL
+    gpu_k = NULL, cuda_init_data = NULL, devices = NULL,
+    supplied_float = FALSE
 ) {
     request <- list(
         indices = indices, distances = distances,
@@ -193,7 +195,8 @@ fast_knn_opentsne_materialized <- function(
         verbose = verbose, backend = backend, auto_config = auto_config,
         input_had_self = input_had_self, input_backend = input_backend,
         gpu_knn = gpu_knn, gpu_n = gpu_n, gpu_k = gpu_k,
-        cuda_init_data = cuda_init_data, devices = devices
+        cuda_init_data = cuda_init_data, devices = devices,
+        supplied_float = supplied_float
     )
     run_opentsne_materialized_request(request)
 }

@@ -221,8 +221,8 @@ strip_self_neighbors_cpp <- function(indices, distances) {
     .Call(`_fastEmbedR_strip_self_neighbors_cpp`, indices, distances)
 }
 
-strip_self_neighbors_float_cpp <- function(indices, distances) {
-    .Call(`_fastEmbedR_strip_self_neighbors_float_cpp`, indices, distances)
+strip_self_neighbors_float_cpp <- function(indices, distances, n_threads = 1L) {
+    .Call(`_fastEmbedR_strip_self_neighbors_float_cpp`, indices, distances, n_threads)
 }
 
 validate_projection_knn_cpp <- function(indices, distances, n_reference, k) {
@@ -765,8 +765,8 @@ massive_landmark_sample_cpp <- function(spec, landmarks, seed, chunk_rows, outpu
     .Call(`_fastEmbedR_massive_landmark_sample_cpp`, spec, landmarks, seed, chunk_rows, output, method)
 }
 
-knn_tsne_opentsne_cuda_multigpu_cpp <- function(indices, distances, y_init, n_components, perplexity, early_iter, normal_iter, early_exag, exag, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, n_threads, devices) {
-    .Call(`_fastEmbedR_knn_tsne_opentsne_cuda_multigpu_cpp`, indices, distances, y_init, n_components, perplexity, early_iter, normal_iter, early_exag, exag, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, n_threads, devices)
+knn_tsne_opentsne_cuda_multigpu_cpp <- function(indices, distances, y_init, n_components, perplexity, early_iter, normal_iter, early_exag, exag, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, n_threads, devices, supplied_float = FALSE) {
+    .Call(`_fastEmbedR_knn_tsne_opentsne_cuda_multigpu_cpp`, indices, distances, y_init, n_components, perplexity, early_iter, normal_iter, early_exag, exag, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, n_threads, devices, supplied_float)
 }
 
 opentsne_kl_diagnostic_cpp <- function(indices, distances, layout, perplexity, n_threads) {

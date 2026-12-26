@@ -1020,9 +1020,10 @@ validate_supplied_knn <- function(knn, n) {
     invisible(NULL)
 }
 
-strip_supplied_self_neighbors <- function(knn, keep_self) {
+strip_supplied_self_neighbors <- function(knn, keep_self, n_threads) {
     stripped <- if (knn$float32) {
-        strip_self_neighbors_float_cpp(knn$indices, knn$distances)
+        strip_self_neighbors_float_cpp(knn$indices, knn$distances,
+            n_threads)
     } else {
         strip_self_neighbors(knn$indices, knn$distances)
     }
@@ -1079,11 +1080,11 @@ trim_supplied_knn <- function(knn, n_neighbors) {
 
 normalize_supplied_knn <- function(
     nn, n, n_neighbors = NULL,
-    keep_self = FALSE
+    keep_self = FALSE, n_threads = 1L
 ) {
     knn <- coerce_supplied_knn(nn)
     validate_supplied_knn(knn, n)
-    knn <- strip_supplied_self_neighbors(knn, keep_self)
+    knn <- strip_supplied_self_neighbors(knn, keep_self, n_threads)
     trim_supplied_knn(knn, n_neighbors)
 }
 

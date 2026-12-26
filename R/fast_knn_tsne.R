@@ -38,7 +38,8 @@
 #'   defaults to four. No KNN search is performed. Coordinated CUDA fits
 #'   use this count for host sparse-affinity construction.
 #' @param devices Optional distinct CUDA device indices for one resident
-#'   2D or 3D fit with NCCL. KNN affinities remain in host RAM.
+#'   2D or 3D fit with NCCL. The input graph starts in host RAM. For 2D,
+#'   each GPU stores a shard of the graph during optimization.
 #' @param ... Additional low-level optimizer controls, including `theta` and
 #'   `min_gain`.
 #' @return An embedding matrix with settings stored in
@@ -159,7 +160,7 @@ resolve_host_tsne_knn <- function(
                 call. = FALSE)
         }
         return(list(
-            knn = indices$knn,
+            knn = indices$knn, supplied_float = indices$supplied_float,
             perplexity = perplexity %||% indices$perplexity,
             n_neighbors = n_neighbors %||% indices$n_neighbors
         ))
@@ -203,9 +204,12 @@ run_host_tsne_knn <- function(resolved, init_data, settings, extra) {
         seed = settings$seed, verbose = settings$verbose,
         backend = settings$backend, n_threads = settings$n_threads,
         devices = settings$devices,
+        supplied_float = isTRUE(resolved$supplied_float),
         input_had_self = knn$has_self, input_backend = knn$input_backend
     ), settings$optimizer, extra)
     layout <- do.call(fast_knn_opentsne_materialized, args)
+    if (isTRUE(resolved$supplied_float))
+        attr(layout, "fastEmbedR_config")$prepared_knn <- TRUE
     annotate_opentsne_affinity_support(
         layout, knn$n_neighbors, resolved$perplexity
     )
@@ -499,7 +503,8 @@ compute_tsne_matrix_knn <- function(
 
 host_tsne_matrix_knn <- function(x, nn, n, n_neighbors, keep_knn, engine,
         n_threads, repair_neighbors) {
-    result <- normalize_supplied_knn(nn, n, n_neighbors, keep_self = keep_knn)
+    result <- normalize_supplied_knn(nn, n, n_neighbors,
+        keep_self = keep_knn, n_threads = resolve_n_cores(n_threads))
     result$nn_backend <- nn$backend_used %||% attr(nn, "backend") %||%
         "supplied"
     graph_metric <- nn$metric %||% attr(nn, "metric") %||% "euclidean"
@@ -522,6 +527,32 @@ host_tsne_matrix_knn <- function(x, nn, n, n_neighbors, keep_knn, engine,
         }
     }
     list(result = result, input = nn, engine = engine)
+}
+
+# normalize_supplied_knn() has scanned this whole float32 graph. Use the
+# same prepared view as a direct KNN fit, including any repaired rows.
+# Reshaped and weighted inputs still use the general normalization path.
+tsne_matrix_fit_input <- function(state, settings) {
+    graph <- state$result
+    k <- graph$n_neighbors
+    raw <- state$input
+    if (!identical(state$engine, "supplied") || is.null(graph$indices) ||
+        !identical(settings$backend, "cuda") || settings$n_components != 2L ||
+        length(settings$devices) != 2L || k != 30L ||
+        settings$perplexity != k || graph$has_self ||
+        !is.matrix(raw$indices) || !is.integer(raw$indices) ||
+        ncol(raw$indices) != k || !is_float32_matrix(graph$distances)) {
+        return(raw)
+    }
+    graph$col_start <- 0L
+    graph$materialized <- FALSE
+    graph$distance_type <- "float32"
+    graph$input_backend <- attr(raw, "backend") %||% NA_character_
+    selected <- select_opentsne_knn(graph, k, settings$backend,
+        settings$devices, settings$n_components)
+    structure(list(knn = selected, n_neighbors = k,
+        perplexity = settings$perplexity, supplied_float = TRUE),
+        class = c("fastEmbedR_tsne_prepared", "list"))
 }
 
 prepare_tsne_matrix_init <- function(x, knn_input, settings, n) {
@@ -714,10 +745,9 @@ run_matrix_input_tsne <- function(data, nn, settings, extra, input_float) {
         init_data = init$value$cuda_data %||% settings$init_data,
         Y_init = init$value$Y_init
     )
-    embedding <- timed_do_call(
-        tsne_knn,
-        tsne_knn_call_args(knn$value$input, settings, overrides, extra)
-    )
+    embedding <- timed_do_call(tsne_knn, tsne_knn_call_args(
+        tsne_matrix_fit_input(knn$value, settings), settings, overrides, extra
+    ))
     layout <- finalize_embedding_layout(
         embedding$value, "TSNE",
         return_float32 = input_float && is_float32_matrix(x)
@@ -855,8 +885,10 @@ tsne_input_storage <- function(data, landmarks, massive, automatic,
 #' @param verbose Print optimizer progress.
 #' @param n.cores Number of CPU cores used by CPU PCA preprocessing, KNN, and
 #'   t-SNE optimization. With `NULL`, PCA uses `options(n.cores)` (one by
-#'   default), while KNN and t-SNE use their stage defaults. Native GPU stages
-#'   ignore this argument.
+#'   default), while KNN and t-SNE use their stage defaults. Validation
+#'   of supplied float32 graphs also uses this worker limit, with
+#'   `options(n.cores)` or one worker as the default. The setting does
+#'   not determine the number of GPU threads.
 #' @param learning_rate Positive number or `"auto"`. With `"auto"`, the native
 #'   optimizer uses `n / exaggeration` separately for each phase.
 #' @param early_exaggeration_iter Number of early-exaggeration iterations.
@@ -956,10 +988,16 @@ tsne_input_storage <- function(data, landmarks, massive, automatic,
 #'   Changed input, backend, or fit controls fail without recomputation.
 #'   One-call recovery requires a committed stage or native checkpoint;
 #'   an incomplete stage with no valid checkpoint fails closed.
-#' @param devices Optional CUDA device indices. In resident full-data mode,
-#'   one-call matrix KNN currently uses faissR on GPU 0 and returns host
-#'   neighbors. Multiple-device one-call fits use an experimental faissR
-#'   FAISS GPU replica KNN route with host results; its scaling needs audit.
+#' @param devices Optional CUDA device indices. For resident matrix fits
+#'   without a supplied graph, faissR selects the KNN strategy. With two
+#'   devices and a supplied graph of 30 non-self neighbors per row,
+#'   integer IDs and float32 distances, 2D fits at perplexity 30 can
+#'   assign rows to each GPU. Each device sums contributions from both
+#'   incoming and outgoing neighbors and interpolates the same global
+#'   FFT field. This requires at least 64 iterations and space for the
+#'   incoming lists and row order. When space is insufficient the GPUs
+#'   use direct edge updates. Check `fit$parameters$attraction_storage`
+#'   for `"ordered_gather_shards"` to confirm row ownership.
 #'   The experimental file-backed full-graph route
 #'   also accepts multiple CUDA devices.
 #'   Resident landmark fits coordinate the reference optimizer across

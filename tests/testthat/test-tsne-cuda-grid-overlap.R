@@ -25,6 +25,9 @@ test_that("CUDA shards share one global t-SNE repulsion field", {
         expect_equal(cfg$per_device_attraction_edges, c(257, 256) * k)
         expect_identical(cfg$fft_ownership, "coordinator_global_fft")
         expect_equal(cfg$per_device_repulsion_rows, c(n, 0))
+        expect_null(cfg$per_device_incoming_edges)
+        expect_null(cfg$repulsion_distribution)
+        expect_null(cfg$cuda_stage_seconds$owner_interpolation)
         timings <- cfg$cuda_stage_seconds$per_device_attraction
         expect_length(timings, 2L)
         expect_true(all(is.finite(timings) & timings > 0))
@@ -84,6 +87,9 @@ test_that("reversed CUDA device order retains one global normalization", {
         cfg <- attr(two, "fastEmbedR_config")
         expect_identical(cfg$fft_ownership, "coordinator_global_fft")
         expect_equal(cfg$per_device_repulsion_rows, c(n, 0))
+        expect_null(cfg$per_device_incoming_edges)
+        expect_null(cfg$repulsion_distribution)
+        expect_null(cfg$cuda_stage_seconds$owner_interpolation)
         expect_equal(cfg$fft_grid_size, 32)
         expect_lt(tsne_relative_l2(move(two), move(one)), 0.002)
     }
@@ -167,4 +173,24 @@ test_that("single CUDA 3D catches an invalid final row", {
         n_components = 3L, Y_init = initial, backend = "cuda", devices = 0L,
         early_exaggeration_iter = 0L, n_iter = 2L, auto_config = FALSE),
         "CUDA t-SNE requires a valid non-self neighbor")
+})
+
+test_that("owner interpolation reports both CUDA shards only when used", {
+    n <- 10000001
+    rows <- c(ceiling(n / 2), floor(n / 2))
+    native <- list(gpu_devices = 1:0, per_device_repulsion_rows = rows,
+        fft_ownership = "coordinator_global_fft")
+    direct <- opentsne_result_cuda_coordination(native)
+    expect_null(direct$repulsion_distribution)
+    native$repulsion_distribution <- "owner_interpolation"
+    native$per_device_incoming_edges <- c(150000020, 150000010)
+    native$grid_broadcast_bytes_per_iteration <- 12582944
+    native$schedule_bytes_per_device <- 24 * ceiling(n / 2)
+    native$cuda_stage_seconds <- list(grid_pack = 0.01,
+        grid_broadcast = 0.11, owner_interpolation = 1:2 / 10,
+        layout_allgather = 1:2 / 20, grid_join_wait = 1:2 / 30)
+    cfg <- opentsne_result_cuda_coordination(native)
+    expect_identical(cfg[names(native)], native)
+    expect_equal(sum(cfg$per_device_repulsion_rows), n)
+    expect_equal(sum(cfg$per_device_incoming_edges), 30 * n)
 })

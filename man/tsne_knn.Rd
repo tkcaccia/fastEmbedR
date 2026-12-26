@@ -109,7 +109,8 @@ opt-SNE-inspired learning rate is \code{n / 12} for this policy. Explicit
 iteration counts and numeric learning rates take precedence.}
 
 \item{devices}{Optional distinct CUDA device indices for one resident
-2D or 3D fit with NCCL. KNN affinities remain in host RAM.}
+2D or 3D fit with NCCL. The input graph starts in host RAM. For 2D,
+each GPU stores a shard of the graph during optimization.}
 
 \item{...}{Additional low-level optimizer controls, including \code{theta} and
 \code{min_gain}.}

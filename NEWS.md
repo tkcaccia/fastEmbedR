@@ -1,5 +1,14 @@
 # fastEmbedR 0.2
 
+* For eligible resident two-GPU t-SNE fits with a supplied rank-30
+  graph and perplexity 30, each GPU now computes complete attractive
+  forces for its own rows. The devices share one FFT field. The extra
+  incoming lists use more device memory, so the package checks capacity
+  on both cards before selecting this route.
+
+* Resident t-SNE checks large supplied float32 graphs in parallel within
+  the CPU worker limit. Validation reports errors in column order.
+
 * On four CUDA devices, resident KNN calls can use the paired CAGRA
   search in faissR. The client checks that the returned query ranges
   cover every row once on each reference shard.

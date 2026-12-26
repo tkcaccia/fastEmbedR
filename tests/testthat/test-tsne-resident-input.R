@@ -131,3 +131,30 @@ test_that("supplied KNN keeps full-width matrices and trims only a prefix", {
         expect_error(trim(knn, 4L), "larger")
     }
 })
+test_that("threaded validation preserves bases and first failures", {
+    skip_if_not_installed("float")
+    n <- 32769L
+    row <- seq_len(n)
+    ids <- matrix(as.integer((row + rep(0:7, each = n)) %% n + 1L), n)
+    d <- matrix(1, n, 8)
+    scan <- function(x, y, workers) {
+        strip_self_neighbors_float_cpp(x, float::fl(y), workers)
+    }
+    for (j in c(1L, 5L, 8L)) {
+        x <- ids
+        y <- d
+        x[, j] <- row
+        y[, j] <- 0
+        for (base in 0:1) {
+            a <- x - base
+            expect_identical(scan(a, y, 4L), scan(a, y, 1L))
+        }
+    }
+    d[n, 2L] <- -1
+    ids[1L, 4L] <- NA_integer_
+    expect_error(scan(ids, d, 4L), "finite and non-negative")
+    d[n, 2L] <- 1
+    expect_error(scan(ids, d, 4L), "NA values")
+    ids[1L, 4L] <- 0L
+    expect_error(scan(ids, d, 4L), "mix zero-based and one-based")
+})
