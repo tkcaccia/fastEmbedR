@@ -196,3 +196,24 @@ test_that("paired GPU owners count directed visits across a restart", {
     built$stream_resources$owner_active_edges <- c(3, 3)
     expect_error(validate(plan, graph, built, saved), "work accounting")
 })
+
+test_that("pair slices have different owners from directed rows", {
+    path <- tempfile(fileext = ".offsets.u64")
+    on.exit(unlink(path))
+    write_owner_offsets(path, c(0, 1, 2, 3, 4, 5, 6, 8, 10))
+    graph <- list(n_vertices = 8, n_edges = 10, offsets_path = path)
+    count <- function(active, total = 10, pairs = TRUE) {
+        stream <- list(owner_active_edges = active,
+            active_directed_edges = total)
+        umap_pair_active_counts(graph, 0:3, stream, pairs)
+    }
+    expect_equal(count(c(2, 2, 2, 4)), c(2, 2, 2, 4))
+    expect_error(count(c(1, 1, 2, 4), 8), "owner counts")
+    expect_error(count(c(2, 2, 4, 2)), "owner counts")
+    expect_error(count(c(2, 2, 2, 2)), "owner counts")
+    expect_error(count(c(2, 2, 2, 4), NULL), "owner counts")
+    write_owner_offsets(path, c(0, 1, 2, 3, 4, 6, 7, 9, 10))
+    expect_equal(count(c(2, 2, 2, 4)), c(2, 2, 2, 4))
+    expect_error(count(c(2, 2, 2, 4), pairs = FALSE), "owner counts")
+    expect_equal(count(c(2, 2, 3, 3), pairs = FALSE), c(2, 2, 3, 3))
+})

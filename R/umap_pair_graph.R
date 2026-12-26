@@ -101,7 +101,7 @@ umap_use_pairs <- function(x, backend, dimensions, mode, init, devices,
         layout_storage) {
     (backend %in% c("cpu", "metal") && dimensions %in% 2:3 &&
         is.null(devices) || identical(backend, "cuda") &&
-            isTRUE(dimensions == 2L) && length(devices) <= 1L) &&
+            isTRUE(dimensions == 2L)) &&
         is.null(init) &&
         identical(layout_storage, "memory") && identical(mode, "fuzzy") &&
         inherits(x, "fastEmbedR_massive_graph") &&
@@ -133,9 +133,8 @@ umap_pair_saved <- function(data, output, dimensions, backend, seed, cores,
         !ordered_spectral_count(rows, 1, .Machine$integer.max)) stop(
         "Invalid UMAP seed or chunk size.", call. = FALSE)
     fastembedr_device_memory_limit(memory)
-    devices <- massive_validate_devices(devices, backend, data$n_vertices)
-    if (!is.null(devices) && !massive_nccl_available_cpp()) stop(
-        "Explicit CUDA devices require an NCCL build.", call. = FALSE)
+    devices <- massive_umap_plan_storage(devices, backend, data, init, layout)
+    if (length(devices) > 1L) massive_cuda_device_uuids(devices)
     plan <- list(backend = backend, update = update, devices = devices,
         dimensions = dimensions, workers = resolve_n_cores(cores),
         seed = as.integer(seed), memory_limit = memory,
@@ -217,11 +216,22 @@ umap_pair_feeder <- function() {
         "Remove the CUDA graph cache override.", call. = FALSE)
 }
 
-# The packed directory contains offsets, not one weight per directed
-# edge. Check the native pre-scan against independent row boundaries.
-umap_pair_active_counts <- function(graph, devices, stream) {
+# Row replay splits directed adjacency lists. Pair replay splits physical
+# records, charges both directions and checks the independent row scan.
+umap_pair_active_counts <- function(graph, devices, stream, pairs = FALSE) {
     active <- stream$owner_active_edges
     totals <- massive_graph_owner_edge_counts(graph, devices)
+    if (pairs) {
+        n <- sum(totals) / 2
+        ranks <- length(devices)
+        cuts <- 0:ranks
+        ends <- (n %/% ranks) * cuts + floor(n %% ranks * cuts / ranks)
+        totals <- 2 * diff(ends)
+        if (!is.numeric(active) || !isTRUE(n == floor(n)) ||
+            !isTRUE(all(active %% 2 == 0)) ||
+            !identical(sum(as.double(active)), stream$active_directed_edges))
+            stop("Invalid reciprocal CUDA UMAP owner counts.", call. = FALSE)
+    }
     if (!is.numeric(active) || length(active) != length(totals) ||
         any(!is.finite(active)) || any(active < 0 | active > totals) ||
         any(active != floor(active)) || !any(active > 0)) stop(

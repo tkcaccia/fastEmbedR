@@ -2,6 +2,22 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+// Divide the remaining host budget once across all ranks. Smaller
+// tails fit first. Redistribute their unused shares among larger tails.
+inline void umap_share_pair_cache(std::vector<std::uint64_t>& tails,
+    std::uint64_t words) {
+  std::vector<std::size_t> order(tails.size());
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(), [&](auto i, auto j) {
+    return tails[i] == tails[j] ? i < j : tails[i] < tails[j];
+  });
+  auto ranks = tails.size();
+  for (auto rank : order) {
+    tails[rank] = std::min(tails[rank], words / ranks--);
+    words -= tails[rank];
+  }
+}
+
 // An owner consumes a contiguous interval of the reciprocal file. This
 // balances physical pairs even when a single cell spans several cards.
 // Coordinate ownership is independent and follows the NCCL row partition.
@@ -170,3 +186,19 @@ class UmapPairOwner {
     return result;
   }
 };
+
+template<class Scratch>
+void umap_prepare_pair_team(std::vector<UmapPairOwner>& owners,
+    const PositionedGraphFile& file, const umap_due::Table& table,
+    const Scratch& stage, const std::vector<std::uint64_t>& tails,
+    void* context, int epoch) {
+  auto prepare = [&](int r) {
+    owners[r].prepare(file, table, stage.bucket(r), tails.at(r),
+      context, r, epoch);
+  };
+  if (owners.size() == 1) return prepare(0);
+  std::vector<std::future<void>> packing;
+  for (std::size_t r = 0; r < owners.size(); ++r)
+    packing.emplace_back(std::async(std::launch::async, prepare, int(r)));
+  for (auto& task : packing) task.get();
+}

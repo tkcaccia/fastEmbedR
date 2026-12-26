@@ -309,11 +309,13 @@ parameter interchangeability with those packages.
 
 With a spectral start and an in-memory layout, file-backed
 fuzzy UMAP stores each pair once for 2D or 3D on CPU and Metal and
-for 2D on one CUDA GPU. This applies to Euclidean KNN with a fixed
+for 2D on CUDA. Spectral initialization uses the first selected GPU.
+The coordinated optimizer shares the work across the selected GPUs.
+This applies to Euclidean KNN with a fixed
 number of neighbors and 32-bit IDs, from
 the matrix workflow or from \code{\link[=massive_knn_graph]{massive_knn_graph()}}. A single float32
-weight represents both directions. The reader restores the original
-neighbor order for both stages. Available RAM and VRAM bound the
+weight represents both directions. Spectral initialization keeps
+the original neighbor order. Available RAM and VRAM bound the
 graph cache. The output records the representation and cache use.
 A supplied KNN is preserved. With checkpointing, graph construction
 must finish before reuse. The saved-KNN route saves optimizer

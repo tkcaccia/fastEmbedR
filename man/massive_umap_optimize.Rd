@@ -116,8 +116,8 @@ that fits in device memory. Smaller graphs use 32-bit row indices,
 including when the input stores IDs in 64-bit fields.
 The result records the graph feeder and cache size. Explicit managed
 storage allows CUDA paging from host RAM.
-On one explicitly selected CUDA device, the coordinated 2D optimizer
-can group reciprocal pairs by the epochs when they contribute. This
+With explicit CUDA devices, the coordinated 2D optimizer can split
+reciprocal pairs among GPUs and group them by update epoch. This
 requires 200 epochs, five negative samples and a graph that exceeds
 the directed cache. It preserves the per-epoch sampling rule and
 uses temporary storage for groups that exceed both memory budgets.

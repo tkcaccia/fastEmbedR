@@ -1,7 +1,7 @@
 # fastEmbedR 0.2
 
-* When a file-backed UMAP graph exceeds the cache on one explicitly
-  selected CUDA device, eligible coordinated fits group reciprocal
+* When a file-backed UMAP graph exceeds the cache on explicitly
+  selected CUDA devices, eligible coordinated fits group reciprocal
   edges by update epoch. The optimizer can skip inactive groups
   without changing the sampling schedule or starting coordinates.
 

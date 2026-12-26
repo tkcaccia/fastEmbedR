@@ -72,7 +72,8 @@ test_that("paired storage is automatic only on qualified UMAP routes", {
     expect_true(use(devices = 0L))
     expect_false(use(mode = "binary"))
     expect_false(use(dimensions = 3L))
-    expect_false(use(devices = 0:1))
+    expect_true(use(devices = 0:1))
+    expect_false(use(backend = "metal", devices = 0:1))
     expect_false(use(layout = "managed"))
     expect_false(use(init = matrix(0, 47L, 2L)))
     dense <- x
@@ -163,4 +164,39 @@ test_that("one coordinated GPU schedules pairs only under pressure", {
     expect_equal(length(Sys.glob(paste0(small$path, ".schedule.*"))), 0L)
     expect_identical(readBin(small$path, "raw", 8 * n),
         readBin(full$path, "raw", 8 * n))
+})
+
+test_that("two CUDA owners preserve the full directed snapshot result", {
+    skip_if_not(embedding_cuda_available_cpp())
+    skip_if_not(massive_nccl_available_cpp())
+    skip_if(massive_cuda_device_count_cpp() < 2L)
+    root <- tempfile("pair-team-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    n <- 10001L
+    x <- umap_pair_fixture(file.path(root, "knn"), n)
+    graph <- umap_pair_graph(x, file.path(root, "pair"), "256MB", 1L)
+    start <- file.path(root, "init.f32")
+    writeBin(sin(seq_len(n * 2L)), start, size = 4L, endian = "little")
+    init <- massive_matrix(start, n, 2L)
+    fit <- function(name, devices, cap) {
+        massive_umap_optimize(graph, init, file.path(root, name),
+            n_epochs = 200L, backend = "cuda", devices = devices, seed = 42L,
+            memory_limit = list(ram = 2^32, vram = cap))
+    }
+    # Allow both CUDA contexts while limiting the graph cache to 32 bytes.
+    tight <- 24 * (n + 1 + graph$n_edges) + 32
+    control <- fit("full.f32", 0L, 2^30)
+    team <- fit("team.f32", 0:1, tight)
+    r <- team$resources
+    expect_true(r$scheduled_pair_updates)
+    expect_identical(r$graph_feeder, "concurrent_reciprocal_pairs")
+    expect_equal(r$per_device_graph_cache_bytes, c(32, 32))
+    expect_equal(r$per_device_row_visits, 200 * c(5001, 5000))
+    expect_equal(sum(r$per_device_graph_upload_bytes),
+        r$graph_upload_payload_bytes)
+    expect_equal(sum(r$per_device_edge_visits), 200 * r$active_directed_edges)
+    expect_identical(readBin(team$path, "raw", 8 * n),
+        readBin(control$path, "raw", 8 * n))
+    expect_length(Sys.glob(paste0(team$path, ".schedule.*")), 0L)
 })

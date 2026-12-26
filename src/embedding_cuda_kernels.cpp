@@ -8509,7 +8509,8 @@ static int umap_allocate_cache(void* raw,
     }
     ctx->cached_capacity[rank] = bytes;
   }
-  if (pair_bytes && !ctx->cached_capacity[0])
+  if (pair_bytes && std::all_of(ctx->cached_capacity.begin(),
+        ctx->cached_capacity.end(), [](std::size_t x) { return x == 0; }))
     return check_cuda(cudaSetDevice(ctx->previous_device),
       "cudaSetDevice(UMAP graph cache restore)") ? -1 : 0;
   ctx->bounded_batches = batch_bounds != nullptr;
@@ -8538,7 +8539,7 @@ extern "C" int fastembedr_massive_umap_multigpu_pair_cache(
     void* context, const unsigned long long* rank_edges,
     unsigned long long* pair_bytes) {
   const auto* ctx = static_cast<MassiveUmapMultiCudaContext*>(context);
-  if (!ctx || ctx->devices.size() != 1 || !pair_bytes) {
+  if (!ctx || ctx->devices.empty() || !pair_bytes) {
     set_embedding_error("Invalid CUDA UMAP pair cache request");
     return -1;
   }
