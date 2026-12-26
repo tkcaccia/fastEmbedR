@@ -107,7 +107,7 @@ fit omits \code{init}. Must be two or three.}
 An experimental file-backed \code{fastEmbedR_massive_matrix}.
 }
 \description{
-Reads a symmetric fuzzy CSR graph. CPU coordinates use float32 RAM or
+Reads CSR or reciprocal fuzzy graphs. CPU coordinates use float32 RAM or
 an explicitly requested writable memory-mapped file. A single CUDA
 device reuses cached edge batches when they fit its memory budget and
 streams them otherwise. Above the signed 32-bit row limit, CUDA
@@ -116,6 +116,12 @@ that fits in device memory. Smaller graphs use 32-bit row indices,
 including when the input stores IDs in 64-bit fields.
 The result records the graph feeder and cache size. Explicit managed
 storage allows CUDA paging from host RAM.
+On one explicitly selected CUDA device, the coordinated 2D optimizer
+can group reciprocal pairs by the epochs when they contribute. This
+requires 200 epochs, five negative samples and a graph that exceeds
+the directed cache. It preserves the per-epoch sampling rule and
+uses temporary storage for groups that exceed both memory budgets.
+The result records this choice in \code{scheduled_pair_updates}.
 Sampling times are derived from edge weights instead of storing a
 per-edge schedule. CPU supports file-backed 2D or 3D initialization
 and validated fuzzy graphs with wide row counts or uint64 IDs.

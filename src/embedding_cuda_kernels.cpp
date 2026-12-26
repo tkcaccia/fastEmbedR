@@ -3081,13 +3081,15 @@ static __device__ __forceinline__ void add_umap_delta(
   atomicAdd(delta + index, static_cast<unsigned long long>(value));
 }
 
-template <int Dimensions, typename Delta>
+template <int Dimensions, bool Due = false, typename Delta>
 __device__ __forceinline__ void embed_epoch_delta_edge(
     const float* layout, Delta* delta, int head, int tail, float weight,
-    float period, EmbedParams p, unsigned int epoch, double delta_scale) {
+    float period, EmbedParams p, unsigned int epoch, double delta_scale,
+    unsigned action = 0) {
   if (head < 0 || head >= p.n || tail < 0 || tail >= p.n || head == tail) return;
 
-  const int positive_samples = positive_samples_this_epoch_umap_schedule(period, epoch);
+  const int positive_samples = Due ? 1 :
+    positive_samples_this_epoch_umap_schedule(period, epoch);
   if (positive_samples <= 0) return;
 
   const float alpha = p.learning_rate *
@@ -3117,7 +3119,8 @@ __device__ __forceinline__ void embed_epoch_delta_edge(
     }
   }
 
-  const int neg_samples = negative_samples_this_epoch_umap_schedule(period, p, epoch);
+  const int neg_samples = Due ? static_cast<int>(action) - 1 :
+    negative_samples_this_epoch_umap_schedule(period, p, epoch);
   for (int s = 0; s < neg_samples; ++s) {
     const unsigned int neg = deterministic_vertex(
       static_cast<unsigned int>(p.n),
@@ -8464,27 +8467,40 @@ extern "C" int fastembedr_massive_umap_multigpu_start_epoch(
     "cudaSetDevice(multi-GPU UMAP restore)");
 }
 
-extern "C" int fastembedr_massive_umap_multigpu_cache_begin(
-    void* raw, const unsigned long long* rank_edges,
-    const std::size_t* batch_bounds) {
+static int umap_allocate_cache(void* raw,
+    const unsigned long long* rank_edges, const std::size_t* batch_bounds,
+    unsigned long long* pair_bytes) {
   auto* ctx = static_cast<MassiveUmapMultiCudaContext*>(raw);
   if (ctx == nullptr || rank_edges == nullptr || ctx->cache_enabled) {
     set_embedding_error("invalid resident UMAP graph cache request");
     return -1;
   }
+  // Resident callers request complete directed schedules. Reciprocal
+  // callers size the exact payload in bytes and allow a cached prefix.
+  const auto unit = pair_bytes ? sizeof(std::uint64_t) : kUmapCudaScheduleBytes;
   constexpr std::size_t reserve = 512u * 1024u * 1024u;
   for (std::size_t rank = 0; rank < ctx->devices.size(); ++rank) {
-    if (rank_edges[rank] > SIZE_MAX / kUmapCudaScheduleBytes) {
+    if (rank_edges[rank] > SIZE_MAX / unit) {
       set_embedding_error("resident UMAP graph cache size overflow");
       return -1;
     }
     if (check_cuda(cudaSetDevice(ctx->devices[rank]),
           "cudaSetDevice(UMAP graph cache admission)")) return -1;
     const auto bytes = static_cast<std::size_t>(rank_edges[rank]) *
-      kUmapCudaScheduleBytes;
+      unit;
     std::size_t free = 0, total = 0;
     if (check_cuda(cudaMemGetInfo(&free, &total),
           "cudaMemGetInfo(UMAP graph cache admission)")) return -1;
+    if (pair_bytes) {
+      auto room = free > reserve ? (free - reserve) / 2u : 0u;
+      const auto limit = ctx->device_limit - double(ctx->workspace_bytes);
+      if (ctx->device_limit > 0)
+        room = std::size_t(std::min<double>(room, std::max(0., limit)));
+      const auto used = std::min(bytes, room) / unit * unit;
+      ctx->cached_capacity[rank] = used;
+      pair_bytes[rank] = used;
+      continue;
+    }
     const bool exceeds_budget = ctx->device_limit > 0 &&
       static_cast<double>(ctx->workspace_bytes) + bytes > ctx->device_limit;
     if (exceeds_budget || free <= reserve || bytes > (free - reserve) / 2u) {
@@ -8493,6 +8509,9 @@ extern "C" int fastembedr_massive_umap_multigpu_cache_begin(
     }
     ctx->cached_capacity[rank] = bytes;
   }
+  if (pair_bytes && !ctx->cached_capacity[0])
+    return check_cuda(cudaSetDevice(ctx->previous_device),
+      "cudaSetDevice(UMAP graph cache restore)") ? -1 : 0;
   ctx->bounded_batches = batch_bounds != nullptr;
   for (std::size_t rank = 0; rank < ctx->devices.size(); ++rank) {
     if (ctx->bounded_batches)
@@ -8507,6 +8526,23 @@ extern "C" int fastembedr_massive_umap_multigpu_cache_begin(
   ctx->cache_enabled = true;
   return check_cuda(cudaSetDevice(ctx->previous_device),
     "cudaSetDevice(UMAP graph cache restore)") ? -1 : 1;
+}
+
+extern "C" int fastembedr_massive_umap_multigpu_cache_begin(
+    void* context, const unsigned long long* rank_edges,
+    const std::size_t* batch_bounds) {
+  return umap_allocate_cache(context, rank_edges, batch_bounds, nullptr);
+}
+
+extern "C" int fastembedr_massive_umap_multigpu_pair_cache(
+    void* context, const unsigned long long* rank_edges,
+    unsigned long long* pair_bytes) {
+  const auto* ctx = static_cast<MassiveUmapMultiCudaContext*>(context);
+  if (!ctx || ctx->devices.size() != 1 || !pair_bytes) {
+    set_embedding_error("Invalid CUDA UMAP pair cache request");
+    return -1;
+  }
+  return umap_allocate_cache(context, rank_edges, nullptr, pair_bytes);
 }
 
 int massive_umap_multigpu_launch(MassiveUmapMultiCudaContext* ctx,
@@ -8558,6 +8594,210 @@ extern "C" int fastembedr_massive_umap_multigpu_cache_replay(
   }
   return check_cuda(cudaSetDevice(ctx->previous_device),
     "cudaSetDevice(UMAP graph cache restore)");
+}
+
+// A snapshot epoch sums fixed-point deltas. Visiting the reverse arc
+// immediately preserves both directed negative-sampling sequences.
+template<int D>
+__global__ void umap_pair_epoch(const float* layout,
+    unsigned long long* delta, const UmapPairBlock* cells,
+    const uint2* words, EmbedParams p, unsigned epoch, double scale) {
+  const auto cell = cells[blockIdx.x];
+  for (unsigned j = threadIdx.x; j < cell.count; j += blockDim.x) {
+    const auto word = words[cell.first + j];
+    const float w = __uint_as_float(word.y);
+    if (w < p.max_weight / p.n_epochs) continue;
+    const int head = cell.a + (word.x & 65535u);
+    const int tail = cell.b + (word.x >> 16);
+    const float period = p.max_weight / fmaxf(w, 1.e-6f);
+    embed_epoch_delta_edge<D>(layout, delta, head, tail, w, period,
+      p, epoch, scale);
+    embed_epoch_delta_edge<D>(layout, delta, tail, head, w, period,
+      p, epoch, scale);
+  }
+}
+
+extern "C" int fastembedr_massive_umap_multigpu_pairs(
+    void* raw, int rank, const UmapPairBlock* cells,
+    unsigned blocks, const std::uint64_t* words, unsigned pairs,
+    int epoch, std::size_t offset, bool cache) {
+  auto* ctx = static_cast<MassiveUmapMultiCudaContext*>(raw);
+  if (!ctx || rank < 0 || rank >= int(ctx->devices.size()) ||
+      ctx->dimensions != 2 || !blocks || !pairs || (!words && !cache) ||
+      !cells) {
+    set_embedding_error("invalid CUDA UMAP pair batch");
+    return 1;
+  }
+  auto* w = ctx->workers[rank];
+  const auto header = sizeof(*cells) * blocks;
+  const auto bytes = header + sizeof(*words) * pairs;
+  const auto limit = words ? ctx->cached_capacity[rank] :
+    ctx->cached_used[rank];
+  if (bytes > kUmapCudaScheduleBytes * w->capacity ||
+      epoch < 0 || epoch >= w->params.n_epochs ||
+      (cache && (offset > limit || bytes > limit - offset ||
+        (words && offset != ctx->cached_used[rank])))) {
+    set_embedding_error("CUDA UMAP pair batch exceeds capacity");
+    return 1;
+  }
+  if (check_cuda(cudaSetDevice(ctx->devices[rank]),
+        "cudaSetDevice(UMAP pairs)")) return 1;
+  auto stream = ctx->upload_streams[rank];
+  auto* base = static_cast<char*>(ctx->cached_edges[rank]);
+  auto* dst = cache ? base + offset : nullptr;
+  MassiveUmapStageSlot* slot = nullptr;
+  if (words) {
+    slot = &ctx->staged[2 * rank + (ctx->batch_sequence[rank]++ % 2)];
+    if (slot->submitted && check_cuda(cudaEventSynchronize(slot->done),
+          "cudaEventSynchronize(UMAP pair buffer)")) return 1;
+    if (!cache) dst = static_cast<char*>(slot->device);
+    std::memcpy(slot->host, cells, header);
+    std::memcpy(static_cast<char*>(slot->host) + header, words,
+      bytes - header);
+    if (check_cuda(cudaMemcpyAsync(dst, slot->host, bytes,
+          cudaMemcpyHostToDevice, stream), "upload UMAP pairs")) return 1;
+    if (cache) ctx->cached_used[rank] += bytes;
+  }
+  const auto* tile = reinterpret_cast<const UmapPairBlock*>(dst);
+  const auto* data = reinterpret_cast<const uint2*>(dst + header);
+  umap_pair_epoch<2><<<blocks, 256, 0, stream>>>(w->layout,
+    ctx->deltas[rank], tile, data, w->params, epoch, ctx->delta_scale);
+  if (check_cuda(cudaGetLastError(), "CUDA UMAP pair update")) return 1;
+  if (slot) {
+    if (check_cuda(cudaEventRecord(slot->done, stream),
+          "cudaEventRecord(UMAP pair batch)")) return 1;
+    slot->submitted = true;
+  }
+  return check_cuda(cudaSetDevice(ctx->previous_device),
+    "cudaSetDevice(UMAP pairs restore)");
+}
+
+// Scatter pages into disjoint bin ranges assigned by the rank-local plan.
+// The plan seals each bin before replay on this same rank's stream.
+__global__ void umap_due_scatter(const UmapPairBlock* cells,
+    const uint2* payload, uint2* cache) {
+  const auto q = cells[blockIdx.x];
+  const auto start = (std::uint64_t(q.b) << 32) | q.a;
+  for (unsigned j = threadIdx.x; j < q.count; j += blockDim.x)
+    cache[start + j] = payload[q.first + j];
+}
+
+template<int D>
+__global__ void umap_due_epoch(const float* layout,
+    unsigned long long* delta, const UmapPairBlock* cells,
+    const uint2* words, EmbedParams p, unsigned epoch, double scale) {
+  const auto q = cells[blockIdx.x];
+  for (unsigned j = threadIdx.x; j < q.count; j += blockDim.x) {
+    const auto uv = words[std::size_t(q.first) + j];
+    embed_epoch_delta_edge<D, true>(layout, delta, uv.x, uv.y, 1.f, 1.f,
+      p, epoch, scale, q.a);
+    embed_epoch_delta_edge<D, true>(layout, delta, uv.y, uv.x, 1.f, 1.f,
+      p, epoch, scale, q.a);
+  }
+}
+
+// Local payloads are dense. Cached batches can skip whole inactive bins,
+// so their accessed word count need not equal the span of the descriptors.
+static bool umap_due_ranges(const UmapPairBlock* cells, unsigned blocks,
+    unsigned pairs, std::uint64_t base, bool scatter, bool local,
+    std::uint64_t limit) {
+  if (base > limit || (local && base)) return false;
+  std::uint64_t count = 0, end = 0;
+  for (unsigned i = 0; i < blocks; ++i) {
+    const auto q = cells[i];
+    if (!q.count || q.count > 4096 ||
+        (local ? q.first != count : q.first < end)) return false;
+    count += q.count;
+    end = std::uint64_t(q.first) + q.count;
+    if (scatter) {
+      const auto dest = (std::uint64_t(q.b) << 32) | q.a;
+      if (dest > limit || q.count > limit - dest) return false;
+    } else if (!q.a || q.a > 11 || q.b || end > limit - base) {
+      return false;
+    }
+  }
+  return count == pairs;
+}
+
+extern "C" int fastembedr_massive_umap_multigpu_due(
+    void* raw, int rank, const UmapPairBlock* cells, unsigned blocks,
+    const std::uint64_t* words, unsigned pairs, int epoch,
+    std::uint64_t base, bool scatter) {
+  auto* ctx = static_cast<MassiveUmapMultiCudaContext*>(raw);
+  if (!ctx || rank < 0 || rank >= int(ctx->devices.size()) ||
+      !blocks || blocks > pairs || blocks > INT_MAX || !cells ||
+      (scatter && !words) || ((scatter || !words) &&
+        (!ctx->cache_enabled || !ctx->cached_edges[rank]))) {
+    set_embedding_error("invalid scheduled CUDA UMAP batch");
+    return 1;
+  }
+  auto* w = ctx->workers[rank];
+  const auto& p = w->params;
+  const auto header = sizeof(*cells) * std::uint64_t(blocks);
+  const auto bytes = header + (words ? sizeof(*words) * std::uint64_t(pairs)
+                                    : 0);
+  const auto capacity = ctx->cached_capacity[rank] / sizeof(*words);
+  const auto used = ctx->cached_used[rank] / sizeof(*words);
+  const auto limit = scatter ? capacity : (words ? pairs : used);
+  if (p.objective || p.max_weight != 1.f || p.n_epochs != 200 ||
+      p.negative_sample_rate != 5 || epoch < 0 || epoch >= 200 ||
+      (!scatter && !epoch) || ctx->dimensions != 2 ||
+      bytes > kUmapCudaScheduleBytes * w->capacity ||
+      used > capacity || (scatter && pairs > capacity - used) ||
+      !umap_due_ranges(cells, blocks, pairs, base, scatter, words, limit)) {
+    set_embedding_error("invalid scheduled CUDA UMAP ranges or parameters");
+    return 1;
+  }
+  if (check_cuda(cudaSetDevice(ctx->devices[rank]),
+        "cudaSetDevice(UMAP schedule)")) return 1;
+  const auto submit = [&]() {
+    auto& seq = ctx->batch_sequence[rank];
+    auto& slot = ctx->staged[2 * rank + seq % 2];
+    if (slot.submitted && check_cuda(cudaEventSynchronize(slot.done),
+          "wait for CUDA UMAP schedule buffer")) return 1;
+    std::memcpy(slot.host, cells, header);
+    if (words) {
+      auto* host = static_cast<char*>(slot.host) + header;
+      auto* payload = reinterpret_cast<std::uint64_t*>(host);
+      const auto n = static_cast<unsigned>(p.n);
+      bool bad = false;
+      for (unsigned i = 0; i < pairs; ++i) {
+        const auto word = words[i];
+        const auto y = unsigned(word >> 32);
+        bad |= unsigned(word) >= y || y >= n;
+        payload[i] = word;
+      }
+      if (bad) {
+        set_embedding_error("invalid scheduled CUDA UMAP endpoints");
+        return 1;
+      }
+    }
+    const auto stream = ctx->upload_streams[rank];
+    if (check_cuda(cudaMemcpyAsync(slot.device, slot.host, bytes,
+          cudaMemcpyHostToDevice, stream), "upload CUDA UMAP schedule"))
+      return 1;
+    auto* cache = static_cast<uint2*>(ctx->cached_edges[rank]);
+    const auto* q = static_cast<const UmapPairBlock*>(slot.device);
+    const auto* data = words ? reinterpret_cast<const uint2*>(
+      static_cast<char*>(slot.device) + header) : cache + base;
+    if (scatter) {
+      umap_due_scatter<<<blocks, 256, 0, stream>>>(q, data, cache);
+    } else {
+      umap_due_epoch<2><<<blocks, 256, 0, stream>>>(w->layout,
+        ctx->deltas[rank], q, data, p, epoch, ctx->delta_scale);
+    }
+    if (check_cuda(cudaGetLastError(), "CUDA UMAP schedule kernel") ||
+        check_cuda(cudaEventRecord(slot.done, stream),
+          "record CUDA UMAP schedule buffer")) return 1;
+    slot.submitted = true;
+    ++seq;
+    if (scatter) ctx->cached_used[rank] += sizeof(*words) * pairs;
+    return 0;
+  };
+  const auto status = submit();
+  if (check_cuda(cudaSetDevice(ctx->previous_device),
+        "cudaSetDevice(UMAP schedule restore)")) return 1;
+  return status;
 }
 
 extern "C" int fastembedr_massive_umap_multigpu_step(

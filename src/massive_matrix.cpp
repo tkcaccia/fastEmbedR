@@ -68,6 +68,9 @@
 #ifdef FASTEMBEDR_HAS_CUDA
 #include "tsne_id_prefetch.h"
 #include "positioned_graph_file.h"
+#ifdef FASTEMBEDR_HAS_NCCL
+#include "umap_due.h"
+#endif
 #include "parallel_executor.h"
 #endif
 #include "umap_membership.h"
@@ -8138,7 +8141,11 @@ struct UmapRankProgress {
   double step_seconds = 0;
   double visits = 0;
   double rows = 0;
+  std::uint64_t retained = 0, upload = 0, pairs = 0, blocks = 0;
 };
+
+#include "umap_pair_schedule.h"
+#include "umap_pair_owner.h"
 
 UmapRankProgress massive_umap_rank_epoch(CsrGraphSource& graph,
     void* context, int rank, std::uint64_t owner_rows,
@@ -8517,7 +8524,13 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       graph_file_identity(indices_path, true),
       graph_file_identity(weights_path, true)};
   };
-  const auto identity = use_counts ? graph_identity() :
+  // Only the explicit one-device snapshot solver has been qualified
+  // for reciprocal streaming. Leave the in-place and NCCL team paths
+  // unchanged, including the existing complete directed cache.
+  const bool pair_candidate = reciprocal && device_ids.size() == 1 &&
+    cache_graph && dimensions == 2 && n_epochs == 200 &&
+    negative_sample_rate == 5 && edge_capacity >= 4 && start_epoch < n_epochs;
+  const auto identity = use_counts || pair_candidate ? graph_identity() :
     std::array<std::string, 3>{};
   const auto initial_visits = whole_number(visits_done, "edge visits");
   CsrGraphSource graph(offsets_path, indices_path, weights_path,
@@ -8800,7 +8813,8 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     return limit;
   };
   const auto verify_identity = [&]() {
-    if ((scheduled || count_capacity) && graph_identity() != identity) {
+    if ((scheduled || count_capacity || pair_candidate) &&
+        graph_identity() != identity) {
       Rcpp::stop("CUDA UMAP CSR source changed during optimization.");
     }
   };
@@ -8816,6 +8830,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   double cached_edge_visits = 0;
   double device_step_seconds = 0;
   double owner_wall_seconds = 0;
+  bool pair_stream = false;
 #ifdef FASTEMBEDR_HAS_NCCL
   std::vector<std::unique_ptr<CsrGraphSource>> rank_graphs;
   // A full row block consumes coo_rows rows. Two adjacent blocks
@@ -8836,7 +8851,73 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       eligible.data(), batch_bounds.data()) : 0;
   if (replay < 0) massive_umap_cuda_check(1);
   if (replay) host_bytes += batch_bytes;
-  if (multi_device) {
+  std::unique_ptr<PositionedGraphFile> pair_file;
+  std::unique_ptr<umap_due::Table> dates;
+  std::unique_ptr<umap_pairs::build_detail::Staging> stage;
+  std::unique_ptr<UmapPairOwner> reader;
+  double pair_uploads = 0, block_uploads = 0, regroup_seconds = 0;
+  double device_pairs = 0, retained = 0, workspace = 0;
+  pair_stream = pair_candidate && !replay && max_weight == 1.0f;
+  if (pair_stream) {
+    if (double(initial_visits) != double(eligible[0]) * start_epoch)
+      Rcpp::stop("CUDA UMAP checkpoint edge count differs from the graph.");
+    pair_file = std::make_unique<PositionedGraphFile>(
+      indices_path, 4 * graph.edges());
+    reader = std::make_unique<UmapPairOwner>(
+      graph.pair_reader()->pair_offsets(), graph.vertices(),
+      0, 1, edge_capacity);
+    const auto request = static_cast<unsigned long long>(
+      reader->requested_words());
+    unsigned long long capacity = 0;
+    if (n_epochs > start_epoch + 1 &&
+        fastembedr_massive_umap_multigpu_pair_cache(context.get(),
+          &request, &capacity) < 0) massive_umap_cuda_check(1);
+    owner_device_bytes = double(capacity);
+    const auto remaining = reader->plan(capacity);
+    device_pairs = double(reader->device_pairs());
+    const auto room = umap_pairs::Reader::cache_room(
+      memory_limit_bytes - host_bytes, memory_limit_bytes);
+    const double needed = umap_due::Table::workspace_bytes() +
+      double(UmapPairSchedule::workspace());
+    if (remaining && n_epochs - start_epoch > 2 && room >= needed &&
+        std::fegetround() == FE_TONEAREST) {
+      const double spill = std::max(0., 8. * remaining - (room - needed));
+      std::error_code ec;
+      const auto dir = std::filesystem::absolute(output).parent_path();
+      const auto space = std::filesystem::space(dir, ec);
+      const auto copies = checkpoint_every && !start_epoch ? 2 : 1;
+      const double outputs = 4. * dimensions * graph.vertices() * copies;
+      if (!ec && spill + outputs + 16384. <= .8 * space.available)
+        workspace = needed;
+    }
+    const auto words = std::min(remaining,
+      std::uint64_t((room - workspace) / 8));
+    if (workspace) {
+      const auto started = std::chrono::steady_clock::now();
+      dates = std::make_unique<umap_due::Table>();
+      // Do not reuse or remove an older scratch path, even a broken link.
+      for (unsigned i = 0; i < 128 && !stage; ++i) {
+        const auto prefix = output + ".schedule." + std::to_string(i);
+        const auto status = std::filesystem::symlink_status(
+          prefix + ".pairwork");
+        if (status.type() == std::filesystem::file_type::not_found)
+          stage = std::make_unique<umap_pairs::build_detail::Staging>(prefix);
+      }
+      if (!stage) Rcpp::stop("No free UMAP schedule scratch path.");
+      reader->prepare(*pair_file, *dates, stage->bucket(0), words,
+                      context.get(), 0, start_epoch);
+      verify_identity();
+      const auto& feeder = reader->schedule();
+      device_pairs = double(feeder.device_pairs());
+      pair_cache = 8. * feeder.host_pairs();
+      regroup_seconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - started).count();
+    } else {
+      reader->reserve(words);
+      pair_cache = 8. * words;
+    }
+    host_bytes += workspace + pair_cache;
+  } else if (multi_device) {
     const auto spare = memory_limit_bytes - host_bytes;
     const double room = std::max(0., spare - std::max(256. * (1 << 20),
                                                        spare * 0.1));
@@ -8869,10 +8950,14 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       fastembedr_massive_umap_multigpu_start_epoch(context.get()));
     if (multi_device) {
       const auto owner_started = std::chrono::steady_clock::now();
+      if (pair_stream) verify_identity();
       std::vector<std::future<UmapRankProgress>> pending;
       for (int rank = 0; rank < device_ids.size(); ++rank) {
         pending.emplace_back(std::async(std::launch::async,
           [&, rank]() {
+            if (pair_stream)
+              return reader->epoch(*pair_file, context.get(), rank, epoch,
+                epoch == start_epoch, min_weight, owner_rows);
             if (replay && epoch) {
               const auto began = std::chrono::steady_clock::now();
               if (fastembedr_massive_umap_multigpu_cache_replay(
@@ -8887,8 +8972,8 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
                 std::chrono::steady_clock::now() - began).count();
               return progress;
             }
-            auto& reader = rank ? *rank_graphs[rank - 1] : graph;
-            return massive_umap_rank_epoch(reader,
+            auto& source = rank ? *rank_graphs[rank - 1] : graph;
+            return massive_umap_rank_epoch(source,
               context.get(), rank, owner_rows, coo_rows,
               edge_capacity, min_weight, max_weight, epoch);
           }));
@@ -8899,7 +8984,17 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
         const auto progress = pending[rank].get();
         if (owners && progress.visits != eligible[rank])
           Rcpp::stop("CUDA UMAP owner visited an unexpected edge count.");
-        if (owners && (!replay || epoch == 0)) {
+        if (pair_stream) {
+          retained = double(progress.retained);
+          uploaded_edges += dates ? 2. * progress.pairs :
+            progress.visits - (epoch == start_epoch ? 0 : retained);
+          uploaded_bytes += progress.upload;
+          pair_uploads += progress.pairs;
+          block_uploads += progress.blocks;
+          if (!dates && epoch == start_epoch &&
+              2 * pair_uploads != graph.edges())
+            Rcpp::stop("CUDA UMAP pair count differs from the graph.");
+        } else if (owners && (!replay || epoch == 0)) {
           uploaded_edges += progress.visits;
           uploaded_bytes += kUmapCudaScheduleBytes * progress.visits;
         }
@@ -9122,6 +9217,10 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     finalization_block_seconds += std::chrono::duration<double>(
       std::chrono::steady_clock::now() - finalizing).count();
     massive_umap_cuda_check(epoch_status);
+#ifdef FASTEMBEDR_HAS_NCCL
+    if (dates && epoch + 1 == n_epochs && !reader->schedule().verified())
+      Rcpp::stop("CUDA UMAP sampling counts differ from the schedule.");
+#endif
     if (epoch == start_epoch && reciprocal)
       Rcpp::Rcout << "  CUDA UMAP completed epoch " << epoch + 1
                   << " of " << n_epochs << std::endl;
@@ -9163,6 +9262,28 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     Rcpp::Named("cached_csr_edges") = static_cast<double>(csr_cached_used),
     Rcpp::Named("eligibility_metadata_bytes") =
       static_cast<double>(tile_counts.capacity()) * sizeof(TileCount));
+#ifdef FASTEMBEDR_HAS_NCCL
+  if (pair_stream) {
+    stream_resources["scheduled_pair_updates"] = bool(dates);
+    if (dates) {
+      const auto& feeder = reader->schedule();
+      stream_resources["positive_updates_this_call"] =
+        double(feeder.positives());
+      stream_resources["negative_draws_this_call"] = double(feeder.negatives());
+      stream_resources["schedule_setup_seconds"] = regroup_seconds;
+      stream_resources["schedule_scratch_bytes"] = double(feeder.disk_bytes());
+      stream_resources["schedule_workspace_budget"] = workspace;
+    }
+    stream_resources["per_device_graph_cache_bytes"] = owner_device_bytes;
+    stream_resources["per_device_graph_upload_bytes"] = uploaded_bytes;
+    stream_resources["pair_records_uploaded"] = pair_uploads;
+    stream_resources["pair_blocks_uploaded"] = block_uploads;
+    stream_resources["active_directed_edges"] = double(eligible[0]);
+    stream_resources["owner_cached_edges"] = retained;
+    stream_resources["device_cached_pairs"] = device_pairs;
+    stream_resources["host_cached_pairs"] = pair_cache / 8.;
+  }
+#endif
   if (direct_csr) {
     stream_resources["incoming_cuts"] = static_cast<double>(stops_count);
     stream_resources["row_page_bytes"] = static_cast<double>(pinned - transfer);
@@ -9211,7 +9332,8 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       allocated_csr ? 8.0 * allocated_csr :
         cache ? 16.0 * graph.edges() : owner_device_bytes,
     Rcpp::Named("stream_resources") = stream_resources,
-    Rcpp::Named("graph_feeder") = allocated_csr ? "cached_csr_device" :
+    Rcpp::Named("graph_feeder") = pair_stream ? "concurrent_reciprocal_pairs" :
+      allocated_csr ? "cached_csr_device" :
       (cache ? "cached_device" : multi_device ? "concurrent_owner" :
         direct_csr ? "csr_rows" : "serial"),
     Rcpp::Named("devices") = device_ids,

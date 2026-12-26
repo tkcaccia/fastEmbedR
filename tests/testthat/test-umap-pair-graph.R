@@ -132,3 +132,35 @@ test_that("multi-device validation receives its checkpoint state", {
     plan <- list(backend = "cuda", devices = 0:1)
     massive_umap_validate_route(plan, list(), list(), list(epoch = 25L))
 })
+
+test_that("one coordinated GPU schedules pairs only under pressure", {
+    skip_if_not(embedding_cuda_available_cpp())
+    skip_if_not(massive_nccl_available_cpp())
+    root <- tempfile("pair-cuda-")
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    n <- 10001L
+    x <- umap_pair_fixture(file.path(root, "knn"), n)
+    graph <- umap_pair_graph(x, file.path(root, "pair"), "256MB", 1L)
+    start <- file.path(root, "init.f32")
+    writeBin(sin(seq_len(n * 2L)), start, size = 4L, endian = "little")
+    init <- massive_matrix(start, n, 2L)
+    fit <- function(name, cap) {
+        massive_umap_optimize(graph, init, file.path(root, name),
+            n_epochs = 200L, backend = "cuda", devices = 0L, seed = 42L,
+            memory_limit = list(ram = 2^31, vram = cap))
+    }
+    # Three padded layout arrays and two edge buffers precede the cache.
+    tight <- 24 * (n + graph$n_edges) + 32
+    full <- fit("full.f32", 2^30)
+    small <- fit("small.f32", tight)
+    expect_identical(full$resources$graph_feeder, "concurrent_owner")
+    expect_identical(small$resources$graph_feeder,
+        "concurrent_reciprocal_pairs")
+    expect_true(small$resources$scheduled_pair_updates)
+    expect_gt(small$resources$positive_updates_this_call, 0)
+    expect_equal(small$resources$device_graph_cache_bytes, 32)
+    expect_equal(length(Sys.glob(paste0(small$path, ".schedule.*"))), 0L)
+    expect_identical(readBin(small$path, "raw", 8 * n),
+        readBin(full$path, "raw", 8 * n))
+})

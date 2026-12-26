@@ -159,9 +159,30 @@ extern "C" int fastembedr_massive_umap_multigpu_upload(
     void* context, int first, int rows, const float* layout);
 extern "C" int fastembedr_massive_umap_multigpu_start_epoch(
     void* context);
+// Layout of a bounded batch: cell descriptors, then packed pair words.
+struct UmapPairBlock {
+  std::uint32_t first, count, a, b;
+};
+static_assert(sizeof(UmapPairBlock) == 16, "Unexpected UMAP cell size");
+
+extern "C" int fastembedr_massive_umap_multigpu_pairs(
+    void* context, int rank, const UmapPairBlock* cells,
+    unsigned blocks, const std::uint64_t* words, unsigned pairs,
+    int epoch, std::size_t offset, bool cache);
+// Scheduled batches use zero-based x | (y << 32) words. Each cell's a,b
+// specify an absolute scatter offset (low,high), or (1 + negatives,0).
+// Null words replay cached spans relative to base, in words. In all modes
+// pairs counts the entries visited, excluding gaps between cached spans.
+extern "C" int fastembedr_massive_umap_multigpu_due(
+    void* context, int rank, const UmapPairBlock* cells, unsigned blocks,
+    const std::uint64_t* words, unsigned pairs, int epoch,
+    std::uint64_t base, bool scatter);
 extern "C" int fastembedr_massive_umap_multigpu_cache_begin(
     void* context, const unsigned long long* rank_edges,
     const std::size_t* batch_bounds);
+extern "C" int fastembedr_massive_umap_multigpu_pair_cache(
+    void* context, const unsigned long long* rank_edges,
+    unsigned long long* pair_bytes);
 extern "C" int fastembedr_massive_umap_multigpu_cache_replay(
     void* context, int rank, int epoch);
 extern "C" int fastembedr_massive_umap_multigpu_step(

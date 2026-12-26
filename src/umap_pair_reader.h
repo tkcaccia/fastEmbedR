@@ -354,6 +354,8 @@ class Reader {
   }
 
 #ifdef FASTEMBEDR_HAS_CUDA
+  const std::vector<Count>& pair_offsets() const { return index->starts; }
+
   // The complete, validated reciprocal file is immutable during replay.
   void retain_spectral_pairs(SpectralPairPlan& plan) {
     check(plan.total == arcs / 2 && !packed && !packed_end);
