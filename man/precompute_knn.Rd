@@ -135,6 +135,12 @@ With an even number of at least four GPUs, \code{"hybrid"} builds one
 shard on each GPU in the first half, then copies those shards to
 the second half. Each group searches a disjoint set of queries and
 merges its own candidates under the shared CPU worker limit.
+On four GPUs, automatic placement can also split each shard's queries
+between two copies. Each GPU reranks local NN-descent candidates and
+searches the other shard. This requires a compatible faissR build and
+eligible rank-30 settings at the 0.99 recall tier. In this case,
+\code{distribution_plan$owner_query_layout} is \code{"paired_ranges_v1"} and
+\code{search_timing} records \code{device_owner_first} and \code{device_remote_first}.
 Different partitions can give different approximate neighbors. Inspect
 \code{distribution}, \code{index_build_count}, and \code{search_timing$device_query_rows}
 to confirm the route. File-backed CAGRA partitions the reference and

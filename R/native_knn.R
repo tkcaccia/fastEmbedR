@@ -435,6 +435,12 @@ run_precompute_knn <- function(x, k, metric, policy, n_threads,
 #' shard on each GPU in the first half, then copies those shards to
 #' the second half. Each group searches a disjoint set of queries and
 #' merges its own candidates under the shared CPU worker limit.
+#' On four GPUs, automatic placement can also split each shard's queries
+#' between two copies. Each GPU reranks local NN-descent candidates and
+#' searches the other shard. This requires a compatible faissR build and
+#' eligible rank-30 settings at the 0.99 recall tier. In this case,
+#' `distribution_plan$owner_query_layout` is `"paired_ranges_v1"` and
+#' `search_timing` records `device_owner_first` and `device_remote_first`.
 #' Different partitions can give different approximate neighbors. Inspect
 #' `distribution`, `index_build_count`, and `search_timing$device_query_rows`
 #' to confirm the route. File-backed CAGRA partitions the reference and
@@ -970,7 +976,50 @@ run_faissr_cuda_cagra <- function(data, k, method, metric, output,
     do.call(runner, args)
 }
 
+valid_cagra_pair_ranges <- function(out, n) {
+    plan <- out$distribution_plan
+    g <- length(out$devices)
+    if (g != 4L || anyDuplicated(out$devices) ||
+        !isTRUE(out$replica_groups == g / 2L) ||
+        !isTRUE(plan$query_groups == g / 2L) ||
+        !isTRUE(plan$reference_shards == 2L) ||
+        !isTRUE(plan$owner_reuse) || !isTRUE(plan$target_recall == 0.99) ||
+        !isTRUE(out$index_build_count == 2L) ||
+        !identical(out$merge, "native_host")) return(FALSE)
+    work <- out$search_timing
+    local <- work$device_owner_rerank_rows
+    remote <- work$device_cagra_search_rows
+    first <- work$device_owner_first
+    other <- work$device_remote_first
+    rows <- work$device_query_rows
+    shards <- out$shard_rows
+    for (x in list(local, remote, first, other, rows, shards)) {
+        if (!is.numeric(x) || !is.null(dim(x)) || length(x) != g ||
+            any(!is.finite(x)) || any(x < 1 | x > n | x != floor(x)))
+            return(FALSE)
+    }
+    left <- seq.int(1L, g, 2L)
+    right <- left + 1L
+    split <- ceiling(n / 2)
+    starts <- function(x, base) base + c(0, cumsum(as.double(x))[-length(x)])
+    all(shards[left] == split) && all(shards[right] == n - split) &&
+        sum(local[left]) == split && sum(local[right]) == n - split &&
+        all(first[left] == starts(local[left], 1)) &&
+        all(first[right] == starts(local[right], 1 + split)) &&
+        all(first[left] + split == first[right]) &&
+        all(other[left] == first[right]) && all(other[right] == first[left]) &&
+        all(remote[left] == local[right]) &&
+        all(remote[right] == local[left]) &&
+        all(rows == as.double(local) + remote)
+}
+
 valid_hybrid_cagra <- function(out, n, overlap) {
+    layout <- out$distribution_plan$owner_query_layout
+    if (!is.null(layout) || isTRUE(out$distribution_plan$owner_reuse)) {
+        return(identical(layout, "paired_ranges_v1") &&
+            (!isTRUE(overlap) || isTRUE(out$query_merge_overlap_enabled)) &&
+            valid_cagra_pair_ranges(out, n))
+    }
     ndev <- length(out$devices)
     if (ndev < 4L || ndev %% 2L || !isTRUE(out$replica_groups == 2L) ||
         !isTRUE(out$index_build_count == ndev / 2L) ||
@@ -1009,7 +1058,7 @@ valid_cagra_distribution <- function(out, mode, overlap, n) {
         all(rows > 0 & rows == floor(rows)) && sum(rows) == n
 }
 
-cagra_distribution_request <- function(faiss, profile) {
+cagra_distribution_request <- function(faiss, profile, devices = NULL) {
     planner <- identical(get0("cuvs_cagra_distribution_version",
         envir = faiss, inherits = FALSE), 1L)
     mode <- getOption("faissR.cuvs_cagra_distribution",
@@ -1026,6 +1075,8 @@ cagra_distribution_request <- function(faiss, profile) {
         min(massive_auto_memory_limit(budget),
             profile$memory_limit_bytes %||% Inf))
     if (is.finite(cap)) request$device_limit_bytes <- cap
+    if (length(devices) == 4L && planner && mode == "auto")
+        request$paired_layout_v <- 1L
     request
 }
 
@@ -1060,7 +1111,7 @@ run_faissr_cuda_multi_cagra <- function(data, k, method, output,
         "cuvs_validate_cagra_profile", envir = faiss)(profile, nrow(data), k)
     devices <- sort(as.integer(devices))
     overlap <- getOption("faissR.cuvs_cagra_overlap")
-    plan <- cagra_distribution_request(faiss, profile)
+    plan <- cagra_distribution_request(faiss, profile, devices)
     workers <- resolve_n_cores(n_threads)
     out <- faissr_cuvs_multi_cagra_cpp(c(plan, list(
         data = data, k = as.integer(k), devices = devices, output = output,

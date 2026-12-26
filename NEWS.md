@@ -1,5 +1,9 @@
 # fastEmbedR 0.2
 
+* On four CUDA devices, resident KNN calls can use the paired CAGRA
+  search in faissR. The client checks that the returned query ranges
+  cover every row once on each reference shard.
+
 * When a file-backed UMAP graph exceeds the cache on explicitly
   selected CUDA devices, eligible coordinated fits group reciprocal
   edges by update epoch. The optimizer can skip inactive groups
