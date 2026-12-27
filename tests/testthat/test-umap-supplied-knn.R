@@ -62,3 +62,31 @@ test_that("UMAP rejects incompatible GPU KNN widths without materializing", {
     expect_error(fastEmbedR:::validate_umap_supplied_knn(nn, "cuda", 9L, 3L),
         "incompatible with UMAP", fixed = TRUE)
 })
+
+test_that("UMAP uses the requested workers for both float32 KNN checks", {
+    skip_if_not_installed("float")
+    n <- 32L
+    ids <- outer(seq_len(n), 0:4, function(i, j) (i + j - 1L) %% n + 1L)
+    nn <- list(indices = ids, distances = float::fl(matrix(rep(0:4,
+        each = n), n)))
+    seen <- integer()
+    strip <- fastEmbedR:::strip_self_neighbors_float_cpp
+    observe <- function(indices, distances, n_threads = 1L) {
+        seen <<- c(seen, n_threads)
+        strip(indices, distances, n_threads)
+    }
+    testthat::local_mocked_bindings(strip_self_neighbors_float_cpp = observe,
+        massive_validate_devices = function(...) stop("before CUDA"),
+        .package = "fastEmbedR")
+    x <- as.matrix(iris[seq_len(n), 1:4])
+    fit <- umap(x, nn = nn, backend = "cpu", n.cores = 1L)
+    expect_identical(fit$metrics$n_neighbors, 4L)
+    expect_identical(seen, c(1L, 1L))
+    checked <- fastEmbedR:::validate_umap_supplied_knn(nn, "cuda", n, 4L, 3L)
+    expect_error(fastEmbedR:::fit_cuda_umap_from_neighbors(
+        checked, NULL, 42L, 3L, 5L, 0L), "before CUDA")
+    expect_identical(seen, c(1L, 1L, 3L, 3L))
+    checked$indices[1, 1] <- NA_integer_
+    expect_error(fastEmbedR:::fit_cuda_umap_from_neighbors(
+        checked, NULL, 42L, 3L, 5L, 0L), "NA values")
+})

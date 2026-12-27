@@ -37,6 +37,12 @@
 #' @export
 repair_embedding_neighbors <- function(data, nn, slots = 1L, output = NULL,
         memory_limit = "available", n.cores = NULL) {
+    repair_embedding_neighbors_impl(data, nn, slots, output, memory_limit,
+        n.cores)
+}
+
+repair_embedding_neighbors_impl <- function(data, nn, slots, output,
+        memory_limit, n.cores, pending = NULL) {
     slots <- integer_scalar(slots)
     if (is.na(slots) || slots < 1L || slots > 3L) stop(
         "`slots` must be an integer from 1 to 3.", call. = FALSE)
@@ -82,11 +88,11 @@ repair_embedding_neighbors <- function(data, nn, slots = 1L, output = NULL,
     }
     if (file) return(embedding_neighbor_repair_copy(
         data, nn, input, patch, cols, embedding_neighbor_repair_output(output)))
-    embedding_neighbor_repair_matrix(nn, patch, cols, limit)
+    embedding_neighbor_repair_matrix(nn, patch, cols, limit, pending)
 }
 
 repair_embedding_neighbors_if_available <- function(data, nn, slots,
-        memory_limit = "available", n.cores = NULL) {
+        memory_limit = "available", n.cores = NULL, pending = NULL) {
     if (!is.null(nn[["neighbor_repair"]]) ||
         !is.function(get0("faissr_duplicate_graph_repairs",
             envir = asNamespace("faissR"), inherits = FALSE))) return(nn)
@@ -108,8 +114,8 @@ repair_embedding_neighbors_if_available <- function(data, nn, slots,
             (is_float32_matrix(nn$distances) || is.double(nn$distances))
     }
     if (!eligible) return(nn)
-    tryCatch(repair_embedding_neighbors(data, nn, slots = slots,
-        memory_limit = memory_limit, n.cores = n.cores),
+    tryCatch(repair_embedding_neighbors_impl(data, nn, slots, NULL,
+        memory_limit, n.cores, pending),
         faissr_duplicate_repair_insufficient_anchors = function(e) {
             nn$neighbor_repair <- list(slots = slots, changed_rows = 0L,
                 groups = 0L, scanned_zero_rows = 0L, search_passes = 0L,
@@ -286,7 +292,17 @@ embedding_neighbor_repair_validate <- function(patch, n, slots, float) {
     }
 }
 
-embedding_neighbor_repair_matrix <- function(nn, patch, cols, limit) {
+embedding_neighbor_repair_matrix <- function(nn, patch, cols, limit,
+        pending = NULL) {
+    if (!is.null(pending)) {
+        pending$patch <- patch
+    } else {
+        nn <- materialize_repaired_columns(nn, patch, cols, limit)
+    }
+    mark_repaired_neighbors(nn)
+}
+
+materialize_repaired_columns <- function(nn, patch, cols, limit) {
     float <- is_float32_matrix(nn$distances)
     bytes <- prod(as.double(dim(nn$indices))) * if (float) 8 else 12
     if (bytes + as.double(utils::object.size(patch)) > limit) stop(
@@ -299,6 +315,10 @@ embedding_neighbor_repair_matrix <- function(nn, patch, cols, limit) {
             "Data")
         methods::slot(nn$distances, "Data") <- distances
     } else nn$distances[patch$rows, cols] <- patch$dist
+    nn
+}
+
+mark_repaired_neighbors <- function(nn) {
     names <- c("measured_recall", "expected_recall_at_k", "pilot_recall",
         "pilot_min_row_recall",
         "pilot_guard_recall", "pilot_distance_tie_recall", "audit_row_recall",

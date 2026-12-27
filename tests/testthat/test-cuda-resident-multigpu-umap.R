@@ -477,6 +477,9 @@ test_that("CUDA fuzzy row owners pass their graph straight to diffusion", {
     staged <- run(TRUE, list(ram = "1MB", vram = "128MB"))
     stats <- attr(staged, "fastEmbedR_config")$graph_build
     expect_identical(stats$routing, "host_tiles")
+    expect_null(expected$owner_update)
+    expect_identical(attr(staged, "fastEmbedR_config")$owner_update,
+        cfg$owner_update)
     expect_equal(stats$host_record_upper_bytes, 12 * n * 4)
     expect_true(stats$outgoing_records_regenerated)
     expect_identical(float::dbl(staged), float::dbl(device))
@@ -488,6 +491,33 @@ test_that("CUDA fuzzy row owners pass their graph straight to diffusion", {
     expect_error(run(TRUE, 1),
         "CUDA fuzzy graph exceeds the RAM budget",
         fixed = TRUE)
+})
+
+test_that("zero-distance CUDA rows keep all tied neighbors at weight one", {
+    skip_if_not(fastEmbedR:::massive_nccl_available_cpp())
+    cards <- min(2L, fastEmbedR:::massive_cuda_device_count_cpp())
+    skip_if(cards < 1L)
+    skip_if_not_installed("float")
+    n <- 1027L
+    ids <- outer(seq_len(n), 1:8, function(i, j) (i + j - 1L) %% n + 1L)
+    d <- matrix(rep(seq_len(8L), each = n), n)
+    run <- function(d) fastEmbedR:::fit_cuda_umap_from_neighbors(
+        ids, float::fl(d), 42L, 2L, 5L, seq_len(cards) - 1L)
+    for (rows in list(seq(1L, n, 3L), seq_len(n))) {
+        d[rows, ] <- 1
+        reference <- run(d)
+        d[rows, ] <- 0
+        same <- run(d)
+        cfg <- attr(same, "fastEmbedR_config")
+        expect_equal(cfg$graph_nnz,
+            attr(reference, "fastEmbedR_config")$graph_nnz)
+        if (cards > 1L) {
+            expect_identical(cfg$owner_update$mode, "reciprocal_fixed_point")
+            expect_identical(cfg$init_backend, "cuda_wide_csr_diffusion")
+        }
+        expect_gte(cfg$graph_build$input_check_seconds, 0)
+        expect_identical(float::dbl(same), float::dbl(reference))
+    }
 })
 
 test_that("GPU fuzzy owners consume a common start without diffusion", {
@@ -510,6 +540,11 @@ test_that("GPU fuzzy owners consume a common start without diffusion", {
     expect_true(cfg$initialization_reuse_hit)
     expect_identical(cfg$graph_build$routing, "cuda_local")
     expect_equal(cfg$initialization_elapsed_sec, 0)
+    expect_identical(cfg$owner_update$mode, "reciprocal_fixed_point")
+    expect_equal(cfg$owner_update$next_bytes_per_device, n * 8)
+    expect_equal(cfg$owner_update$delta_buffer_bytes_per_device, 0)
+    expect_identical(cfg$owner_update$all_gather_calls, 0L)
+    expect_equal(cfg$owner_update$all_gather_input_bytes_per_device, 0)
     if (cards >= 2L) {
         two <- fit(0:1, float::fl(initial))
         b <- attr(two, "fastEmbedR_config")
@@ -517,10 +552,102 @@ test_that("GPU fuzzy owners consume a common start without diffusion", {
         expect_false(b$graph_build$outgoing_records_regenerated)
         expect_true(all(b$graph_build$cross_owner_records_via_cuda > 0))
         expect_equal(b$graph_nnz, cfg$graph_nnz)
-        expect_equal(float::dbl(two), float::dbl(one), tolerance = 1e-5)
+        expect_identical(float::dbl(two), float::dbl(one))
+        update <- b$owner_update
+        expect_identical(update$negative_sample_team_size, 4L)
+        expect_equal(update$next_bytes_per_device, 8 * ceiling(n / 2))
+        expect_equal(update$delta_buffer_bytes_per_device, 0)
+        expect_identical(update$all_gather_calls, 5L)
+        expect_identical(update$reduce_scatter_calls, 0L)
+        expect_true(all(b$device_phase_seconds[2:3, ] == 0))
+        expect_identical(rownames(b$device_phase_seconds)[1L],
+            "owner_edges_and_update")
     }
 })
 
+
+test_that("exchanged fuzzy owners match staged updates with ties", {
+    skip_if_not(fastEmbedR:::massive_nccl_available_cpp())
+    skip_if(fastEmbedR:::massive_cuda_device_count_cpp() < 2L)
+    skip_if_not_installed("float")
+    n <- 1027L
+    # Include a partial second warp chunk and one duplicate neighbor.
+    shifts <- c(1L, 1L, -1L, 30L, 514L, -514L, 40L:72L)
+    ids <- outer(seq_len(n), shifts, function(i, j) (i + j - 1L) %% n + 1L)
+    d <- float::fl(matrix(rep(c(0, 0, 1, 2, 2, rep(3, 34L)), each = n), n))
+    y <- cbind(sin(seq_len(n)), cos(seq_len(n)))
+    fit <- function(limit) {
+        previous <- options(memory_limit = limit)
+        on.exit(options(previous))
+        fastEmbedR:::fit_cuda_umap_from_neighbors(ids, d, 42L, 2L, 17L,
+            1:0, initial = y)
+    }
+    staged <- fit(list(ram = "1MB", vram = "128MB"))
+    owned <- fit("available")
+    a <- attr(staged, "fastEmbedR_config")
+    b <- attr(owned, "fastEmbedR_config")
+    expect_identical(a$graph_build$routing, "host_tiles")
+    expect_null(a$owner_update)
+    expect_identical(b$graph_build$routing, "cuda_exchange")
+    expect_identical(b$owner_update$mode, "reciprocal_fixed_point")
+    expect_identical(a$per_device_edge_visits, b$per_device_edge_visits)
+    expect_identical(float::dbl(staged), float::dbl(owned))
+})
+
+test_that("sparse CUDA repairs match full tied graphs across owner cuts", {
+    skip_if_not(fastEmbedR:::massive_nccl_available_cpp())
+    cards <- min(2L, fastEmbedR:::massive_cuda_device_count_cpp())
+    skip_if(cards < 1L)
+    skip_if_not_installed("float")
+    n <- 1027L
+    k <- 30L
+    rows <- c(1, 514, 515, n)
+    ids <- outer(seq_len(n), seq_len(k),
+        function(i, j) (i + j - 1L) %% n + 1L)
+    distances <- matrix(rep(seq_len(k), each = n), n)
+    distances[rows, ] <- 0
+    original <- list(indices = ids, distances = float::fl(distances))
+    patch <- list(rows = rows, idx = matrix((rows + 50) %% n + 1),
+        dist = matrix(rep(sqrt(2), length(rows))))
+    repaired <- embedding_neighbor_repair_matrix(original, patch, k, Inf)
+    start <- cbind(sin(seq_len(n)), cos(seq_len(n)))
+    fit <- function(nn, corrections = NULL) {
+        fit_cuda_umap_from_neighbors(nn, NULL, 42L, 2L, 17L, devices,
+            initial = start, neighbor_corrections = corrections)
+    }
+    previous <- options("memory_limit")
+    on.exit(options(previous))
+    visits <- function(x) attr(x, "fastEmbedR_config")$per_device_edge_visits
+    for (g in seq_len(cards)) {
+        devices <- rev(seq_len(g) - 1L)
+        limits <- list(host_tiles = list(ram = "1MB", vram = "128MB"))
+        direct <- if (g == 1L) "cuda_local" else "cuda_exchange"
+        limits[[direct]] <- "available"
+        for (route in names(limits)) {
+            options(memory_limit = limits[[route]])
+            control <- fit(repaired)
+            actual <- fit(original, patch)
+            a <- attr(actual, "fastEmbedR_config")$graph_build
+            b <- attr(control, "fastEmbedR_config")$graph_build
+            expect_identical(a$routing, route)
+            expect_identical(a$routing, b$routing)
+            expect_identical(a$repair_upload_rows, 4L)
+            expect_equal(a$repair_input_bytes, 96)
+            expect_equal(a$repair_staging_upper_bytes,
+                8 * g * ceiling(n / g))
+            expect_identical(b$repair_upload_rows, 0L)
+            expect_equal(b$repair_staging_upper_bytes, 0)
+            expect_identical(a$device_edges, b$device_edges)
+            expect_identical(visits(actual), visits(control))
+            expect_identical(float::dbl(actual), float::dbl(control))
+        }
+    }
+    expect_true(all(float::dbl(original$distances)[rows, ] == 0))
+    invalid <- patch
+    invalid$rows[2L] <- invalid$rows[1L]
+    expect_error(fit(original, invalid), "Invalid sorted CUDA")
+    expect_error(fit(repaired, patch), "duplicate-only rows")
+})
 
 test_that("wide CUDA normalization counts each row once across devices", {
     skip_if_not(fastEmbedR:::massive_nccl_available_cpp())

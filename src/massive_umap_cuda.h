@@ -9,6 +9,7 @@
 // layout, but objective zero never multiplies a gradient by the weight.
 constexpr std::size_t kUmapCudaScheduleBytes =
   2u * sizeof(int) + sizeof(float);
+constexpr int kUmapOwnerTeam = 4;
 #ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
 #include <vector>
 #endif
@@ -153,7 +154,7 @@ extern "C" void* fastembedr_massive_umap_multigpu_create(
     int negatives,
     float learning_rate, float a, float b, float repulsion,
     float max_weight, unsigned int seed, const int* devices,
-    int device_count, double delta_scale, void* retained_layouts = nullptr,
+    int device_count, double delta_scale, void* retained_graph = nullptr,
     double device_limit = 0.0);
 extern "C" int fastembedr_massive_umap_multigpu_upload(
     void* context, int first, int rows, const float* layout);
@@ -204,12 +205,21 @@ extern "C" int fastembedr_cuda_umap_wide_init(
     const int* devices, int cards, double device_limit, float* output,
     int* shard_rows, double* shard_edges, double* clocks,
     void** retained = nullptr, double layout_scale = 0.0);
+// Borrowed, one-based, one-slot repairs. Only the native graph build
+// reads the validated arrays, before the originating R call returns.
+struct UmapNeighborCorrections {
+  int count = 0;
+  const double* rows = nullptr;
+  const double* ids = nullptr;
+  const double* distances = nullptr;
+};
 extern "C" int fastembedr_cuda_umap_wide_graph_build(
     const int* indices, const int* bits, int n, int k, int index_base,
-    double mean, const int* devices, int cards, double limit,
+    const int* devices, int cards, double limit,
     void** graph, double* edges, double* routed, double* times,
     float* max_weight, bool* exchanged, double* optimizer_limit,
-    double host_limit);
+    double host_limit, UmapNeighborCorrections corrections,
+    double* repair_staging_bytes);
 extern "C" int fastembedr_cuda_umap_wide_graph_counts(
     void* graph, float minimum, double limit, double* scheduled);
 extern "C" double fastembedr_cuda_umap_wide_graph_allocated_bytes(

@@ -56,7 +56,7 @@ normalize_knn_input_matrices <- function(indices, distances) {
 }
 
 coerce_knn_input <- function(
-    indices, distances = NULL, arg_name = "indices"
+    indices, distances = NULL, arg_name = "indices", n_threads = 1L
 ) {
     source <- knn_input_source(indices, distances, arg_name)
     matrices <- normalize_knn_input_matrices(
@@ -65,8 +65,7 @@ coerce_knn_input <- function(
     )
     stripped <- if (matrices$distance_is_float32) {
         strip_self_neighbors_float_cpp(
-            matrices$indices,
-            matrices$distances
+            matrices$indices, matrices$distances, resolve_n_cores(n_threads)
         )
     } else {
         strip_self_neighbors_cpp(matrices$indices, matrices$distances)

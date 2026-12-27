@@ -45,6 +45,7 @@ struct WideDiffusionShard {
   float* weights = nullptr;
   ncclComm_t retained_comm = nullptr;
   float* retained_layout = nullptr;
+  bool reciprocal_weights = false;
   std::size_t layout_items = 0;
   float* current = nullptr;
   float* next = nullptr;
@@ -73,6 +74,14 @@ struct WideDiffusionDevice {
 };
 
 using WideDeviceGraph = std::vector<std::unique_ptr<WideDiffusionShard>>;
+
+bool wide_owner_update(void* retained, bool& initialized) {
+  if (!retained) return false;
+  const auto& graph = *static_cast<WideDeviceGraph*>(retained);
+  if (graph.empty()) return false;
+  initialized = graph.front()->layout_items != 0;
+  return graph.front()->reciprocal_weights;
+}
 
 float** wide_layout_slot(void* retained, int rank, int device,
     std::size_t items) {
@@ -327,8 +336,9 @@ extern "C" int fastembedr_cuda_umap_wide_init(
     shard.scratch_bytes = wide_diffusion_bytes(items, stat_blocks);
     const auto bytes = shard.graph_bytes + shard.scratch_bytes;
     const auto layout_bytes = items * sizeof(float);
-    const auto fit_scratch = align_bytes(layout_bytes) + 2 * layout_bytes +
-      3 * 16;
+    const auto update_bytes = shard.reciprocal_weights ?
+      send_count * sizeof(float) : 2 * layout_bytes;
+    const auto fit_scratch = align_bytes(layout_bytes) + update_bytes + 3 * 16;
     const auto scratch = retained ?
       std::max(shard.scratch_bytes, fit_scratch) : shard.scratch_bytes;
     std::size_t free = 0, total = 0;
@@ -458,6 +468,106 @@ __global__ void wide_csr_delta_kernel(const float* layout,
   }
 }
 
+struct UmapOwnerDelta {
+  unsigned long long axis[2];
+};
+
+template <bool Positive>
+__device__ __forceinline__ void wide_owner_force(UmapOwnerDelta& sum,
+    float2 head, float2 tail, float weight, EmbedParams p, float alpha,
+    double scale, unsigned long long count = 1) {
+  const float dx = head.x - tail.x, dy = head.y - tail.y;
+  float d2 = 0.f;
+  d2 += dx * dx;
+  d2 += dy * dy;
+  d2 = fmaxf(1.1920928955078125e-7f, d2);
+  const float c = Positive ? attractive_coeff(d2, weight, p) :
+    repulsive_coeff(d2, p);
+  sum.axis[0] += count * umap_fixed_bits(clip4(c * dx) * alpha, scale);
+  sum.axis[1] += count * umap_fixed_bits(clip4(c * dy) * alpha, scale);
+}
+
+__device__ __forceinline__ UmapOwnerDelta wide_owner_lane(
+    const float* layout, int first, int row, unsigned lane,
+    const std::uint64_t* offsets, const int* neighbors, const float* weights,
+    EmbedParams p, unsigned epoch, double scale) {
+  constexpr unsigned all = 0xffffffffu;
+  constexpr int teams = 32 / kUmapOwnerTeam;
+  static_assert(kUmapOwnerTeam > 0 && 32 % kUmapOwnerTeam == 0);
+  const int head = first + row;
+  const auto* xy = reinterpret_cast<const float2*>(layout);
+  const float2 start = xy[head];
+  const float minimum = p.max_weight / p.n_epochs;
+  const float alpha = p.learning_rate *
+    (1.f - static_cast<float>(epoch) / fmaxf(1.f, float(p.n_epochs)));
+  const auto last = offsets[row + 1];
+  UmapOwnerDelta sum{};
+  for (auto base = offsets[row]; base < last; base += 32) {
+    const auto i = base + lane;
+    const float weight = i < last ? weights[i] : 0.f;
+    const int tail = i < last ? neighbors[i] : -1;
+    const float period = p.max_weight / fmaxf(weight, 1e-6f);
+    const int pos = weight >= minimum && tail >= 0 && tail < p.n &&
+      head != tail ? positive_samples_this_epoch_umap_schedule(period, epoch)
+                   : 0;
+    const unsigned mask = __ballot_sync(all, pos > 0);
+    if (!mask) continue;
+    int negatives = 0;
+    if (pos > 0) {
+      // Reciprocal arcs share a frozen layout, weight and schedule.
+      // Double the rounded attraction only. Negative draws are directed.
+      wide_owner_force<true>(sum, start, xy[tail], weight, p, alpha, scale,
+        2ull * static_cast<unsigned>(pos));
+      negatives = negative_samples_this_epoch_umap_schedule(period, p, epoch);
+    }
+    const int active = __popc(mask);
+    for (int base_rank = 0; base_rank < active; base_rank += teams) {
+      const int rank = base_rank + lane / kUmapOwnerTeam;
+      // All lanes must shuffle, even empty teams in the last group.
+      const unsigned src = __fns(mask, 0, rank + 1) & 31u;
+      const unsigned dst = __shfl_sync(all, tail, src);
+      const unsigned n = __shfl_sync(all, negatives, src);
+      if (rank >= active) continue;
+      for (unsigned s = lane % kUmapOwnerTeam; s < n; s += kUmapOwnerTeam) {
+        const unsigned neg = deterministic_vertex(p.n, p.seed, epoch, head,
+          dst, s);
+        if (neg == static_cast<unsigned>(head) || neg == dst) continue;
+        wide_owner_force<false>(sum, start, xy[neg], 0.f, p, alpha, scale);
+      }
+    }
+  }
+  return sum;
+}
+
+// Each warp owns one row. Keep the full input layout immutable until
+// every local warp finishes, then gather the disjoint next-row buffers.
+__global__ void wide_csr_owner_kernel(const float* layout, float* next,
+    int first, int rows, int padded, const std::uint64_t* offsets,
+    const int* neighbors, const float* weights, EmbedParams params,
+    unsigned int epoch, double scale) {
+  const unsigned lane = threadIdx.x % 32;
+  const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  if (row >= padded) return;
+  if (row >= rows) {
+    if (lane < 2) next[2ull * row + lane] = 0.f;
+    return;
+  }
+  auto sum = wide_owner_lane(layout, first, row, lane, offsets, neighbors,
+    weights, params, epoch, scale);
+  #pragma unroll
+  for (int step = 16; step; step /= 2) {
+    #pragma unroll
+    for (int j = 0; j < 2; ++j)
+      sum.axis[j] += __shfl_down_sync(0xffffffffu, sum.axis[j], step);
+  }
+  if (lane == 0) {
+    #pragma unroll
+    for (int j = 0; j < 2; ++j)
+      next[2ull * row + j] = umap_fixed_update(
+        layout[2ull * (first + row) + j], sum.axis[j], 16.f, scale);
+  }
+}
+
 }  // namespace
 
 extern "C" int fastembedr_cuda_umap_wide_graph_step(
@@ -476,7 +586,9 @@ extern "C" int fastembedr_cuda_umap_wide_graph_step(
   for (std::size_t rank = 0; rank < graph->size(); ++rank) {
     const auto& shard = *(*graph)[rank];
     auto* worker = context->workers[rank];
-    if (shard.device != context->devices[rank] ||
+    const bool owned = !context->owner_next.empty();
+    if (owned != shard.reciprocal_weights ||
+        shard.device != context->devices[rank] ||
         shard.first != static_cast<int>(rank) * context->block_rows ||
         shard.rows != std::min(context->block_rows,
           context->vertices - shard.first) || epoch >= worker->params.n_epochs) {
@@ -485,11 +597,20 @@ extern "C" int fastembedr_cuda_umap_wide_graph_step(
     }
     if (check_cuda(cudaSetDevice(shard.device),
         "wide CSR optimizer device")) return 1;
-    const int blocks = (shard.rows - 1) / (threads / 32) + 1;
-    wide_csr_delta_kernel<<<blocks, threads, 0, context->upload_streams[rank]>>>(
-      worker->layout, context->deltas[rank], shard.first, shard.rows,
-      shard.offsets, shard.neighbors, shard.weights, worker->params,
-      static_cast<unsigned int>(epoch), context->delta_scale);
+    const int rows = owned ? context->block_rows : shard.rows;
+    const int blocks = (rows - 1) / (threads / 32) + 1;
+    const auto stream = context->upload_streams[rank];
+    if (owned) {
+      wide_csr_owner_kernel<<<blocks, threads, 0, stream>>>(
+        worker->layout, context->owner_next[rank], shard.first, shard.rows,
+        rows, shard.offsets, shard.neighbors, shard.weights, worker->params,
+        static_cast<unsigned int>(epoch), context->delta_scale);
+    } else {
+      wide_csr_delta_kernel<<<blocks, threads, 0, stream>>>(
+        worker->layout, context->deltas[rank], shard.first, shard.rows,
+        shard.offsets, shard.neighbors, shard.weights, worker->params,
+        static_cast<unsigned int>(epoch), context->delta_scale);
+    }
     if (check_cuda(cudaGetLastError(), "wide CSR optimizer launch")) return 1;
   }
   return 0;

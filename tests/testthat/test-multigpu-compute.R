@@ -25,6 +25,10 @@ test_that("coordinated UMAP records timing phases in device order", {
     expect_identical(colnames(times), c("3", "0"))
     expect_identical(rownames(times), c("edges_and_staging",
         "reduce_scatter", "owner_update", "all_gather"))
+    x$owner_update <- list(mode = "reciprocal_fixed_point")
+    own <- fastEmbedR:::umap_device_phases(x, c(3L, 0L))
+    expect_identical(rownames(own), c("owner_edges_and_update",
+        "reduce_scatter", "owner_update", "all_gather"))
     expect_equal(times["owner_update", "0"], 7)
 })
 

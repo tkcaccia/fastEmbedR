@@ -411,3 +411,104 @@ test_that("resident t-SNE reuses the supplied float graph after repair", {
     state$result$has_self <- TRUE
     expect_identical(tsne_matrix_fit_input(state, settings), state$input)
 })
+
+check_umap_upload <- function(args, nn, fixed) {
+    expect_null(args[[1L]])
+    expect_identical(args[[2L]], nn$indices)
+    expect_identical(args[[3L]], nn$distances)
+    patch <- args$neighbor_corrections
+    expect_identical(patch$rows, as.double(1:34))
+    expect_identical(dim(patch$idx), c(34L, 1L))
+    expect_identical(dim(patch$dist), dim(patch$idx))
+    replay <- embedding_neighbor_repair_matrix(nn, patch, 30L, Inf)
+    expect_identical(replay$indices, fixed$indices)
+    expect_identical(replay$distances, fixed$distances)
+}
+
+test_that("CUDA UMAP defers only fresh corrections for a private host KNN", {
+    skip_if_not_installed("float")
+    skip_if_not(is.function(get0("faissr_duplicate_graph_repairs",
+        envir = asNamespace("faissR"), inherits = FALSE)))
+    previous <- options(fastEmbedR.cuda_wide_csr_build = TRUE)
+    on.exit(options(previous))
+    fixture <- neighbor_repair_fixture()
+    nn <- fixture$nn
+    nn$distances <- float::fl(nn$distances)
+    nn$index_base <- 1L
+    fixed <- repair_embedding_neighbors(fixture$data, nn, n.cores = 1L)
+    # Arbitrary list fields must never become native corrections.
+    nn$neighbor_corrections <- list(rows = 42)
+    run <- function(keep = FALSE, devices = 0:1) {
+        umap(fixture$data, nn = nn, keep_knn = keep, n.cores = 1L,
+            devices = devices, backend = "cuda")
+    }
+    calls <- list()
+    omit <- FALSE
+    local_mocked_bindings(
+        massive_nccl_available_cpp = function() TRUE,
+        massive_cuda_memory_cpp = function() list(device = 0L),
+        massive_validate_devices = function(devices, ...) devices,
+        massive_cuda_device_uuids = function(devices) as.character(devices),
+        umap_cuda_optimize_csr_multigpu_cpp = function(...) {
+            args <- list(...)
+            calls[[length(calls) + 1L]] <<- args
+            route <- if (length(args[[11L]]) == 1L) "cuda_local" else
+                "cuda_exchange"
+            rows <- length(args$neighbor_corrections$rows)
+            list(Y = float::fl(fixture$data), gpu_devices = args[[11L]],
+                graph_build = list(routing = route, edges = 3000,
+                    repair_upload_rows = if (omit) 0L else rows))
+        }, .package = "fastEmbedR")
+    sparse <- run()
+    expect_null(sparse$knn)
+    expect_identical(sparse$parameters$graph_build$repair_upload_rows, 34L)
+    expect_identical(sparse$parameters$neighbor_repair, fixed$neighbor_repair)
+    check_umap_upload(calls[[1L]], nn, fixed)
+    kept <- run(TRUE)
+    expect_identical(kept$knn$indices, fixed$indices)
+    expect_identical(kept$knn$distances, fixed$distances)
+    expect_null(calls[[2L]]$neighbor_corrections)
+    one <- run(devices = 0L)
+    expect_identical(one$parameters$graph_build$repair_upload_rows, 34L)
+    check_umap_upload(calls[[3L]], nn, fixed)
+    run(devices = NULL)
+    expect_identical(calls[[4L]][[2L]], fixed$indices)
+    expect_identical(calls[[4L]][[3L]], fixed$distances)
+    expect_null(calls[[4L]]$neighbor_corrections)
+    expect_error(fast_knn_umap_core(nn, backend = "cuda",
+        neighbor_corrections = calls[[3L]]$neighbor_corrections),
+        "require explicit CUDA devices")
+    omit <- TRUE
+    expect_error(run(devices = 0L), "did not apply all neighbor repairs")
+    omit <- FALSE
+    fixture <- neighbor_repair_fixture(FALSE)
+    nn <- fixture$nn
+    nn$distances <- float::fl(nn$distances)
+    nn$index_base <- 1L
+    nn$neighbor_corrections <- list(rows = 42)
+    run(devices = 0L)
+    expect_null(calls[[6L]]$neighbor_corrections)
+})
+
+test_that("a CUDA host CSR build receives the repaired host matrices", {
+    skip_if_not_installed("float")
+    skip_if_not(is.function(get0("faissr_duplicate_graph_repairs",
+        envir = asNamespace("faissR"), inherits = FALSE)))
+    fixture <- neighbor_repair_fixture()
+    nn <- fixture$nn
+    nn$distances <- float::fl(nn$distances)
+    nn$index_base <- 1L
+    fixed <- repair_embedding_neighbors(fixture$data, nn, n.cores = 1L)
+    local_mocked_bindings(
+        massive_nccl_available_cpp = function() TRUE,
+        resident_umap_build_cuda = function(...) FALSE,
+        resident_umap_prepared = function(indices, ...) {
+            expect_identical(indices$indices, fixed$indices)
+            expect_identical(indices$distances, fixed$distances)
+            stop("checked host CSR")
+        }, .package = "fastEmbedR")
+    for (devices in list(0L, 0:1)) {
+        expect_error(umap(fixture$data, nn = nn, n.cores = 1L,
+            backend = "cuda", devices = devices), "checked host CSR")
+    }
+})

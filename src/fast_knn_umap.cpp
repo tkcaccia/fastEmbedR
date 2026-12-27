@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "umap_membership.h"
+#include "umap_resident_repairs.h"
 #include "umap_optimizer_common.h"
 #include "csr_offset_plan.h"
 #include "csr_offset_storage.h"
@@ -371,9 +372,27 @@ struct ConnectivityCounts {
   std::uint64_t invalid = 0;
 };
 
-ConnectivityCounts parallel_connectivity(const int* begin, int n, int k,
-                                         int threads, int& offset,
-                                         int& largest, int& singletons) {
+// Scan untouched spans directly. For the last rank only, visit each
+// replacement instead of the old edge, including at a worker boundary.
+template <typename Visit>
+void visit_knn_column(const int* ids, int lo, int hi, bool last,
+                      const UmapNeighborCorrections& edits, Visit visit) {
+  if (last && edits.count) {
+    const auto end = edits.rows + edits.count;
+    auto it = std::lower_bound(edits.rows, end, lo + 1);
+    for (; it != end && *it <= hi; ++it) {
+      const int row = static_cast<int>(*it) - 1;
+      for (; lo < row; ++lo) visit(lo, ids[lo]);
+      visit(row, static_cast<int>(edits.ids[it - edits.rows]));
+      lo = row + 1;
+    }
+  }
+  for (; lo < hi; ++lo) visit(lo, ids[lo]);
+}
+
+ConnectivityCounts parallel_connectivity(
+    const int* begin, int n, int k, int threads, int& offset,
+    int& largest, int& singletons, const UmapNeighborCorrections& edits) {
   ConcurrentComponents dsu(n);
   std::vector<int> bases(threads, 1);
   parallel_for_chunks(n, threads, [&](int lo, int hi, int worker) {
@@ -388,6 +407,8 @@ ConnectivityCounts parallel_connectivity(const int* begin, int n, int k,
     }
   });
   offset = *std::min_element(bases.begin(), bases.end());
+  if (edits.count && offset != 1)
+    Rcpp::stop("Neighbor corrections require one-based IDs.");
 
   ConnectivityCounts total;
   std::vector<ConnectivityCounts> counts(threads);
@@ -397,8 +418,9 @@ ConnectivityCounts parallel_connectivity(const int* begin, int n, int k,
       ConnectivityCounts local;
       for (int col = first; col < last; ++col) {
         const int* values = begin + static_cast<std::size_t>(col) * n;
-        for (int row = lo; row < hi; ++row) {
-          const int id = values[row] - offset;
+        visit_knn_column(values, lo, hi, col == k - 1, edits,
+                         [&](int row, int value) {
+          const int id = value - offset;
           if (id < 0 || id >= n) {
             ++local.invalid;
           } else if (id == row) {
@@ -407,7 +429,7 @@ ConnectivityCounts parallel_connectivity(const int* begin, int n, int k,
                      (members.empty() || !members[row] || !members[id])) {
             local.joins += dsu.unite(row, id);
           }
-        }
+        });
       }
       counts[worker] = local;
     });
@@ -4212,10 +4234,9 @@ std::uint64_t fastembedr_umap_negative_vertex(std::uint64_t n, int seed,
 }
 
 // [[Rcpp::export]]
-Rcpp::List knn_connectivity_range_cpp(IntegerMatrix indices,
-                                      int col_start,
-                                      int n_cols,
-                                      int n_threads = 1) {
+Rcpp::List knn_connectivity_range_cpp(
+    IntegerMatrix indices, int col_start, int n_cols, int n_threads = 1,
+    Rcpp::Nullable<Rcpp::List> neighbor_corrections = R_NilValue) {
   const int n = indices.nrow();
   const int matrix_k = indices.ncol();
   if (col_start < 0 || n_cols < 1 || n_cols > matrix_k - col_start) {
@@ -4234,10 +4255,13 @@ Rcpp::List knn_connectivity_range_cpp(IntegerMatrix indices,
   int component_count = n;
   int singleton_count = 0;
   int largest_component_size = n;
+  if (neighbor_corrections.isNotNull() && k != matrix_k)
+    Rcpp::stop("Neighbor corrections require full-width KNN input.");
+  const auto edits = umap_repair_view(neighbor_corrections, n, k, 1);
   if (threads > 1) {
     const auto total = parallel_connectivity(
       begin, n, k, threads, index_offset,
-      largest_component_size, singleton_count
+      largest_component_size, singleton_count, edits
     );
     self_edges = total.self;
     invalid_edges = total.invalid;
@@ -4247,6 +4271,8 @@ Rcpp::List knn_connectivity_range_cpp(IntegerMatrix indices,
     index_offset = std::all_of(begin, end,
       [n](const int id) { return id >= 1 && id <= n; }) ? 1 : 0;
 
+    if (edits.count && index_offset != 1)
+      Rcpp::stop("Neighbor corrections require one-based IDs.");
     DisjointSet dsu(n);
     std::vector<bool> members;
     for (int col = 0; col < k; ++col) {
@@ -4254,8 +4280,9 @@ Rcpp::List knn_connectivity_range_cpp(IntegerMatrix indices,
       // only merge, so later edges inside this set need no further union.
       if (col == 2 && component_count > 1) members = dsu.majority_members();
       const int* values = begin + static_cast<std::size_t>(col) * n;
-      for (int row = 0; row < n; ++row) {
-        const int neighbor = values[row] - index_offset;
+      visit_knn_column(values, 0, n, col == k - 1, edits,
+                       [&](int row, int value) {
+        const int neighbor = value - index_offset;
         if (neighbor < 0 || neighbor >= n) {
           ++invalid_edges;
         } else if (neighbor == row) {
@@ -4265,7 +4292,7 @@ Rcpp::List knn_connectivity_range_cpp(IntegerMatrix indices,
                    dsu.unite(row, neighbor)) {
           --component_count;
         }
-      }
+      });
     }
 
     if (component_count > 1) {

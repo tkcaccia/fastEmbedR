@@ -207,11 +207,15 @@ prepare_umap_matrix <- function(data, standardize, pca_dims, seed, backend,
     list(prepared = timed$value, time = timed$time)
 }
 
-validate_umap_supplied_knn <- function(nn, backend, n, n_neighbors) {
+validate_umap_supplied_knn <- function(nn, backend, n, n_neighbors,
+        n_threads = NULL) {
     if (!fastembedr_is_gpu_knn(nn)) {
-        knn <- coerce_knn_input(nn)
+        knn <- coerce_knn_input(nn, n_threads = n_threads)
         if (nrow(knn$indices) != n) {
             stop("KNN matrix row count must match `nrow(data)`.", call. = FALSE)
+        }
+        if (is.null(n_neighbors)) {
+            n_neighbors <- validate_umap_n_neighbors(knn$n_neighbors, n)
         }
         if (n_neighbors > knn$n_neighbors) {
             stop("`n_neighbors` is larger than the supplied KNN width.",
@@ -288,7 +292,8 @@ compute_umap_matrix_knn <- function(x, nn, n_neighbors, metric, state,
                 )
             }
         } else {
-            validate_umap_supplied_knn(nn, state$backend, nrow(x), n_neighbors)
+            validate_umap_supplied_knn(nn, state$backend, nrow(x),
+                n_neighbors, state$n_threads)
         }
     })
     list(knn = result, engine = engine, time = timed,
@@ -576,14 +581,17 @@ run_umap_matrix_request <- function(data, n_neighbors,
         seed, state$backend, state$n_threads)
     x <- prepared$prepared$data
     metric <- resolve_embedding_metric(metric, x)
-    if (is.null(n_neighbors)) n_neighbors <- if (!is.null(nn)) {
-        resolve_umap_layout_k(nn, list())
-    } else auto_embedding_k(nrow(x), "umap", include_self = FALSE)
-    n_neighbors <- validate_umap_n_neighbors(n_neighbors, nrow(x))
-    state$n_neighbors <- n_neighbors
+    if (is.null(n_neighbors) && fastembedr_is_gpu_knn(nn)) {
+        n_neighbors <- resolve_umap_layout_k(nn, list())
+    }
+    # Resolve a supplied host graph's default width during its one input scan.
+    if (is.null(nn) || !is.null(n_neighbors)) {
+        n_neighbors <- validate_umap_n_neighbors(n_neighbors, nrow(x))
+    }
     knn_state <- compute_umap_matrix_knn(
         x, nn, n_neighbors, metric, state, devices
     )
+    state$n_neighbors <- n_neighbors %||% ncol(knn_state$knn$indices)
     repair_time <- proc.time()
     repair <- identical(metric, "euclidean")
     if (repair && !is.null(nn)) {
@@ -595,16 +603,21 @@ run_umap_matrix_request <- function(data, n_neighbors,
                 (is.null(graph$index_base) &&
                     identical(knn_index_base(nn$indices), "one")))
     }
+    # Only this call can supply corrections, never user graph fields.
+    pending <- if (repair && !state$keep_knn && state$backend == "cuda" &&
+        length(devices) > 0L && state$n_components == 2L &&
+        state$graph_mode == "fuzzy" && !fastembedr_is_gpu_knn(knn_state$knn) &&
+        is_float32_matrix(knn_state$knn$distances)) new.env(parent = emptyenv())
     if (repair) {
         knn_state$knn <- repair_embedding_neighbors_if_available(x,
-            knn_state$knn, 1L, n.cores = state$n_threads)
+            knn_state$knn, 1L, n.cores = state$n_threads, pending = pending)
     }
     repair_time <- proc.time() - repair_time
     embedding <- timed_do_call(fast_knn_umap, list(
         indices = knn_state$knn, n_components = state$n_components,
         seed = seed, verbose = verbose, backend = state$backend,
         n_threads = state$n_threads, graph_mode = state$graph_mode,
-        devices = devices))
+        devices = devices, neighbor_corrections = pending$patch))
     embedding$time <- embedding$time + repair_time
     assemble_umap_matrix_fit(data, prepared, knn_state, embedding,
         state, standardize, metric)

@@ -10,7 +10,7 @@ __device__ __forceinline__ WideEdgeKey wide_edge_key(int row, int peer) {
 }
 
 __device__ float2 wide_membership(const float* distances, std::size_t at,
-    int rows, int k, double target, double global_mean) {
+    int rows, int k, double target) {
   double rho = DBL_MAX, row_sum = 0.0;
   int row_count = 0;
   for (int col = 0; col < k; ++col) {
@@ -23,7 +23,9 @@ __device__ float2 wide_membership(const float* distances, std::size_t at,
     }
     if (d > 0 && d < rho) rho = d;
   }
-  if (rho == DBL_MAX) rho = 0.0;
+  // With no positive finite distance, every finite edge has weight one.
+  // Its bandwidth never enters the exponential in wide_directed_records.
+  if (rho == DBL_MAX) return make_float2(0.0f, 1.0f);
   double sigma = 1.0, lo = 0.0, hi = DBL_MAX;
   double best = sigma, best_diff = DBL_MAX;
   for (int iteration = 0; iteration < 64; ++iteration) {
@@ -50,15 +52,14 @@ __device__ float2 wide_membership(const float* distances, std::size_t at,
     }
     if (diff < 1.0e-5) break;
   }
-  const double row_mean = row_count ? row_sum / row_count : global_mean;
-  const double floor = 1.0e-3 * (rho > 0 ? row_mean : global_mean);
+  const double floor = 1.0e-3 * (row_sum / row_count);
   const float scale = static_cast<float>(fmax(fmax(best, floor), 1.0e-12));
   const float near = static_cast<float>(rho);
   return make_float2(near, scale);
 }
 
 __global__ void wide_directed_records(int begin, int end, int n, int k,
-    const int* ids, const float* distances, double target, double global_mean,
+    const int* ids, const float* distances, double target,
     WideEdgeKey* keys, float* weights, int index_base, bool incoming,
     float2* parameters) {
   const auto row = static_cast<std::int64_t>(begin) +
@@ -67,7 +68,7 @@ __global__ void wide_directed_records(int begin, int end, int n, int k,
   const auto at = static_cast<std::size_t>(row - begin);
   if (incoming) {
     parameters[at] = wide_membership(distances, at, end - begin, k,
-      target, global_mean);
+      target);
   }
   const float near = parameters[at].x;
   const float scale = parameters[at].y;
@@ -278,7 +279,7 @@ struct WideNeighborSource {
   int n;
   int k;
   int index_base;
-  double mean;
+  UmapNeighborCorrections corrections;
 };
 
 int wide_knn_upload_rows(int rows, int k) {
@@ -286,6 +287,31 @@ int wide_knn_upload_rows(int rows, int k) {
   const auto row_bytes = 2 * static_cast<std::size_t>(k) * sizeof(int);
   return std::min(rows,
     static_cast<int>(std::max<std::size_t>(1, tile_bytes / row_bytes)));
+}
+
+// Return the untouched prefix width. Repair the final column only in
+// tiles containing a changed row, including any regenerated outgoing tile.
+int stage_wide_corrections(const WideNeighborSource& source, int begin,
+    int rows, std::vector<int>& stage) {
+  const auto& patch = source.corrections;
+  if (!patch.count) return source.k;
+  const auto* end = patch.rows + patch.count;
+  auto* it = std::upper_bound(patch.rows, end, begin);
+  if (it == end || *it > begin + rows) return source.k;
+  const int last = source.k - 1;
+  const auto at = static_cast<std::size_t>(last) * source.n + begin;
+  stage.resize(2ULL * rows);
+  std::copy_n(source.indices + at, rows, stage.data());
+  std::copy_n(source.bits + at, rows, stage.data() + rows);
+  for (; it != end && *it <= begin + rows; ++it) {
+    const auto i = it - patch.rows;
+    const int local = static_cast<int>(*it) - begin - 1;
+    stage[local] = static_cast<int>(patch.ids[i]);
+    const float d = static_cast<float>(std::min(patch.distances[i],
+      static_cast<double>(std::numeric_limits<float>::max())));
+    std::memcpy(stage.data() + rows + local, &d, sizeof(d));
+  }
+  return last;
 }
 
 void pack_wide_records(WideBuildRecords& record,
@@ -304,19 +330,28 @@ void pack_wide_records(WideBuildRecords& record,
   auto* distances = input.alloc<float>(cells, "neighbor distances");
   const auto host_stride = static_cast<std::size_t>(source.n) * sizeof(int);
   const double target = std::log2(k);
+  std::vector<int> stage;
   for (int offset = 0; offset < rows;) {
     const int active = std::min(batch, rows - offset);
     const auto stride = static_cast<std::size_t>(active) * sizeof(int);
     const auto begin = first + offset;
     const auto output = static_cast<std::size_t>(offset) * k;
+    const int width = stage_wide_corrections(source, begin, active, stage);
     wide_build_check(cudaMemcpy2D(ids, stride, source.indices + begin,
-      host_stride, stride, k, cudaMemcpyHostToDevice),
+      host_stride, stride, width, cudaMemcpyHostToDevice),
       "wide graph neighbor upload");
     wide_build_check(cudaMemcpy2D(distances, stride, source.bits + begin,
-      host_stride, stride, k, cudaMemcpyHostToDevice),
+      host_stride, stride, width, cudaMemcpyHostToDevice),
       "wide graph distance upload");
+    if (width < k) {
+      const auto last = static_cast<std::size_t>(width) * active;
+      wide_build_check(cudaMemcpy(ids + last, stage.data(), stride,
+        cudaMemcpyHostToDevice), "wide graph corrected neighbors");
+      wide_build_check(cudaMemcpy(distances + last, stage.data() + active,
+        stride, cudaMemcpyHostToDevice), "wide graph corrected distances");
+    }
     wide_directed_records<<<wide_build_blocks(active), wide_build_threads>>>(
-      begin, begin + active, source.n, k, ids, distances, target, source.mean,
+      begin, begin + active, source.n, k, ids, distances, target,
       record.keys.Current() + output, record.weights.Current() + output,
       source.index_base, incoming, parameters + offset);
     wide_build_check(cudaGetLastError(), "wide graph membership");
@@ -401,10 +436,11 @@ float compact_wide_records_typed(WideDiffusionShard& shard,
 
 extern "C" int fastembedr_cuda_umap_wide_graph_build(
     const int* indices, const int* bits, int n, int k, int index_base,
-    double mean, const int* devices, int cards, double limit,
+    const int* devices, int cards, double limit,
     void** retained, double* edges, double* routed, double* times,
     float* max_weight, bool* exchanged, double* optimizer_limit,
-    double host_limit) try {
+    double host_limit, UmapNeighborCorrections corrections,
+    double* repair_staging_bytes) try {
   embedding_last_error.clear();
   WideDiffusionDevice restore;
   wide_build_check(cudaGetDevice(&restore.previous), "wide graph current device");
@@ -412,13 +448,15 @@ extern "C" int fastembedr_cuda_umap_wide_graph_build(
   if (static_cast<WideRecordCount>(block) * (cards - 1) >= n) {
     throw std::runtime_error("CUDA fuzzy graph needs rows on every device.");
   }
-  const WideNeighborSource source{indices, bits, n, k, index_base, mean};
+  const WideNeighborSource source{indices, bits, n, k, index_base, corrections};
   const auto source_start = DiffusionClock::now();
   *exchanged = wide_can_exchange(n, k, block, devices, cards, limit);
   // Reserve only row boundaries when every owner keeps its edge records.
   const double host_bytes = *exchanged ? 8.0 * (n + 1.0) * cards :
     12.0 * n * k;
-  if (!(host_limit >= host_bytes))
+  *repair_staging_bytes = corrections.count ?
+    8.0 * cards * wide_knn_upload_rows(block, k) : 0.0;
+  if (!(host_limit >= host_bytes + *repair_staging_bytes))
     throw std::runtime_error("CUDA fuzzy graph exceeds the RAM budget.");
   WideDeviceGraph graph(cards);
   std::vector<float2*> parameters(cards);
@@ -451,6 +489,11 @@ extern "C" int fastembedr_cuda_umap_wide_graph_build(
       limit - bytes, routed[rank], parameters[rank]);
     if (shard.scratch.init(0, "release wide graph row parameters"))
       throw std::runtime_error(embedding_last_error);
+    // A local build regenerates outgoing memberships with the exact
+    // same kernel, device and saved parameters as the incoming pass.
+    // Across devices require copying the original membership bits.
+    // Externally supplied CSR never enters this constructor.
+    shard.reciprocal_weights = cards == 1 || *exchanged;
     edges[rank] = static_cast<double>(shard.edges);
     return maximum;
   });

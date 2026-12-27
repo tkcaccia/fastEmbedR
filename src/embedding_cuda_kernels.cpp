@@ -3072,13 +3072,16 @@ static __device__ __forceinline__ void add_umap_delta(
   atomicAdd(delta + index, gradient);
 }
 
+static __device__ __forceinline__ unsigned long long umap_fixed_bits(
+    float gradient, double scale) {
+  return static_cast<unsigned long long>(
+    __double2ll_rn(static_cast<double>(gradient) * scale));
+}
+
 [[maybe_unused]] static __device__ __forceinline__ void add_umap_delta(
-                               unsigned long long* delta,
-                               std::size_t index, float gradient,
-                               double scale) {
-  const auto value = __double2ll_rn(
-    static_cast<double>(gradient) * scale);
-  atomicAdd(delta + index, static_cast<unsigned long long>(value));
+    unsigned long long* delta, std::size_t index, float gradient,
+    double scale) {
+  atomicAdd(delta + index, umap_fixed_bits(gradient, scale));
 }
 
 template <int Dimensions, bool Due = false, typename Delta>
@@ -3215,6 +3218,14 @@ __global__ void apply_delta_sanitize_layout_kernel(float* layout,
   }
 }
 
+static __device__ __forceinline__ float umap_fixed_update(float old,
+    unsigned long long bits, float limit, double scale) {
+  const double value = bits <= static_cast<unsigned long long>(LLONG_MAX) ?
+    static_cast<double>(bits) : -static_cast<double>(~bits + 1ull);
+  const float next = old + static_cast<float>(value / scale);
+  return isfinite(next) ? fminf(limit, fmaxf(-limit, next)) : next;
+}
+
 template <int Dimensions>
 __global__ void apply_fixed_delta_layout_kernel(float* layout,
     const unsigned long long* delta, int n, float max_abs_coord,
@@ -3224,15 +3235,8 @@ __global__ void apply_fixed_delta_layout_kernel(float* layout,
   if (row >= n) return;
   const std::size_t base = static_cast<std::size_t>(row) * Dimensions;
   for (int axis = 0; axis < Dimensions; ++axis) {
-    const auto bits = delta[base + axis];
-    const double signed_value = bits <=
-      static_cast<unsigned long long>(LLONG_MAX) ?
-      static_cast<double>(bits) :
-      -static_cast<double>(~bits + 1ull);
-    float value = layout[base + axis] +
-      static_cast<float>(signed_value / scale);
-    layout[base + axis] = isfinite(value) ?
-      fminf(max_abs_coord, fmaxf(-max_abs_coord, value)) : value;
+    layout[base + axis] = umap_fixed_update(layout[base + axis],
+      delta[base + axis], max_abs_coord, scale);
   }
 }
 
@@ -8224,6 +8228,7 @@ struct MassiveUmapMultiCudaContext {
   std::size_t workspace_bytes = 0;
   std::vector<int> devices;
   std::vector<MassiveUmapCudaContext*> workers;
+  std::vector<float*> owner_next;
   std::vector<unsigned long long*> deltas;
   std::vector<ncclComm_t> comms;
   std::vector<cudaStream_t> upload_streams;
@@ -8275,6 +8280,8 @@ extern "C" void fastembedr_massive_umap_multigpu_destroy(void* raw) {
       cudaStreamDestroy(ctx->upload_streams[rank]);
     if (ctx->comms[rank] != nullptr)
       ncclCommDestroy(ctx->comms[rank]);
+    if (!ctx->owner_next.empty() && ctx->owner_next[rank])
+      cudaFree(ctx->owner_next[rank]);
     if (ctx->deltas[rank] != nullptr)
       cudaFree(ctx->deltas[rank]);
     fastembedr_massive_umap_cuda_destroy(ctx->workers[rank]);
@@ -8284,6 +8291,7 @@ extern "C" void fastembedr_massive_umap_multigpu_destroy(void* raw) {
 }
 
 namespace {
+bool wide_owner_update(void* retained, bool& initialized);
 float** wide_layout_slot(void* retained, int rank, int device,
     std::size_t items);
 int wide_take_comms(void* retained, std::vector<ncclComm_t>& destination);
@@ -8294,12 +8302,16 @@ extern "C" void* fastembedr_massive_umap_multigpu_create(
     int negatives,
     float learning_rate, float a, float b, float repulsion,
     float max_weight, unsigned int seed, const int* devices,
-    int device_count, double delta_scale, void* retained_layouts,
+    int device_count, double delta_scale, void* retained_graph,
     double device_limit) {
   embedding_last_error.clear();
+  bool initialized = false;
+  const bool owned = wide_owner_update(retained_graph, initialized);
+  void* retained_layouts = initialized ? retained_graph : nullptr;
   if (vertices < 2 || (dimensions != 2 && dimensions != 3) ||
       edge_capacity < 1 || devices == nullptr ||
       device_count < 1 || device_count > vertices ||
+      (owned && (dimensions != 2 || edge_capacity != 1)) ||
       !std::isfinite(delta_scale) || delta_scale < 256.0) {
     set_embedding_error("invalid multi-GPU UMAP device request");
     return nullptr;
@@ -8337,6 +8349,7 @@ extern "C" void* fastembedr_massive_umap_multigpu_create(
   ctx->delta_scale = delta_scale;
   ctx->devices.assign(devices, devices + device_count);
   ctx->workers.resize(device_count, nullptr);
+  if (owned) ctx->owner_next.resize(device_count, nullptr);
   ctx->deltas.resize(device_count, nullptr);
   ctx->comms.resize(device_count, nullptr);
   ctx->upload_streams.resize(device_count, nullptr);
@@ -8351,7 +8364,9 @@ extern "C" void* fastembedr_massive_umap_multigpu_create(
     dimensions * sizeof(float);
   const auto edge_bytes = static_cast<std::size_t>(edge_capacity) *
     kUmapCudaScheduleBytes;
-  ctx->workspace_bytes = 3u * layout_bytes + 2u * edge_bytes;
+  const auto update_bytes = owned ? layout_bytes / device_count :
+    2u * layout_bytes;
+  ctx->workspace_bytes = layout_bytes + update_bytes + 2u * edge_bytes;
   ctx->device_limit = device_limit;
   if (device_limit > 0 && ctx->workspace_bytes > device_limit) {
     fastembedr_massive_umap_multigpu_destroy(ctx);
@@ -8364,8 +8379,8 @@ extern "C" void* fastembedr_massive_umap_multigpu_create(
     if ((retained_layouts && !initial) ||
         check_cuda(cudaSetDevice(devices[rank]),
           "cudaSetDevice(multi-GPU UMAP)") ||
-        check_embedding_memory_available((initial ? 2u : 3u) * layout_bytes +
-          2u * edge_bytes, "multi-GPU UMAP allocation")) {
+        check_embedding_memory_available(ctx->workspace_bytes -
+          (initial ? layout_bytes : 0), "multi-GPU UMAP allocation")) {
       fastembedr_massive_umap_multigpu_destroy(ctx);
       return nullptr;
     }
@@ -8374,11 +8389,11 @@ extern "C" void* fastembedr_massive_umap_multigpu_create(
         static_cast<int>(padded), dimensions, edge_capacity, epochs,
         negatives, learning_rate, a, b, repulsion, max_weight,
         seed, 0, initial, true));
+    auto** update = owned ? reinterpret_cast<void**>(&ctx->owner_next[rank]) :
+      reinterpret_cast<void**>(&ctx->deltas[rank]);
     if (ctx->workers[rank] == nullptr ||
-        check_cuda(cudaMalloc(
-          reinterpret_cast<void**>(&ctx->deltas[rank]),
-          2u * layout_bytes),
-          "cudaMalloc(multi-GPU UMAP delta)") ||
+        check_cuda(cudaMalloc(update, update_bytes),
+          "cudaMalloc(multi-GPU UMAP update)") ||
         (!initial && check_cuda(cudaMemset(ctx->workers[rank]->layout, 0,
           layout_bytes), "cudaMemset(multi-GPU UMAP layout)"))) {
       fastembedr_massive_umap_multigpu_destroy(ctx);
@@ -8459,8 +8474,9 @@ extern "C" int fastembedr_massive_umap_multigpu_start_epoch(
           "UMAP initial layout upload")) ||
         check_cuda(cudaEventRecord(ctx->clocks[rank].marks[0], stream),
           "UMAP epoch start") ||
-        check_cuda(cudaMemsetAsync(ctx->deltas[rank], 0, bytes, stream),
-          "UMAP clear local deltas")) return 1;
+        (ctx->owner_next.empty() && check_cuda(
+          cudaMemsetAsync(ctx->deltas[rank], 0, bytes, stream),
+          "UMAP clear local deltas"))) return 1;
   }
   ctx->first_epoch = false;
   return check_cuda(cudaSetDevice(ctx->previous_device),
@@ -8471,7 +8487,8 @@ static int umap_allocate_cache(void* raw,
     const unsigned long long* rank_edges, const std::size_t* batch_bounds,
     unsigned long long* pair_bytes) {
   auto* ctx = static_cast<MassiveUmapMultiCudaContext*>(raw);
-  if (ctx == nullptr || rank_edges == nullptr || ctx->cache_enabled) {
+  if (ctx == nullptr || rank_edges == nullptr || ctx->cache_enabled ||
+      !ctx->owner_next.empty()) {
     set_embedding_error("invalid resident UMAP graph cache request");
     return -1;
   }
@@ -8624,7 +8641,8 @@ extern "C" int fastembedr_massive_umap_multigpu_pairs(
     int epoch, std::size_t offset, bool cache) {
   auto* ctx = static_cast<MassiveUmapMultiCudaContext*>(raw);
   if (!ctx || rank < 0 || rank >= int(ctx->devices.size()) ||
-      ctx->dimensions != 2 || !blocks || !pairs || (!words && !cache) ||
+      !ctx->owner_next.empty() || ctx->dimensions != 2 ||
+      !blocks || !pairs || (!words && !cache) ||
       !cells) {
     set_embedding_error("invalid CUDA UMAP pair batch");
     return 1;
@@ -8726,6 +8744,7 @@ extern "C" int fastembedr_massive_umap_multigpu_due(
     std::uint64_t base, bool scatter) {
   auto* ctx = static_cast<MassiveUmapMultiCudaContext*>(raw);
   if (!ctx || rank < 0 || rank >= int(ctx->devices.size()) ||
+      !ctx->owner_next.empty() ||
       !blocks || blocks > pairs || blocks > INT_MAX || !cells ||
       (scatter && !words) || ((scatter || !words) &&
         (!ctx->cache_enabled || !ctx->cached_edges[rank]))) {
@@ -8808,8 +8827,8 @@ extern "C" int fastembedr_massive_umap_multigpu_step(
   auto* ctx = static_cast<MassiveUmapMultiCudaContext*>(raw);
   if (ctx == nullptr || rank < 0 ||
       rank >= static_cast<int>(ctx->devices.size()) ||
-      heads == nullptr || tails == nullptr || weights == nullptr ||
-      periods == nullptr || edges < 1) {
+      !ctx->owner_next.empty() || heads == nullptr || tails == nullptr ||
+      weights == nullptr || periods == nullptr || edges < 1) {
     set_embedding_error("invalid multi-GPU UMAP edge batch");
     return 1;
   }
@@ -8897,8 +8916,9 @@ extern "C" int fastembedr_massive_umap_multigpu_finish_epoch(
     }
     return 0;
   };
-  if (boundary(1)) return 1;
-  if (distributed) {
+  const bool owned = !ctx->owner_next.empty();
+  if (!owned && boundary(1)) return 1;
+  if (distributed && !owned) {
     ctx->collectives_pending = true;
     if (massive_umap_nccl_check(ncclGroupStart(),
           "ncclGroupStart(UMAP reduce)")) return 1;
@@ -8914,9 +8934,9 @@ extern "C" int fastembedr_massive_umap_multigpu_finish_epoch(
       "ncclGroupEnd(UMAP reduce)");
     if (failed) return 1;
   }
-  if (boundary(2)) return 1;
+  if (!owned && boundary(2)) return 1;
   const int blocks = (ctx->block_rows - 1) / 256 + 1;
-  for (std::size_t rank = 0; rank < ctx->devices.size(); ++rank) {
+  for (std::size_t rank = 0; !owned && rank < ctx->devices.size(); ++rank) {
     if (check_cuda(cudaSetDevice(ctx->devices[rank]),
           "cudaSetDevice(UMAP owner update)")) return 1;
     auto* layout = ctx->workers[rank]->layout + rank * count;
@@ -8934,19 +8954,25 @@ extern "C" int fastembedr_massive_umap_multigpu_finish_epoch(
   }
   if (boundary(3)) return 1;
   if (distributed) {
+    ctx->collectives_pending = true;
     if (massive_umap_nccl_check(ncclGroupStart(),
           "ncclGroupStart(UMAP gather)")) return 1;
     int failed = 0;
     for (std::size_t rank = 0; rank < ctx->devices.size(); ++rank) {
+      auto* layout = ctx->workers[rank]->layout;
+      auto* source = owned ? ctx->owner_next[rank] : layout + rank * count;
       failed |= massive_umap_nccl_check(
-        ncclAllGather(ctx->workers[rank]->layout + rank * count,
-          ctx->workers[rank]->layout, count, ncclFloat32,
+        ncclAllGather(source, layout, count, ncclFloat32,
           ctx->comms[rank], ctx->upload_streams[rank]),
         "ncclAllGather(UMAP layout)");
     }
     failed |= massive_umap_nccl_check(ncclGroupEnd(),
       "ncclGroupEnd(UMAP gather)");
     if (failed) return 1;
+  } else if (owned) {
+    // All rows belong to this GPU. Both buffers are owned by the context.
+    // The stream finishes the epoch before the caller reads the layout.
+    std::swap(ctx->workers[0]->layout, ctx->owner_next[0]);
   }
   if (boundary(4)) return 1;
   // A checkpoint or caller may read the complete layout after this return.
@@ -8959,9 +8985,11 @@ extern "C" int fastembedr_massive_umap_multigpu_finish_epoch(
     double collectives = 0.0;
     for (int phase = 0; phase < 4; ++phase) {
       if (!distributed && phase % 2) continue;
+      if (owned && (phase == 1 || phase == 2)) continue;
+      const int end = owned && phase == 0 ? 3 : phase + 1;
       float ms = 0;
       if (check_cuda(cudaEventElapsedTime(&ms, clock.marks[phase],
-            clock.marks[phase + 1]), "UMAP phase time")) return 1;
+            clock.marks[end]), "UMAP phase time")) return 1;
       clock.seconds[phase] += ms * 0.001;
       if (phase % 2) collectives += ms * 0.001;
     }

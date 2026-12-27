@@ -32,7 +32,7 @@ fast_knn_umap <- function(indices,
                             backend = NULL,
                             n_threads = NULL,
                             graph_mode = c("fuzzy", "binary"),
-                            devices = NULL) {
+                            devices = NULL, neighbor_corrections = NULL) {
     fast_knn_umap_core(
         indices,
         distances,
@@ -42,7 +42,7 @@ fast_knn_umap <- function(indices,
         backend = backend,
         n_threads = n_threads,
         graph_mode = graph_mode,
-        devices = devices
+        devices = devices, neighbor_corrections = neighbor_corrections
     )
 }
 
@@ -71,7 +71,8 @@ dispatch_gpu_umap_core <- function(indices, distances, settings) {
 }
 
 dispatch_host_umap_core <- function(indices, distances, settings) {
-    knn <- coerce_knn_input(indices, distances)
+    knn <- coerce_knn_input(indices, distances,
+        n_threads = settings$n_threads)
     cfg <- configure_host_knn_umap(
         knn$indices, knn$distances, knn, settings$backend,
         settings$n_threads, settings$n_epochs,
@@ -97,11 +98,14 @@ fast_knn_umap_core <- function(
     indices, distances = NULL, n_components = 2L,
     seed = 42L, verbose = FALSE, backend = NULL,
     n_threads = NULL, n_epochs = NULL, config_override = NULL,
-    graph_mode = c("fuzzy", "binary"), devices = NULL
+    graph_mode = c("fuzzy", "binary"), devices = NULL,
+    neighbor_corrections = NULL
 ) {
     if (!is.null(devices)) return(run_resident_umap_multigpu(
         indices, distances, n_components, seed, backend, n_threads,
-        n_epochs, graph_mode, devices))
+        n_epochs, graph_mode, devices, neighbor_corrections))
+    if (!is.null(neighbor_corrections)) stop(
+        "Deferred UMAP repairs require explicit CUDA devices.", call. = FALSE)
     if (resolve_embedding_backend(backend) == "cuda" &&
             (umap_cuda_wide_needed(indices, distances) ||
             isTRUE(getOption("fastEmbedR.cuda_wide_csr_build")) &&
@@ -125,9 +129,7 @@ fast_knn_umap_core <- function(
         n_threads,
         n_epochs
     )
-    if (isTRUE(prepared$handled)) {
-        return(prepared$layout)
-    }
+    if (isTRUE(prepared$handled)) return(prepared$layout)
 
     settings <- list(
         backend = resolve_embedding_backend(backend),
@@ -253,7 +255,7 @@ fit_resident_umap <- function(prepared, cfg, n_components, seed, devices) {
 
 run_resident_umap_multigpu <- function(indices, distances,
         n_components, seed, backend, n_threads, n_epochs,
-        graph_mode, devices) {
+        graph_mode, devices, neighbor_corrections = NULL) {
     backend <- resolve_embedding_backend(backend)
     if (backend != "cuda" || !isTRUE(
             massive_nccl_available_cpp())) stop(
@@ -266,7 +268,15 @@ run_resident_umap_multigpu <- function(indices, distances,
     if (resident_umap_build_cuda(indices, n_components, graph_mode,
             distances, devices)) {
         return(fit_cuda_umap_from_neighbors(indices, distances, seed,
-            n_threads, n_epochs, devices))
+            n_threads, n_epochs, devices,
+            neighbor_corrections = neighbor_corrections))
+    }
+    # The host CSR builder needs the repaired matrix if device staging
+    # was declined by the resident memory planner.
+    if (!is.null(neighbor_corrections)) {
+        indices <- embedding_neighbor_repair_matrix(indices,
+            neighbor_corrections, ncol(indices$indices),
+            massive_memory_bytes("available"))
     }
     from_gpu <- fastembedr_is_gpu_knn(indices)
     prepared <- resident_umap_prepared(indices, distances,
@@ -290,12 +300,15 @@ run_resident_umap_multigpu <- function(indices, distances,
 umap_device_phases <- function(out, devices) {
     phases <- out$device_phase_seconds
     if (is.null(phases)) return(NULL)
-    dimnames(phases) <- list(c("edges_and_staging", "reduce_scatter",
+    edges <- if (length(out$owner_update)) "owner_edges_and_update" else
+        "edges_and_staging"
+    dimnames(phases) <- list(c(edges, "reduce_scatter",
         "owner_update", "all_gather"), as.character(devices))
     phases
 }
 
 record_resident_umap_fit <- function(cfg, out, devices, from_gpu) {
+    if (length(out$owner_update)) cfg$owner_update <- out$owner_update
     cfg$device_phase_seconds <- umap_device_phases(out, devices)
     cfg$sgd_loop <- "coordinated_fixed_point_deltas"
     cfg$optimization_elapsed_sec <- out$optimization_elapsed_sec
@@ -524,7 +537,8 @@ apply_prepared_umap_policy <- function(cfg, policy) {
     cfg
 }
 
-prepared_umap_metadata <- function(cfg, knn, graph_mode) {
+prepared_umap_metadata <- function(cfg, knn, graph_mode,
+        neighbor_corrections = NULL) {
     cfg$input_had_self <- isTRUE(knn$has_self)
     cfg$knn_col_start <- as.integer(knn$col_start)
     cfg$knn_n_neighbors <- as.integer(knn$n_neighbors)
@@ -536,7 +550,8 @@ prepared_umap_metadata <- function(cfg, knn, graph_mode) {
         cfg,
         knn$indices,
         col_start = knn$col_start,
-        n_neighbors = knn$n_neighbors
+        n_neighbors = knn$n_neighbors,
+        neighbor_corrections = neighbor_corrections
     )
 }
 
@@ -567,7 +582,8 @@ build_prepared_umap_graph <- function(knn, cfg, graph_mode,
     list(graph = graph, config = cfg)
 }
 
-prepare_umap_configuration <- function(knn, backend, n.cores, graph_mode) {
+prepare_umap_configuration <- function(knn, backend, n.cores, graph_mode,
+        neighbor_corrections = NULL) {
     cfg <- fast_knn_umap_config(
         n = nrow(knn$indices),
         k = knn$n_neighbors,
@@ -579,23 +595,28 @@ prepare_umap_configuration <- function(knn, backend, n.cores, graph_mode) {
     )
     cfg <- apply_prepared_umap_policy(cfg, policy)
     cfg <- apply_umap_thread_override(cfg, n.cores)
-    prepared_umap_metadata(cfg, knn, graph_mode)
+    prepared_umap_metadata(cfg, knn, graph_mode, neighbor_corrections)
 }
 
 fit_cuda_umap_from_neighbors <- function(indices, distances, seed,
-        n_threads, n_epochs, devices, initial = NULL) {
-    knn <- coerce_knn_input(indices, distances)
+        n_threads, n_epochs, devices, initial = NULL,
+        neighbor_corrections = NULL) {
+    knn <- coerce_knn_input(indices, distances,
+        n_threads = n_threads)
     if (!is_float32_matrix(knn$distances)) stop(
         "CUDA wide fuzzy graph construction requires float32 KNN.",
         call. = FALSE)
     devices <- massive_validate_devices(devices, "cuda", nrow(knn$indices))
-    cfg <- prepare_umap_configuration(knn, "cuda", n_threads, "fuzzy")
+    cfg <- prepare_umap_configuration(knn, "cuda", n_threads, "fuzzy",
+        neighbor_corrections)
     cfg <- configure_prepared_umap(list(config = cfg), "cuda", 2L,
         n_threads, n_epochs)
-    fit_resident_cuda_neighbors(knn, cfg, seed, devices, initial)
+    fit_resident_cuda_neighbors(knn, cfg, seed, devices, initial,
+        neighbor_corrections)
 }
 
-fit_resident_cuda_neighbors <- function(knn, cfg, seed, devices, initial) {
+fit_resident_cuda_neighbors <- function(knn, cfg, seed, devices, initial,
+        neighbor_corrections = NULL) {
     host_limit <- 0.9 * massive_auto_memory_limit(fastembedr_memory_option())
     supplied <- !is.null(initial)
     if (supplied) {
@@ -613,8 +634,12 @@ fit_resident_cuda_neighbors <- function(knn, cfg, seed, devices, initial) {
         device_limit = fastembedr_device_memory_limit(
             fastembedr_memory_option()),
         knn_col_start = knn$col_start, knn_width = knn$n_neighbors,
-        host_limit = host_limit)
+        host_limit = host_limit, neighbor_corrections = neighbor_corrections)
     cfg$graph_build <- out$graph_build
+    if (!is.null(neighbor_corrections) &&
+        !identical(cfg$graph_build$repair_upload_rows,
+            length(neighbor_corrections$rows))) stop(
+        "CUDA UMAP did not apply all neighbor repairs.", call. = FALSE)
     cfg$graph_prep_backend <- cfg$graph_storage <-
         switch(out$graph_build$routing,
             cuda_local = "cuda_fuzzy_csr_device_local",
@@ -644,7 +669,8 @@ prepare_umap_knn <- function(indices,
                                 .allow_wide = FALSE) {
     backend <- resolve_embedding_backend(backend)
     graph_mode <- match.arg(graph_mode)
-    knn <- coerce_knn_input(indices, distances)
+    knn <- coerce_knn_input(indices, distances,
+        n_threads = n.cores)
     cfg <- prepare_umap_configuration(knn, backend, n.cores, graph_mode)
     built <- build_prepared_umap_graph(knn, cfg, graph_mode,
         allow_wide = .allow_wide)
@@ -1694,14 +1720,16 @@ fast_knn_umap_prune_min_degree <- function(k) {
 }
 
 compute_umap_connectivity <- function(
-    indices, col_start, n_neighbors, n_threads = 1L
+    indices, col_start, n_neighbors, n_threads = 1L,
+    neighbor_corrections = NULL
 ) {
     tryCatch(
         knn_connectivity_range_cpp(
             indices, as.integer(col_start), as.integer(n_neighbors),
-            as.integer(n_threads)
+            as.integer(n_threads), neighbor_corrections
         ),
         error = function(e) {
+            if (!is.null(neighbor_corrections)) stop(e)
             structure(
                 list(),
                 error = conditionMessage(e)
@@ -1758,7 +1786,7 @@ select_umap_spectral_iterations <- function(cfg, n, k) {
 
 apply_umap_connectivity_spectral_rule <- function(
     cfg, indices, col_start = 0L,
-    n_neighbors = ncol(indices) - col_start
+    n_neighbors = ncol(indices) - col_start, neighbor_corrections = NULL
 ) {
     n <- nrow(indices)
     if (n < 10000L) {
@@ -1766,7 +1794,8 @@ apply_umap_connectivity_spectral_rule <- function(
         return(cfg)
     }
     stats <- compute_umap_connectivity(
-        indices, col_start, n_neighbors, cfg$n_threads %||% 1L
+        indices, col_start, n_neighbors, cfg$n_threads %||% 1L,
+        neighbor_corrections
     )
     cfg <- record_umap_connectivity(cfg, stats)
     if (!isTRUE(cfg$spectral_connectivity_checked)) {
