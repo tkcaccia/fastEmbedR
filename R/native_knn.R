@@ -177,9 +177,9 @@ fastembedr_knn_selection <- function(backend, n, p, k, metric,
         request$cuda_file_limits <- memory_limit_bytes
     if (backend == "cuda" && (allow_cuda_profile || file_backed))
         request$host_available_bytes <- massive_available_ram_bytes()
-    if (cuda_multi && allow_cuda_profile && cuda_method == "auto" &&
-        metric == "euclidean" && !is.na(request$n_reference) &&
-        request$n_reference >= 500000L && faissR::cuvs_available()) {
+    if (backend == "cuda" && length(cuda_devices) && allow_cuda_profile &&
+        cuda_method == "auto" && metric == "euclidean" &&
+        isTRUE(request$n_reference >= 500000L) && faissR::cuvs_available()) {
         request$cuda_device_count <- length(cuda_devices)
         request$cuda_free_bytes <- massive_auto_cuda_free(cuda_devices, n)
     }
@@ -218,7 +218,7 @@ fastembedr_embedding_nn_policy <- function(embedding_backend, n = NULL,
         allow_cuda_profile = FALSE, cuda_devices = NULL) {
     fastembedr_resident_knn_policy(fastembedr_knn_selection(
         embedding_backend, n, p, k, metric, target_recall,
-        allow_cuda_profile = allow_cuda_profile || length(cuda_devices) > 1L,
+        allow_cuda_profile = allow_cuda_profile || length(cuda_devices) > 0L,
         cuda_devices = cuda_devices))
 }
 
@@ -435,10 +435,11 @@ run_precompute_knn <- function(x, k, metric, policy, n_threads,
 #' shard on each GPU in the first half, then copies those shards to
 #' the second half. Each group searches a disjoint set of queries and
 #' merges its own candidates under the shared CPU worker limit.
-#' On four GPUs, automatic placement can also split each shard's queries
-#' between two copies. Each GPU reranks local NN-descent candidates and
-#' searches the other shard. This requires a compatible faissR build and
-#' eligible rank-30 settings at the 0.99 recall tier. In this case,
+#' On four or eight GPUs, automatic placement can split the queries for
+#' each of two shards across two or four copies, respectively. Each GPU
+#' reranks local NN-descent candidates and searches the other shard.
+#' This requires a compatible faissR build and eligible rank-30 settings
+#' at the 0.99 recall tier. In this case,
 #' `distribution_plan$owner_query_layout` is `"paired_ranges_v1"` and
 #' `search_timing` records `device_owner_first` and `device_remote_first`.
 #' Different partitions can give different approximate neighbors. Inspect
@@ -960,9 +961,14 @@ run_faissr_cuda_cagra <- function(data, k, method, metric, output,
         return(run_faissr_cuda_multi_cagra(data, k, method, output,
             target_recall, devices, cagra_profile, n_threads))
     }
-    if (!is.null(devices) && !identical(as.integer(devices), 0L)) {
-        stop("A single-device CAGRA request requires CUDA device 0.",
-            call. = FALSE)
+    if (!is.null(devices)) {
+        cagra_profile <- cagra_profile %||%
+            getOption("faissR.cuvs_cagra_profile")
+        if (is.null(cagra_profile) && !identical(as.integer(devices), 0L))
+            stop("Unprofiled CAGRA requires CUDA device 0.", call. = FALSE)
+        previous <- massive_cuda_memory_cpp()$device
+        on.exit(massive_cuda_select_cpp(previous), add = TRUE)
+        massive_cuda_select_cpp(devices[[1L]])
     }
     runner <- get0("cuvs_cagra_wide_self", envir = asNamespace("faissR"),
         inherits = FALSE)
@@ -973,13 +979,18 @@ run_faissr_cuda_cagra <- function(data, k, method, metric, output,
     args <- list(data = data, k = k, target_recall = target_recall,
         output = output, width4 = identical(method, "cagra_width4"))
     if (!is.null(cagra_profile)) args$profile <- cagra_profile
-    do.call(runner, args)
+    out <- do.call(runner, args)
+    if (!is.null(devices) && !is.null(cagra_profile) &&
+        !identical(out[["device_ids"]], as.integer(devices)))
+        stop("faissR did not confirm the selected CAGRA device.",
+            call. = FALSE)
+    out
 }
 
 valid_cagra_pair_ranges <- function(out, n) {
     plan <- out$distribution_plan
     g <- length(out$devices)
-    if (g != 4L || anyDuplicated(out$devices) ||
+    if (!g %in% c(4L, 8L) || anyDuplicated(out$devices) ||
         !isTRUE(out$replica_groups == g / 2L) ||
         !isTRUE(plan$query_groups == g / 2L) ||
         !isTRUE(plan$reference_shards == 2L) ||
@@ -1075,7 +1086,7 @@ cagra_distribution_request <- function(faiss, profile, devices = NULL) {
         min(massive_auto_memory_limit(budget),
             profile$memory_limit_bytes %||% Inf))
     if (is.finite(cap)) request$device_limit_bytes <- cap
-    if (length(devices) == 4L && planner && mode == "auto")
+    if (length(devices) %in% c(4L, 8L) && planner && mode == "auto")
         request$paired_layout_v <- 1L
     request
 }

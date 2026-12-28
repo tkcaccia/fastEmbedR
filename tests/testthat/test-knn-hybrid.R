@@ -47,6 +47,7 @@ test_that("automatic CAGRA planning respects both budgets", {
     expect_identical(request(), list(distribution = "auto",
         memory_limit_bytes = 4 * 2^30, device_limit_bytes = 3 * 2^30))
     expect_identical(request(devices = 0:3)$paired_layout_v, 1L)
+    expect_identical(request(devices = 0:7)$paired_layout_v, 1L)
     expect_equal(request(list(memory_limit_bytes = 8))$memory_limit_bytes, 8)
     options(memory_limit = "available")
     expect_equal(request()$memory_limit_bytes, 6 * 2^30)
@@ -54,6 +55,7 @@ test_that("automatic CAGRA planning respects both budgets", {
     options(faissR.cuvs_cagra_distribution = "hybrid")
     expect_identical(request()$distribution, "hybrid")
     expect_null(request(devices = 0:3)$paired_layout_v)
+    expect_null(request(devices = 0:7)$paired_layout_v)
     ns$cuvs_cagra_distribution_version <- NULL
     expect_error(request(), "planner-enabled")
     options(faissR.cuvs_cagra_distribution = NULL)
@@ -82,7 +84,7 @@ test_that("CAGRA forwards recall even when NN-descent presets coincide", {
     local_mocked_bindings(
         faissr_cuvs_multi_cagra_cpp = function(request) {
             expect_identical(request$target_recall, target)
-            if (length(request$devices) == 4L) {
+            if (length(request$devices) %in% c(4L, 8L)) {
                 expect_identical(request$paired_layout_v, 1L)
             } else {
                 expect_null(request$paired_layout_v)
@@ -128,7 +130,7 @@ test_that("mirrored owner searches prove disjoint coverage on both sides", {
                 device_owner_first = first,
                 device_remote_first = first[revside],
                 device_query_rows = cut + cut[revside]))
-        if (ndev != 4L) {
+        if (!ndev %in% c(4L, 8L)) {
             expect_false(validate(fit))
             next
         }
