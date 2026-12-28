@@ -1,5 +1,10 @@
 # fastEmbedR 0.2
 
+* The CPU t-SNE diagnostic now computes KL divergence in double precision
+  and no longer adds a fixed offset to small probabilities. This corrects
+  underestimated costs for distant neighbors. Fixed-length fits use the
+  same gradients and updates as before.
+
 * CPU t-SNE now applies the same floating-point rounding rule to cached,
   resident and streamed attractive forces. This keeps coordinates consistent
   when resuming a checkpoint with a different graph storage layout.

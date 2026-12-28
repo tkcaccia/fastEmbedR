@@ -1297,8 +1297,34 @@ double evaluate_kl_f(const SparseProbabilitiesF& p,
                      const int dims,
                      const int n_threads,
                      std::vector<double>* row_costs = nullptr) {
-  const double sum_q = static_cast<double>(compute_sum_q_f(y, n, dims, n_threads));
+  // Promote before subtraction and squaring, even for float32 layouts.
+  const auto distance_sq = [&](int i, int j) {
+    const std::size_t a = static_cast<std::size_t>(i) * dims;
+    const std::size_t b = static_cast<std::size_t>(j) * dims;
+    double d2 = 0.0;
+    for (int d = 0; d < dims; ++d) {
+      const double delta = static_cast<double>(y[a + d]) - y[b + d];
+      d2 += delta * delta;
+    }
+    return d2;
+  };
   const int threads = resolve_threads(n_threads, n);
+  const int workers = resolve_pairwise_threads(threads, n);
+  std::vector<double> sums(workers, 0.0);
+  parallel_for(workers, workers, [&](int, int, int t) {
+    double local = 0.0;
+    for (std::int64_t i = t; i < n - 1; i += workers) {
+      for (int j = i + 1; j < n; ++j) {
+        local += 2.0 / (1.0 + distance_sq(i, j));
+      }
+    }
+    sums[t] = local;
+  });
+  const double sum_q = std::accumulate(sums.begin(), sums.end(), 0.0);
+  if (!std::isfinite(sum_q) || sum_q <= 0.0) {
+    Rcpp::stop("Invalid t-SNE KL normalization.");
+  }
+  const double log_sum_q = std::log(sum_q);
   std::vector<double> partial(static_cast<std::size_t>(threads), 0.0);
   if (row_costs != nullptr) row_costs->assign(static_cast<std::size_t>(n), 0.0);
   parallel_for(n, threads, [&](const int begin, const int end, const int thread_id) {
@@ -1309,9 +1335,10 @@ double evaluate_kl_f(const SparseProbabilitiesF& p,
       const auto row_end = p.row_ptr[static_cast<std::size_t>(i + 1)];
       for (auto pos = row_begin; pos < row_end; ++pos) {
         const int j = p.col[static_cast<std::size_t>(pos)];
-        const double p_ij = static_cast<double>(p.val[static_cast<std::size_t>(pos)]);
-        const double q_ij = (1.0 / (1.0 + static_cast<double>(squared_distance_f(y, i, j, dims)))) / sum_q;
-        row_total += p_ij * std::log((p_ij + 1e-9) / (q_ij + 1e-9));
+        const double p_ij = p.val[static_cast<std::size_t>(pos)];
+        if (p_ij == 0.0) continue;
+        row_total += p_ij * (std::log(p_ij) + log_sum_q +
+                             std::log1p(distance_sq(i, j)));
       }
       if (row_costs != nullptr) (*row_costs)[static_cast<std::size_t>(i)] = row_total;
       local += row_total;

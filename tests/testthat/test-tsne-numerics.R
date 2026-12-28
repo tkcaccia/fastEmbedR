@@ -33,6 +33,33 @@ test_that(paste(
     expect_equal(diagnostic$kl, reference$kl, tolerance = 5e-6)
 })
 
+test_that("t-SNE KL preserves small normalized pair probabilities", {
+    # Two pairs of coincident points, linked only across the gap.
+    indices <- matrix(c(3L, 4L, 1L, 2L))
+    for (gap in c(240, 2^70)) {
+        layout <- matrix(c(0, 0, gap, gap))
+        kl <- fastEmbedR:::opentsne_kl_diagnostic_cpp(
+            indices, matrix(1, 4L), layout, 1, 2L
+        )
+        # p = 1/4, q = w / (4 + 8w), w = 1 / (1 + gap^2).
+        expect_equal(kl, log(3 + gap^2), tolerance = 1e-12)
+    }
+})
+
+test_that("t-SNE KL skips zero affinities and checks normalization", {
+    # The longer input distances give exactly zero mass at perplexity 1.
+    indices <- cbind(c(2L, 1L, 4L, 3L), c(3L, 4L, 1L, 2L))
+    distances <- matrix(rep(c(1, 100), each = 4L), 4L)
+    layout <- cbind(c(0, 0, 3, 3), c(0, 1, 0, 1))
+    kl <- function(y) {
+        fastEmbedR:::opentsne_kl_diagnostic_cpp(indices, distances, y, 1, 1L)
+    }
+    # The three pair weights per row are 1/2, 1/10 and 1/11.
+    expect_equal(kl(layout), log(1 + 2 / 10 + 2 / 11), tolerance = 1e-12)
+    layout[1, 1] <- NaN
+    expect_error(kl(layout), "KL normalization")
+})
+
 test_that("the exact objective gradient passes a finite-difference check", {
     set.seed(702)
     x <- matrix(rnorm(18L * 5L), 18L, 5L)
