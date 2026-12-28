@@ -11018,6 +11018,16 @@ extern "C" int fastembedr_massive_tsne_multigpu_download(
 }
 #endif
 
+// Device PCA reduces five moments per block. The optimizer reuses this
+// storage for four layout statistics or two sums per point block.
+constexpr std::size_t tsne_partial_items(int layout, int points, bool pca) {
+  return std::max(layout * (pca ? 5 : 4), points * 2);
+}
+static_assert(tsne_partial_items(1024, 1024, true) == 5120 &&
+              tsne_partial_items(1024, 1024, false) == 4096 &&
+              tsne_partial_items(1024, 2561, true) == 5122,
+              "Shared t-SNE scratch must fit both reductions");
+
 template <typename DistanceT>
 int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
                                                        const DistanceT* distances,
@@ -11105,9 +11115,11 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
     (input_items + threads - 1u) / threads);
   const int fft_blocks = (fft_total + threads - 1) / threads;
   const int layout_stat_blocks = std::min(1024, std::max(1, point_blocks));
-  const std::size_t partial_items = static_cast<std::size_t>(
-    std::max(layout_stat_blocks * 4, std::max(point_blocks * 2, point_blocks))
-  );
+  const bool use_device_pca_init =
+    !has_init && (pca_init_double != nullptr || pca_init_float != nullptr ||
+                  pca_init_device_row_major != nullptr);
+  const std::size_t partial_items = tsne_partial_items(
+    layout_stat_blocks, point_blocks, use_device_pca_init);
   const std::size_t complex_items = static_cast<std::size_t>(fft_total);
   const std::size_t required_bytes =
     (uniform ? 0u : input_items * sizeof(float)) +
@@ -11152,9 +11164,6 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
   plan_inverse = fft_cache.inverse();
   const std::size_t cufft_work_bytes = fft_cache.work_bytes();
 
-  const bool use_device_pca_init =
-    !has_init && (pca_init_double != nullptr || pca_init_float != nullptr ||
-                  pca_init_device_row_major != nullptr);
   const std::size_t pca_score_bytes = use_device_pca_init ?
     static_cast<std::size_t>(n) * static_cast<std::size_t>(n_components) * sizeof(float) :
     0u;
@@ -11272,8 +11281,7 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
       cleanup();
       return 1;
     }
-  } else if (pca_init_double != nullptr || pca_init_float != nullptr ||
-             pca_init_device_row_major != nullptr) {
+  } else if (use_device_pca_init) {
     float* d_scores = workspace.alloc<float>(
       static_cast<std::size_t>(n) * static_cast<std::size_t>(n_components),
       "opentsne cuda pca scores"
