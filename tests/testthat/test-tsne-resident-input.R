@@ -187,3 +187,30 @@ test_that("multi-GPU t-SNE scans a supplied float graph only once", {
         }
     }
 })
+
+test_that("saved float t-SNE graphs respect worker limits on the first scan", {
+    skip_if_not_installed("float")
+    old <- options(n.cores = 2L)
+    on.exit(options(old), add = TRUE)
+    observed <- integer()
+    scan <- fastEmbedR:::strip_self_neighbors_float_cpp
+    observe <- function(indices, distances, n_threads = 1L) {
+        observed <<- c(observed, n_threads)
+        scan(indices, distances, n_threads)
+    }
+    local_mocked_bindings(strip_self_neighbors_float_cpp = observe,
+        .package = "fastEmbedR")
+    n <- 64L
+    ids <- outer(seq_len(n) - 1L, 1:6, function(i, j) (i + j) %% n + 1L)
+    nn <- list(indices = ids, distances = float::fl(matrix(1, n, 6L)))
+    fit <- function(fun, data, ...) {
+        fun(data, perplexity = 6, backend = "cpu", n_iter = 2L,
+            early_exaggeration_iter = 1L, auto_config = FALSE, ...)
+    }
+    invisible(fit(tsne, nn, n.cores = 1L))
+    invisible(fit(tsne_knn, nn))
+    invisible(fit(tsne_knn, nn, n.cores = 1L))
+    prep <- prepare_tsne_knn(nn, perplexity = 6)
+    invisible(fit(tsne_knn, prep))
+    expect_identical(observed, c(1L, 2L, 1L, 2L))
+})

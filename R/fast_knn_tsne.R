@@ -108,7 +108,7 @@ run_gpu_tsne_knn <- function(indices, init_data, settings, extra) {
         host <- fastembedr_gpu_knn_to_host(indices)
         resolved <- resolve_host_tsne_knn(host, NULL,
             settings$n_neighbors, settings$perplexity, settings$backend,
-            settings$devices, settings$n_components)
+            settings$devices, settings$n_components, settings$n_threads)
         return(run_host_tsne_knn(resolved, init_data, settings, extra))
     }
     info <- fastembedr_gpu_knn_info(indices)
@@ -144,7 +144,7 @@ run_gpu_tsne_knn <- function(indices, init_data, settings, extra) {
 
 resolve_host_tsne_knn <- function(
     indices, distances, n_neighbors, perplexity, backend, devices = NULL,
-    n_components = NULL
+    n_components = NULL, n_threads = NULL
 ) {
     if (inherits(indices, "fastEmbedR_tsne_prepared")) {
         if (!is.null(distances)) {
@@ -165,7 +165,7 @@ resolve_host_tsne_knn <- function(
             n_neighbors = n_neighbors %||% indices$n_neighbors
         ))
     }
-    raw <- coerce_knn_input(indices, distances)
+    raw <- coerce_knn_input(indices, distances, n_threads = n_threads)
     policy <- opentsne_neighbor_policy(
         nrow(raw$indices), perplexity, raw$n_neighbors
     )
@@ -264,7 +264,7 @@ tsne_knn <- function(
         ))
     }
     resolved <- resolve_host_tsne_knn(indices, distances, n_neighbors,
-        perplexity, backend, devices, settings$n_components)
+        perplexity, backend, devices, settings$n_components, settings$n_threads)
     run_host_tsne_knn(resolved, init_data, settings, extra)
 }
 
@@ -373,7 +373,7 @@ prepare_tsne_knn_input_run <- function(data, nn, settings) {
             call. = FALSE
         )
     }
-    full <- coerce_knn_input(data, NULL)
+    full <- coerce_knn_input(data, n_threads = settings$n_threads)
     policy <- opentsne_neighbor_policy(nrow(full$indices), settings$perplexity,
         full$n_neighbors, settings$affinity_k)
     knn <- select_opentsne_knn(

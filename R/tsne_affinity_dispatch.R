@@ -233,7 +233,7 @@ prepare_tsne_knn <- function(indices,
                                 distances = NULL,
                                 n_neighbors = NULL,
                                 perplexity = NULL) {
-    knn0 <- coerce_knn_input(indices, distances)
+    knn0 <- coerce_knn_input(indices, distances, n_threads = NULL)
     policy <- opentsne_neighbor_policy(
         nrow(knn0$indices),
         perplexity = perplexity,
