@@ -54,27 +54,32 @@ tsne_check_resident_affinity_capacity <- function(rows, width,
         available = massive_available_ram_bytes(), backend = NULL,
         distance_bytes = 8L, devices = NULL, n_components = NULL) {
     edges <- as.double(rows) * width
-    # CPU reads distances directly and stores 12 bytes per sortable edge.
-    # Include two possible KNN inputs and two 8-byte output edges per pair.
-    bytes_per_edge <- if (identical(backend, "cpu")) {
-        2 * (4 + distance_bytes) + 12 + 16
-    } else if (identical(backend, "cuda") && (length(devices) <= 1L ||
-        (identical(n_components, 2L) && width <= 256L))) {
-        # A 2D shard reads host columns directly and builds weights on GPU.
-        # Retain the larger budget for 3D, unknown or reshaped host inputs.
-        2 * (4 + distance_bytes)
-    } else 80
-    estimate <- 256 * 1024^2 + bytes_per_edge * edges + 128 * rows
-    limit <- massive_memory_bytes(memory_limit)
+    # A full-width 2D CUDA fit borrows the host arrays. Charge them
+    # once to a user cap, never a second time against remaining RAM.
+    cuda <- identical(backend, "cuda")
+    direct <- cuda && identical(n_components, 2L) && width <= 256L
+    graph <- (4 + distance_bytes) * edges
+    extra <- 256 * 1024^2 + 128 * rows + if (direct) {
+        0
+    } else if (identical(backend, "cpu")) {
+        # Two KNN inputs, sortable edges and two output edges per pair.
+        2 * graph + (12 + 16) * edges
+    } else if (cuda && length(devices) <= 1L) {
+        2 * graph
+    } else 80 * edges
+    estimate <- extra + if (direct) graph else 0
+    budget <- fastembedr_memory_component(memory_limit, "ram")
+    limit <- if (identical(budget, "available")) Inf else
+        massive_memory_bytes(budget)
     if (!is.finite(edges) || edges < 1 ||
         !is.finite(available) || available <= 0 ||
-        !is.finite(estimate) ||
-        estimate > 0.7 * min(limit, available)) stop(
+        !is.finite(estimate) || extra > 0.7 * available ||
+        estimate > 0.7 * limit) stop(
         "Resident t-SNE affinities exceed the RAM budget; use a ",
         "bounded file-backed fit or increase memory_limit when RAM ",
         "permits.", call. = FALSE)
     invisible(list(max_directed_edges = 2 * edges,
-        peak_ram_estimate_bytes = estimate))
+        peak_ram_estimate_bytes = estimate, extra_ram_bytes = extra))
 }
 
 prepare_opentsne_materialized_run <- function(request) {
