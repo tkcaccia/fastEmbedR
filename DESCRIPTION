@@ -47,7 +47,7 @@ Suggests:
 LinkingTo:
     faissR (>= 0.1.3),
     Rcpp (>= 1.0.13)
-Remotes: tkcaccia/faissR@6a486d83037a9ddb3d3c634fdd5a491dd29b17e6
+Remotes: tkcaccia/faissR@3fe44d4bf67235738b8a14fa15b15b71beb83705
 SystemRequirements: C++17, optional acceleration uses Apple Metal
     (Apple Silicon, macOS 14 or later, Xcode 15 or later) or the NVIDIA
     CUDA Toolkit. Multi-GPU CUDA requires NCCL. Optional CUDA features

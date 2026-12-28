@@ -2,10 +2,12 @@ normalize_nn_threads <- function(n_threads) {
     resolve_n_cores(n_threads)
 }
 
-fastembedr_cuda_knn_available <- function() {
+# faissR also implements exact search in native CUDA. GPU Faiss is
+# required for its persistent index and IVF paths.
+fastembedr_cuda_knn_available <- function(require_faiss = TRUE) {
     requireNamespace("faissR", quietly = TRUE) &&
         isTRUE(faissR::cuda_available()) &&
-        isTRUE(faissR::faiss_gpu_available())
+        (!require_faiss || isTRUE(faissR::faiss_gpu_available()))
 }
 
 fastembedr_has_gpu_knn_shape <- function(x) {
@@ -721,7 +723,7 @@ run_faissr_cuda_resident_knn <- function(data, k, method, metric,
 run_faissr_cuda_resident_exact <- function(data, k, metric,
                                             target_recall,
                                             retain_data = FALSE) {
-    if (!fastembedr_cuda_knn_available()) stop(
+    if (!fastembedr_cuda_knn_available(require_faiss = FALSE)) stop(
         "faissR CUDA KNN is unavailable; no fallback was used.",
         call. = FALSE)
     out <- faissr_cuda_resident_knn_cpp(
@@ -1216,8 +1218,11 @@ run_faissr_cuda_embedding_knn <- function(data, k, method, metric, output,
     }
     if (isTRUE(prefer_resident) && is.null(devices) &&
         method %in% c("exact", "flat")) {
-        return(run_faissr_cuda_resident_knn(
-            data, k, method, metric, target_recall, retain_data))
+        out <- run_faissr_cuda_resident_exact(data, k, metric, target_recall)
+        # CUDA PCA can read the input directly without a Faiss copy.
+        if (!retain_data || out$backend_used != "faiss_gpu_bfknn_l2")
+            return(out)
+        return(faissr_gpu_knn_retain_data_cpp(out, data))
     }
     if (identical(metric, "euclidean")) return(run_faissr_cuda_multi_knn(
         data, k, method, metric, output, target_recall, devices %||% 0L
@@ -1231,18 +1236,15 @@ run_faissr_cuda_embedding_knn <- function(data, k, method, metric, output,
         stop("Unsupported faissR CUDA embedding KNN method.",
             call. = FALSE)
     }
-    if (!requireNamespace("faissR", quietly = TRUE) ||
-        !isTRUE(faissR::faiss_gpu_available())) {
-        stop("The faissR FAISS GPU backend is unavailable.", call. = FALSE)
-    }
+    if (!fastembedr_cuda_knn_available()) stop(
+        "The faissR FAISS GPU backend is unavailable.", call. = FALSE)
     out <- faissR::nn(
         data, k = k, exclude_self = TRUE, backend = "cuda",
         method = method, metric = metric, tuning = "auto",
         target_recall = target_recall, output = output
     )
     expected <- if (identical(method, "flat")) {
-        paste0("faiss_gpu_flat_",
-            if (identical(metric, "euclidean")) "l2" else metric)
+        paste0("faiss_gpu_flat_", metric)
     } else "faiss_gpu_ivf_flat"
     actual <- out$backend_used %||% attr(out, "backend_used")
     if (!identical(actual, expected) ||
@@ -1753,9 +1755,8 @@ fastembedr_check_cuda_query_knn <- function(out, n_query, k, method,
 
 run_faissr_cuda_query_knn <- function(data, query, k, method, metric,
                                         output, target_recall, keep_gpu) {
-    if (!requireNamespace("faissR", quietly = TRUE) ||
-        !isTRUE(faissR::faiss_gpu_available())) {
-        stop("The faissR FAISS GPU backend is unavailable.",
+    if (!fastembedr_cuda_knn_available(require_faiss = !keep_gpu)) {
+        stop("The faissR CUDA query backend is unavailable.",
             call. = FALSE)
     }
     if (identical(method, "auto")) {
@@ -1777,7 +1778,7 @@ run_faissr_cuda_query_knn <- function(data, query, k, method, metric,
     if (isTRUE(keep_gpu)) {
         out <- do.call(faissR::nn_gpu, args)
         if (!inherits(out, "faissR_gpu_knn") ||
-            !identical(out$result_residency, "cuda") ||
+            !identical(out$result_residency, "cuda") || !isTRUE(out$exact) ||
             !identical(as.integer(out$n_query), as.integer(nrow(query))) ||
             !identical(as.integer(out$k), as.integer(k)) ||
             isTRUE(out$cpu_fallback)) stop(

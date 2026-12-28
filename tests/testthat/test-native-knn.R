@@ -868,8 +868,7 @@ test_that("Metal CAGRA selection covers resident and file-backed self KNN", {
 
 test_that("CUDA resident KNN never silently falls back", {
     expect_type(fastembedr_cuda_knn_available(), "logical")
-    if (!isTRUE(fastembedr_cuda_knn_available()) &&
-        !isTRUE(faissR::faiss_gpu_available())) {
+    if (!fastembedr_cuda_knn_available(require_faiss = FALSE)) {
         expect_error(
             fastembedr_nn_without_self(
                 matrix(rnorm(64), nrow = 16),
