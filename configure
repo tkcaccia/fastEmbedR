@@ -629,6 +629,7 @@ massive_matrix.o: umap_pair_reader.h positioned_graph_file.h parallel_executor.h
 massive_matrix.o embedding_cuda_kernels.o: umap_due_compact.h
 
 embedding_cuda_kernels.o: embedding_cuda_kernels.cpp massive_umap_cuda.h embedding_cuda_umap_3d.cuh \
+  tsne_fft_3d_cuda.cuh \
   spectral_pair_cuda.cuh wide-csr-cuda-build.cuh wide-csr-cuda-diffusion.cuh \
   wide-csr-cuda-tiled.cuh tsne_incoming_rows.cuh tsne_incoming_shards.cuh \
   tsne_owned_grid.cuh tsne_team_order.cuh \

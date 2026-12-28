@@ -19,6 +19,7 @@ struct CudaTsneGrid3d {
   float cutoff;
   float cutoff2;
   float qcut;
+  bool subtract_one;
 };
 
 struct CudaTsneBounds3d {
@@ -29,6 +30,13 @@ struct CudaTsneBounds3d {
 
 static __device__ __forceinline__ float cuda_tsne_smooth_q_3d(
     float d2, const CudaTsneGrid3d& g) {
+  // Avoid taking small derivatives of a nearly constant FFT field.
+  // For x = (d2 - cutoff2) * qcut, the smoothed inner kernel is
+  // (1 + x^3) / (1 + d2). Subtract one without cancellation.
+  if (g.subtract_one) {
+    const float x = fminf(0.0f, (d2 - g.cutoff2) * g.qcut);
+    return (x * x * x - d2) / (1.0f + d2);
+  }
   if (d2 >= g.cutoff2) return 1.0f / (1.0f + d2);
   const float delta = d2 - g.cutoff2;
   return g.qcut * (1.0f - g.qcut * delta +
@@ -124,6 +132,8 @@ __global__ void cuda_tsne_finalize_bounds_3d(
   g.cutoff = (n < 5000 ? 3.0f : 2.0f) * spacing;
   g.cutoff2 = g.cutoff * g.cutoff;
   g.qcut = 1.0f / (1.0f + g.cutoff2);
+  const float extent = grid * spacing;
+  g.subtract_one = g.cutoff2 <= 0.01f && 3.0f * extent * extent <= 1.0f;
   g.bins = static_cast<int>(ceilf(grid * spacing /
                                   g.cutoff));
   for (int axis = 0; axis < 3; ++axis) {
@@ -286,6 +296,8 @@ __global__ void cuda_tsne_gather_fft_3d(
     }
   }
   value -= self_value;
+  // Constant potential has zero slope and one unit per non-self row.
+  if (g.subtract_one) value += static_cast<float>(n - 1);
   float near_slope[3] = {};
   if (g.cutoff2 > 0.01f) {
     int cell[3];
@@ -683,20 +695,20 @@ int cuda_tsne_fft_3d_from_knn(
     int status = 0;
     if (pca_init_device_row_major != nullptr) {
       status = cuda_pca_scores_to_device<float>(
-        nullptr, n, pca_init_p, 3, scores,
+        nullptr, n, pca_init_p, 3, scores, seed,
         &workspace, true, false, nullptr, nullptr,
-        nullptr, nullptr, 0, seed, 16, 2,
+        nullptr, nullptr, 0, 16, 2,
         nullptr, pca_init_device_row_major
       );
     } else if (pca_init_double != nullptr) {
       status = cuda_pca_scores_to_device<double>(
         pca_init_double, n, pca_init_p, 3,
-        scores, &workspace
+        scores, seed, &workspace
       );
     } else {
       status = cuda_pca_scores_to_device<float>(
         pca_init_float, n, pca_init_p, 3,
-        scores, &workspace
+        scores, seed, &workspace
       );
     }
     if (status != 0) return 1;

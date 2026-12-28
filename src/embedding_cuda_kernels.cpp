@@ -3519,6 +3519,7 @@ int cuda_pca_scores_to_device(const HostT* values,
                               int p,
                               int n_components,
                               float* d_scores_out,
+                              unsigned int seed,
                               CudaWorkspace* workspace = nullptr,
                               bool center_input = true,
                               bool scale_input = false,
@@ -3527,7 +3528,6 @@ int cuda_pca_scores_to_device(const HostT* values,
                               float* host_center_out = nullptr,
                               float* host_scale_out = nullptr,
                               int requested_method = 0,
-                              unsigned int seed = 4u,
                               int requested_oversample = 16,
                               int requested_power = 2,
                               int* selected_method_out = nullptr,
@@ -4498,6 +4498,7 @@ int fastembedr_cuda_pca_fit_impl(const HostT* values,
           p,
           n_components,
           d_scores,
+          seed,
           &workspace,
           center != 0,
           scale != 0,
@@ -4506,7 +4507,6 @@ int fastembedr_cuda_pca_fit_impl(const HostT* values,
           center_values,
           scale_values,
           requested_method,
-          seed,
           oversample,
           power,
           selected_method
@@ -11293,17 +11293,19 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
     int pca_status = 0;
     if (pca_init_device_row_major != nullptr) {
       pca_status = cuda_pca_scores_to_device<float>(
-        nullptr, n, pca_init_p, n_components, d_scores, &workspace,
+        nullptr, n, pca_init_p, n_components, d_scores, seed, &workspace,
         true, false, nullptr, nullptr, nullptr, nullptr,
-        0, seed, 16, 2, nullptr, pca_init_device_row_major
+        0, 16, 2, nullptr, pca_init_device_row_major
       );
     } else if (pca_init_double != nullptr) {
       pca_status = cuda_pca_scores_to_device<double>(
-        pca_init_double, n, pca_init_p, n_components, d_scores, &workspace
+        pca_init_double, n, pca_init_p, n_components, d_scores, seed,
+        &workspace
       );
     } else {
       pca_status = cuda_pca_scores_to_device<float>(
-        pca_init_float, n, pca_init_p, n_components, d_scores, &workspace
+        pca_init_float, n, pca_init_p, n_components, d_scores, seed,
+        &workspace
       );
     }
     if (pca_status != 0) {

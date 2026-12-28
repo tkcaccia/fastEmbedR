@@ -377,6 +377,7 @@ test_that("3D Metal one-call fit retains native PCA and FFT", {
 
 test_that("3D CUDA one-call fit retains native PCA and FFT", {
     skip_if_not(embedding_cuda_available_cpp())
+    skip_if_not(isTRUE(faissR::cuda_available()))
     set.seed(426)
     x <- matrix(rnorm(120L * 8L), 120L, 8L)
     fit <- tsne(
@@ -386,8 +387,10 @@ test_that("3D CUDA one-call fit retains native PCA and FFT", {
     )
     expect_identical(dim(fit$layout), c(120L, 3L))
     expect_true(all(is.finite(fit$layout)))
-    expect_identical(fit$parameters$nn_backend,
-        "faiss_gpu_bfknn_l2")
+    provider <- if (faissR::faiss_gpu_available()) {
+        "faiss_gpu_bfknn_l2"
+    } else "cuda_native_exact_gpu"
+    expect_identical(fit$parameters$nn_backend, provider)
     expect_match(fit$parameters$init_backend, "^cuda_")
     expect_identical(fit$parameters$repulsion, "fft_grid_3d_cuda_cufft")
 })
@@ -413,4 +416,36 @@ test_that("3D Metal landmark t-SNE uses native fixed-reference transform", {
     expect_true(all(is.finite(as.matrix(projected$layout))))
     expect_identical(
         projected$parameters$projection_backend, "metal")
+})
+
+test_that("CUDA 3D t-SNE resolves small initial repulsive forces", {
+    skip_if_not(embedding_cuda_available_cpp())
+    n <- 257L
+    k <- 30L
+    i <- seq_len(n) - 1L
+    ids <- outer(i, seq_len(k), "+") %% n + 1L
+    distances <- matrix(rep(seq_len(k), each = n), n) / 32
+    t <- (i + 0.25) * (2 * pi / n)
+    start <- round(cbind(125 + 825 * cos(t), 571 * sin(t) - 91,
+        381 * cos(2 * t + 0.24) + 120 * sin(3 * t))) * 2^-23
+
+    # Ordered-pair reference with mean symmetrization and no self mass.
+    p <- matrix(0, n, n)
+    p[cbind(rep(i + 1L, k), as.vector(ids))] <- 1
+    p <- (p + t(p)) / (2 * n * k)
+    q <- 1 / (1 + as.matrix(stats::dist(start))^2)
+    diag(q) <- 0
+    w <- (p - q / sum(q)) * q
+    gradient <- start * rowSums(w) - w %*% start
+    center <- function(x) sweep(x, 2L, colMeans(x), "-")
+    step <- center(-1.2 * gradient)
+    actual <- tsne_knn(ids, distances, Y_init = start,
+        n_neighbors = k, perplexity = k, n_components = 3L,
+        backend = "cuda", devices = 0L, negative_gradient_method = "fft",
+        early_exaggeration_iter = 0L, n_iter = 1L, learning_rate = 1,
+        exaggeration = 1, auto_config = FALSE, seed = 42L)
+    cfg <- attr(actual, "fastEmbedR_config")
+    expect_identical(cfg$repulsion, "fft_grid_3d_cuda_cufft")
+    residual <- as.matrix(actual) - center(start) - step
+    expect_lt(sqrt(sum(residual^2) / sum(step^2)), 0.01)
 })

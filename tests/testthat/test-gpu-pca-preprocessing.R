@@ -85,12 +85,13 @@ test_that("Metal PCA preprocesses numeric and float32 input on Metal", {
     )
 })
 
-test_that("CUDA t-SNE reuses the resident KNN feature matrix", {
+test_that("CUDA t-SNE reports feature storage for its exact KNN provider", {
     skip_if_not_installed("float")
     if (!isTRUE(fastEmbedR:::embedding_cuda_available_cpp())) {
         skip("CUDA embedding backend is unavailable.")
     }
 
+    skip_if_not(isTRUE(faissR::cuda_available()))
     set.seed(923)
     x <- float::fl(matrix(rnorm(160L * 20L), 160L, 20L))
     plain_knn <- fastEmbedR::precompute_knn(
@@ -104,19 +105,18 @@ test_that("CUDA t-SNE reuses the resident KNN feature matrix", {
 
     expect_identical(plain_knn$data_residency, "unavailable")
     expect_equal(plain_knn$resident_result_bytes, 160 * 8 * 8)
-    expect_identical(
-        fit$parameters$pca_input_residency,
-        "shared_cuda_knn_data"
-    )
-    expect_identical(fit$knn$data_residency, "cuda_device")
-    expect_equal(
-        fit$knn$resident_result_bytes,
-        160 * 8 * 8 + 160 * 20 * 4
-    )
-    expect_identical(
-        fit$knn$data_layout,
-        "row_major_observation_by_feature"
-    )
+    shared <- faissR::faiss_gpu_available()
+    engine <- if (shared) "faiss_gpu_bfknn_l2" else "cuda_native_exact_gpu"
+    expect_identical(fit$parameters$nn_engine, engine)
+    expect_identical(fit$parameters$pca_input_residency,
+        if (shared) "shared_cuda_knn_data" else "host_to_cuda")
+    expect_identical(fit$knn$data_residency,
+        if (shared) "cuda_device" else "unavailable")
+    input_bytes <- if (shared) 160 * 20 * 4 else 0
+    expect_equal(fit$knn$resident_result_bytes, 160 * 8 * 8 + input_bytes)
+    expect_identical(fit$knn$data_layout,
+        if (shared) "row_major_observation_by_feature" else NULL)
+    expect_match(fit$parameters$initialization, "^pca_cuda_.*_device$")
     expect_false(isTRUE(fit$parameters$cpu_fallback))
 
     cosine_fit <- fastEmbedR::tsne(
@@ -129,4 +129,34 @@ test_that("CUDA t-SNE reuses the resident KNN feature matrix", {
         "host_to_cuda"
     )
     expect_identical(cosine_fit$knn$data_residency, "unavailable")
+})
+
+test_that("CUDA t-SNE honors the seed for host-supplied PCA data", {
+    skip_if_not_installed("float")
+    skip_if_not(fastEmbedR:::embedding_cuda_available_cpp())
+    skip_if_not(isTRUE(faissR::cuda_available()))
+    # This width selects randomized PCA even when RAFT is available.
+    set.seed(447)
+    x <- matrix(rnorm(200L * 1400L), nrow = 200L)
+    graph <- fastEmbedR:::fastembedr_nn_without_self(
+        x, 8L, "cuda", "exact", keep_gpu = TRUE, retain_data = FALSE)
+    fit <- function(seed, input, dim) {
+        y <- fastEmbedR::tsne_knn(
+            graph, init_data = input, n_components = dim, seed = seed,
+            perplexity = 8, backend = "cuda", auto_config = FALSE,
+            early_exaggeration_iter = 0L, n_iter = 1L, learning_rate = 1)
+        cfg <- attr(y, "fastEmbedR_config")
+        expect_identical(cfg$pca_input_residency, "host_to_cuda")
+        expect_identical(cfg$initialization, "pca_cuda_native_rsvd_device")
+        if (inherits(y, "float32")) float::dbl(y) else as.matrix(y)
+    }
+    for (input in list(x, float::fl(x))) {
+        for (dim in 2:3) {
+            a <- fit(4L, input, dim)
+            b <- fit(42L, input, dim)
+            again <- fit(4L, input, dim)
+            expect_gt(sum((a - b)^2), sum(a^2) / 10)
+            expect_lt(sum((a - again)^2), sum(a^2) * 1e-6)
+        }
+    }
 })
