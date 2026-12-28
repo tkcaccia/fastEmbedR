@@ -444,8 +444,20 @@ run_precompute_knn <- function(x, k, metric, policy, n_threads,
 #' `search_timing` records `device_owner_first` and `device_remote_first`.
 #' Different partitions can give different approximate neighbors. Inspect
 #' `distribution`, `index_build_count`, and `search_timing$device_query_rows`
-#' to confirm the route. File-backed CAGRA partitions the reference and
-#' merges candidate neighbors on the host. It requires checkpointing off.
+#' to confirm the route.
+#'
+#' Some automatic resident multi-GPU CAGRA searches check the final merged
+#' graph against the full reference. After the search, faissR draws query
+#' rows uniformly with replacement and checks them in batches. If it
+#' retries, only the final accepted check sets `recall_audited` and
+#' `target_met` to `TRUE`. The mean fraction of exact neighbors recovered
+#' is `measured_recall`. The length of `audit_row_recall` counts draws,
+#' including repeats. See `search_timing$frozen_graph_check` for the
+#' sampled row IDs and stopping reason. This internal sample is separate
+#' from the tuning pilot and any external benchmark queries.
+#'
+#' File-backed CAGRA partitions the reference and merges candidate
+#' neighbors on the host. It requires checkpointing off.
 #' The target tier describes the settings used. Supply audit rows to
 #' measure recall for a file-backed fit.
 #' Set `options(fastEmbedR.metal_knn_method = "cagra")` for native Metal
@@ -1148,10 +1160,50 @@ run_faissr_cuda_multi_cagra <- function(data, k, method, output,
     out$knn_provider <- "faissR"
     out$result_residency <- "host"
     out$target_recall <- target_recall
-    out$target_met <- NA
-    out$recall_audited <- FALSE
-    out$recall_status <- "preset_not_runtime_audited"
     out$cagra_settings <- c(params, profile)
+    cagra_returned_recall(out, nrow(data), k, target_recall)
+}
+
+cagra_returned_recall <- function(out, n, k, target) {
+    work <- out[["search_timing"]]
+    status <- work[["returned_graph_check"]]
+    check <- work[["frozen_graph_check"]]
+    attempts <- work[["owner_attempts"]]
+    if (is.null(status) && is.null(check) && is.null(attempts)) {
+        out$target_met <- NA
+        out$recall_audited <- FALSE
+        out$recall_status <- "preset_not_runtime_audited"
+        return(out)
+    }
+    invalid <- function() stop(
+        "Invalid final faissR CAGRA recall check.", call. = FALSE)
+    if (!identical(status, "independent_merged_passed") ||
+        !is.list(check) || !isTRUE(check[["accepted"]]) ||
+        !identical(check[["stop_reason"]], "accepted") ||
+        !is.numeric(check[["target"]]) ||
+        !isTRUE(check[["target"]] == target) ||
+        !is.list(attempts) || !length(attempts) ||
+        !is.list(attempts[[length(attempts)]]) ||
+        !identical(attempts[[length(attempts)]][["frozen_graph_check"]],
+            check)) invalid()
+    ids <- check[["row_ids"]]
+    hits <- check[["row_hits"]]
+    valid <- function(x, low, high) {
+        is.numeric(x) && is.null(dim(x)) && all(is.finite(x)) &&
+            all(x >= low & x <= high & x == floor(x))
+    }
+    if (!length(ids) || !valid(ids, 1, n) || !valid(hits, 1, k) ||
+        length(hits) != length(ids) || !is.numeric(check[["rows"]]) ||
+        !isTRUE(check[["rows"]] == length(ids))) invalid()
+    measured <- sum(hits) / (length(ids) * k)
+    reported <- check[["mean_recall"]]
+    if (measured <= target || !is.numeric(reported) ||
+        !isTRUE(abs(measured - reported) < 1e-12)) invalid()
+    out$target_met <- TRUE
+    out$recall_audited <- TRUE
+    out$recall_status <- "runtime_audited_target_met"
+    out$measured_recall <- measured
+    out$audit_row_recall <- hits / k
     out
 }
 

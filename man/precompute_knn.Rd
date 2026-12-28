@@ -144,8 +144,20 @@ at the 0.99 recall tier. In this case,
 \code{search_timing} records \code{device_owner_first} and \code{device_remote_first}.
 Different partitions can give different approximate neighbors. Inspect
 \code{distribution}, \code{index_build_count}, and \code{search_timing$device_query_rows}
-to confirm the route. File-backed CAGRA partitions the reference and
-merges candidate neighbors on the host. It requires checkpointing off.
+to confirm the route.
+
+Some automatic resident multi-GPU CAGRA searches check the final merged
+graph against the full reference. After the search, faissR draws query
+rows uniformly with replacement and checks them in batches. If it
+retries, only the final accepted check sets \code{recall_audited} and
+\code{target_met} to \code{TRUE}. The mean fraction of exact neighbors recovered
+is \code{measured_recall}. The length of \code{audit_row_recall} counts draws,
+including repeats. See \code{search_timing$frozen_graph_check} for the
+sampled row IDs and stopping reason. This internal sample is separate
+from the tuning pilot and any external benchmark queries.
+
+File-backed CAGRA partitions the reference and merges candidate
+neighbors on the host. It requires checkpointing off.
 The target tier describes the settings used. Supply audit rows to
 measure recall for a file-backed fit.
 Set \code{options(fastEmbedR.metal_knn_method = "cagra")} for native Metal

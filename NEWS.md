@@ -18,9 +18,11 @@
 * Resident t-SNE checks large supplied float32 graphs in parallel within
   the CPU worker limit. Validation reports errors in column order.
 
-* On four CUDA devices, resident KNN calls can use the paired CAGRA
-  search in faissR. The client checks that the returned query ranges
-  cover every row once on each reference shard.
+* Resident KNN calls can split queries across two or four CUDA device
+  pairs. The client checks that each reference partition receives every
+  query once. When faissR checks the merged graph, the result reports
+  recall on the final sample separately from the requested target.
+  Explicit single-device searches also check the selected device.
 
 * When a file-backed UMAP graph exceeds the cache on explicitly
   selected CUDA devices, eligible coordinated fits group reciprocal

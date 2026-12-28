@@ -152,3 +152,72 @@ test_that("mirrored owner searches prove disjoint coverage on both sides", {
         expect_false(validate(bad))
     }
 })
+
+test_that("resident CAGRA reports only the returned graph's recall", {
+    old <- options(faissR.cuvs_cagra_distribution = NULL,
+        faissR.cuvs_cagra_resident_search = NULL)
+    on.exit(options(old))
+    profile <- list(graph_degree = 32L, intermediate_degree = 64L,
+        batch_rows = 4096L, memory_limit_bytes = 2^30, builder = "nn_descent")
+    final <- list(rows = 384L, target = 0.99, accepted = TRUE,
+        stop_reason = "accepted", row_ids = rep(1:192, 2L),
+        row_hits = c(29L, rep(30L, 383L)), mean_recall = 1 - 1 / 11520)
+    receipt <- function(check) list(
+        returned_graph_check = "independent_merged_passed",
+        owner_pilot = list(mean_recall = 0.997),
+        owner_attempts = list(list(frozen_graph_check = list(accepted = FALSE)),
+            list(frozen_graph_check = check)), frozen_graph_check = check)
+    local_mocked_bindings(
+        faissr_cuvs_multi_cagra_cpp = function(request) {
+            list(backend_used = "cuda_cuvs_multi_cagra",
+                distribution_plan = list(selected = "sharded"),
+                distribution = "sharded", devices = request$devices,
+                exact = FALSE, indices = matrix(1L, 512L, 30L),
+                distances = matrix(1, 512L, 30L), search_timing = timing)
+        }, .package = "fastEmbedR")
+    run <- function() fastEmbedR:::run_faissr_cuda_multi_cagra(
+        matrix(0, 512L, 4L), 30L, "cagra_width4", "double",
+        0.99, 0:1, profile, 2L)
+    timing <- receipt(final)
+    fit <- run()
+    expect_true(fit$recall_audited)
+    expect_true(fit$target_met)
+    expect_identical(fit$recall_status, "runtime_audited_target_met")
+    expect_equal(fit$measured_recall, final$mean_recall)
+    expect_equal(fit$audit_row_recall, final$row_hits / 30)
+    expect_identical(fit$search_timing, timing)
+    repaired <- fastEmbedR:::mark_repaired_neighbors(fit)
+    expect_false(repaired$recall_audited)
+    expect_null(repaired$measured_recall)
+    expect_null(repaired$audit_row_recall)
+    timing <- list(owner_pilot = timing$owner_pilot)
+    expect_false(run()$recall_audited)
+    expect_true(is.na(run()$target_met))
+    timing <- receipt(final)
+    timing$owner_attempts <- timing$owner_attempts[1L]
+    expect_error(run(), "Invalid final")
+    timing <- receipt(final)
+    timing$returned_graph_check <- "pilot_only"
+    expect_error(run(), "Invalid final")
+    timing <- receipt(final)
+    timing$frozen_graph_check <- NULL
+    expect_error(run(), "Invalid final")
+    timing <- receipt(final)
+    timing$owner_attempts <- list(timing$owner_attempts[[2L]])
+    expect_true(run()$recall_audited)
+    for (field in names(final)) {
+        bad <- final
+        bad[[field]] <- NULL
+        timing <- receipt(bad)
+        expect_error(run(), "Invalid final")
+    }
+    for (change in list(list(accepted = FALSE), list(target = 0.95),
+        list(row_ids = rep(513L, 384L)), list(rows = 385L),
+        list(row_hits = rep(31L, 384L)), list(mean_recall = 1),
+        list(row_hits = c(0L, rep(30L, 383L)), mean_recall = 383 / 384),
+        list(target = "0.99"), list(rows = "384"), list(row_ids = 1:383),
+        list(row_hits = rep(29L, 384L), mean_recall = 29 / 30))) {
+        timing <- receipt(utils::modifyList(final, change))
+        expect_error(run(), "Invalid final")
+    }
+})
