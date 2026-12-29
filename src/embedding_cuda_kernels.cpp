@@ -249,9 +249,21 @@ class CudaStreamOwner {
   cudaStream_t stream_ = nullptr;
 };
 
-CudaStreamOwner& cuda_execution_stream() {
-  static thread_local CudaStreamOwner stream;
-  return stream;
+template <typename T>
+T* cached_cuda_resource() {
+  try {
+    return &fastembedr_cuda::device_cache<T>();
+  } catch (const std::exception& e) {
+    set_embedding_error(e.what());
+    return nullptr;
+  }
+}
+
+int cuda_execution_stream(cudaStream_t& stream) {
+  auto* owner = cached_cuda_resource<CudaStreamOwner>();
+  if (owner == nullptr || owner->init()) return 1;
+  stream = owner->get();
+  return 0;
 }
 
 class CudaGraphExecOwner {
@@ -430,11 +442,6 @@ class CudaFftPlanCache {
   std::size_t forward_work_bytes_ = 0u;
   std::size_t inverse_work_bytes_ = 0u;
 };
-
-CudaFftPlanCache& cuda_fft_plan_cache() {
-  static thread_local CudaFftPlanCache cache;
-  return cache;
-}
 
 int check_embedding_memory_available(std::size_t required_bytes,
     const char* where, std::size_t fixed_reserve = 0) {
@@ -3851,7 +3858,7 @@ int cuda_pca_scores_to_device(const HostT* values,
       rsvd.synchronize_and_validate();
     } else {
 #ifdef FASTEMBEDR_HAS_RAFT
-      static thread_local raft::handle_t handle;
+      auto& handle = fastembedr_cuda::device_cache<raft::handle_t>();
       auto input_view = raft::make_device_matrix_view<
         float, std::size_t, raft::col_major
       >(d_input, static_cast<std::size_t>(n), static_cast<std::size_t>(p));
@@ -5703,12 +5710,11 @@ int fastembedr_cuda_umap_from_device_knn_spectral_impl(const int* d_indices_src,
   }
 
   const float max_abs_coord = 16.0f;
-  CudaStreamOwner& execution_stream = cuda_execution_stream();
-  if (execution_stream.init()) {
+  cudaStream_t stream;
+  if (cuda_execution_stream(stream)) {
     cleanup();
     return 1;
   }
-  cudaStream_t stream = execution_stream.get();
   const int warps_per_block = threads / 32;
   const int row_blocks = std::max(
     1, std::min(4096, (n + warps_per_block - 1) / warps_per_block)
@@ -9370,12 +9376,10 @@ MassiveTsneCudaContext* massive_tsne_cuda_create_impl(
     threads + 1);
   ctx->bound_blocks = ctx->point_blocks;
   if (!own_stream) {
-    CudaStreamOwner& owner = cuda_execution_stream();
-    if (owner.init()) {
+    if (cuda_execution_stream(ctx->stream)) {
       delete ctx;
       return nullptr;
     }
-    ctx->stream = owner.get();
   } else {
     if (check_cuda(cudaStreamCreateWithFlags(&ctx->stream,
           cudaStreamNonBlocking), "cudaStreamCreate(massive t-SNE)")) {
@@ -9392,9 +9396,13 @@ MassiveTsneCudaContext* massive_tsne_cuda_create_impl(
     delete ctx;
     return nullptr;
   }
-  CudaFftPlanCache* cache = fft_enabled && dimensions == 2 ?
-    &cuda_fft_plan_cache() : nullptr;
-  if (cache != nullptr) {
+  CudaFftPlanCache* cache = nullptr;
+  if (fft_enabled && dimensions == 2) {
+    cache = cached_cuda_resource<CudaFftPlanCache>();
+    if (cache == nullptr) {
+      delete ctx;
+      return nullptr;
+    }
     // Only the multi-GPU coordinator has both an FFT and a private stream.
     if (own_stream && (ctx->grid_stream.init() ||
         check_cuda(cudaEventCreate(&ctx->interpolate_start),
@@ -11153,16 +11161,15 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
 
   const bool input_on_device = input_copy_kind == cudaMemcpyDeviceToDevice;
   auto cleanup = []() {};
-  CudaStreamOwner& execution_stream = cuda_execution_stream();
-  if (execution_stream.init()) return 1;
-  cudaStream_t stream = execution_stream.get();
-  CudaFftPlanCache& fft_cache = cuda_fft_plan_cache();
-  if (fft_cache.acquire(fft_size, stream)) {
+  cudaStream_t stream;
+  if (cuda_execution_stream(stream)) return 1;
+  auto* fft_cache = cached_cuda_resource<CudaFftPlanCache>();
+  if (fft_cache == nullptr || fft_cache->acquire(fft_size, stream)) {
     return 1;
   }
-  plan_forward = fft_cache.forward();
-  plan_inverse = fft_cache.inverse();
-  const std::size_t cufft_work_bytes = fft_cache.work_bytes();
+  plan_forward = fft_cache->forward();
+  plan_inverse = fft_cache->inverse();
+  const std::size_t cufft_work_bytes = fft_cache->work_bytes();
 
   const std::size_t pca_score_bytes = use_device_pca_init ?
     static_cast<std::size_t>(n) * static_cast<std::size_t>(n_components) * sizeof(float) :

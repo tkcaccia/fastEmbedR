@@ -216,7 +216,9 @@ file-backed input, uses \code{options(memory_limit = ...)}, or
 detected available RAM.
 Use \code{list(ram = "16GB", vram = "8GB")} for separate CUDA budgets.}
 
-\item{devices}{Optional CUDA device indices. For resident matrix fits
+\item{devices}{Optional CUDA device indices, starting at zero.
+Resident fits run CUDA PCA on the first selected GPU and restore
+the previous device on return. For resident matrix fits
 without a supplied graph, faissR selects the KNN strategy. With two
 devices and a supplied graph of 30 non-self neighbors per row,
 integer IDs and float32 distances, 2D fits at perplexity 30 can

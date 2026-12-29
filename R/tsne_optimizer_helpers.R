@@ -396,6 +396,8 @@ opentsne_result_runtime <- function(
 
 opentsne_result_cuda_coordination <- function(out) {
     if (is.null(out$gpu_devices)) return(list())
+    if (length(out$gpu_devices) == 1L)
+        return(list(gpu_devices = out$gpu_devices))
     info <- list(gpu_devices = out$gpu_devices,
         gpu_identity = out$gpu_identity,
         per_device_attraction_edges = out$per_device_attraction_edges,

@@ -119,6 +119,20 @@ test_that("CUDA t-SNE reports feature storage for its exact KNN provider", {
     expect_match(fit$parameters$initialization, "^pca_cuda_.*_device$")
     expect_false(isTRUE(fit$parameters$cpu_fallback))
 
+    # A saved graph must not override a new initialization matrix.
+    override <- matrix(rnorm(160L * 4L), 160L)
+    saved <- fastEmbedR::tsne_knn(fit$knn, init_data = override,
+        backend = "cuda", devices = 0L, perplexity = 8,
+        early_exaggeration_iter = 1L, n_iter = 2L, auto_config = FALSE)
+    expect_identical(attr(saved, "fastEmbedR_config")$pca_input_residency,
+        "host_to_cuda")
+    expect_null(attr(fit$knn, "fastEmbedR_same_pca_data"))
+    expect_identical(isTRUE(fit$knn$pca_data_compatible), shared)
+    expect_error(fastEmbedR::tsne_knn(fit$knn, init_data = override[, 1L,
+        drop = FALSE], backend = "cuda", perplexity = 8),
+        "incompatible dimensions|too few|at least two")
+    expect_identical(fastEmbedR:::massive_cuda_memory_cpp()$device, 0L)
+
     cosine_fit <- fastEmbedR::tsne(
         x, perplexity = 8, metric = "cosine", backend = "cuda",
         keep_knn = TRUE, early_exaggeration_iter = 1L, n_iter = 2L,

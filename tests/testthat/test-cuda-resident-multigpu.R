@@ -35,7 +35,9 @@ test_that("resident t-SNE selects the coordinated CUDA optimizer", {
     },
     embedding_cuda_available_cpp = function() TRUE,
     cuda_opentsne_native_available = function() TRUE,
-    massive_validate_devices = function(devices, ...) devices,
+    massive_cuda_device_count_cpp = function() 2L,
+    massive_cuda_memory_cpp = function() list(device = 0L),
+    massive_cuda_select_cpp = function(device) expect_identical(device, 0L),
     massive_cuda_device_uuids = function(...)
         c("GPU-A", "GPU-B"),
     knn_tsne_opentsne_cuda_multigpu_cpp = function(...) {

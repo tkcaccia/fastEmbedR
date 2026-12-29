@@ -37,9 +37,10 @@
 #'   t-SNE optimization. `NULL` uses the package t-SNE thread option, which
 #'   defaults to four. No KNN search is performed. Coordinated CUDA fits
 #'   use this count for host sparse-affinity construction.
-#' @param devices Optional distinct CUDA device indices for one resident
-#'   2D or 3D fit with NCCL. The input graph starts in host RAM. For 2D,
-#'   each GPU stores a shard of the graph during optimization.
+#' @param devices Optional distinct CUDA device indices, starting at zero.
+#'   The first selected GPU runs CUDA PCA. A single GPU must own any
+#'   supplied device graph. Multiple GPUs use NCCL and a host graph.
+#'   In 2D, each GPU stores a shard of the graph during optimization.
 #' @param ... Additional low-level optimizer controls, including `theta` and
 #'   `min_gain`.
 #' @return An embedding matrix with settings stored in
@@ -103,7 +104,30 @@ validate_tsne_support_width <- function(n_neighbors, perplexity) {
     invisible(width)
 }
 
-run_gpu_tsne_knn <- function(indices, init_data, settings, extra) {
+with_tsne_devices <- function(settings, n, fit) {
+    if (is.null(settings$devices)) return(fit(settings))
+    settings$devices <- massive_validate_devices(
+        settings$devices, settings$backend, n)
+    previous <- massive_cuda_memory_cpp()$device
+    on.exit(massive_cuda_select_cpp(previous), add = TRUE)
+    massive_cuda_select_cpp(settings$devices[[1L]])
+    fit(settings)
+}
+
+dispatch_gpu_tsne_knn <- function(indices, init_data, settings, extra) {
+    info <- fastembedr_gpu_knn_info(indices)
+    owner <- indices[["device"]]
+    settings$devices <- settings$devices %||% owner
+    with_tsne_devices(settings, info$n, function(cfg) {
+        if (length(cfg$devices) == 1L && !is.null(owner) &&
+            !isTRUE(cfg$devices == owner)) stop(
+            "The supplied KNN belongs to a different CUDA device.",
+            call. = FALSE)
+        run_gpu_tsne_knn(indices, init_data, cfg, extra, info)
+    })
+}
+
+run_gpu_tsne_knn <- function(indices, init_data, settings, extra, info) {
     if (length(settings$devices) > 1L) {
         host <- fastembedr_gpu_knn_to_host(indices)
         resolved <- resolve_host_tsne_knn(host, NULL,
@@ -111,7 +135,6 @@ run_gpu_tsne_knn <- function(indices, init_data, settings, extra) {
             settings$devices, settings$n_components, settings$n_threads)
         return(run_host_tsne_knn(resolved, init_data, settings, extra))
     }
-    info <- fastembedr_gpu_knn_info(indices)
     policy <- validate_gpu_tsne_knn(
         info, settings$n_neighbors, settings$perplexity
     )
@@ -120,6 +143,10 @@ run_gpu_tsne_knn <- function(indices, init_data, settings, extra) {
     )
     cuda_init_data <- NULL
     if (is.null(Y_init) && !is.null(init_data)) {
+        # Only the matrix workflow can establish that these are the
+        # same features. Saved graphs may have a different PCA input.
+        if (!isTRUE(attr(indices, "fastEmbedR_same_pca_data")))
+            indices$pca_data_compatible <- FALSE
         cuda_init_data <- opentsne_pca_input_matrix(init_data)
         if (nrow(cuda_init_data) != info$n) {
             stop("`init_data` must have one row per GPU KNN row.",
@@ -133,7 +160,8 @@ run_gpu_tsne_knn <- function(indices, init_data, settings, extra) {
         perplexity = policy$perplexity, Y_init = Y_init,
         seed = settings$seed, verbose = settings$verbose,
         backend = settings$backend, n_threads = settings$n_threads,
-        gpu_knn = indices, gpu_n = info$n, gpu_k = policy$n_neighbors,
+        devices = settings$devices, gpu_knn = indices, gpu_n = info$n,
+        gpu_k = policy$n_neighbors,
         cuda_init_data = cuda_init_data, input_backend = info$input_backend
     ), settings$optimizer, extra)
     layout <- do.call(fast_knn_opentsne_materialized, args)
@@ -254,18 +282,16 @@ tsne_knn <- function(
         )
     )
     if (fastembedr_is_gpu_knn(indices) && backend == "cuda") {
-        if (!is.null(distances)) {
-            stop("Do not pass `distances` with a GPU-resident KNN object.",
-                call. = FALSE
-            )
-        }
-        return(run_gpu_tsne_knn(
-            fastembedr_as_gpu_knn(indices), init_data, settings, extra
-        ))
+        if (!is.null(distances)) stop(
+            "Do not pass `distances` with a GPU-resident KNN object.",
+            call. = FALSE)
+        return(dispatch_gpu_tsne_knn(fastembedr_as_gpu_knn(indices),
+            init_data, settings, extra))
     }
     resolved <- resolve_host_tsne_knn(indices, distances, n_neighbors,
         perplexity, backend, devices, settings$n_components, settings$n_threads)
-    run_host_tsne_knn(resolved, init_data, settings, extra)
+    with_tsne_devices(settings, resolved$knn$n, function(cfg)
+        run_host_tsne_knn(resolved, init_data, cfg, extra))
 }
 
 tsne_knn_call_args <- function(data, settings, overrides, extra) {
@@ -380,21 +406,8 @@ prepare_tsne_knn_input_run <- function(data, nn, settings) {
         full, policy$n_neighbors, settings$backend, settings$devices,
         settings$n_components
     )
-    Y_init <- resolve_opentsne_y_init(
-        settings$Y_init, knn$n, settings$n_components
-    )
-    if (is.null(Y_init) && !is.null(settings$init_data)) {
-        init_backend <- if (settings$backend %in% c("metal", "cuda")) {
-            settings$backend
-        } else {
-            "cpu"
-        }
-        Y_init <- make_opentsne_pca_init_from_data(
-            settings$init_data, knn$n, settings$n_components,
-            settings$seed, init_backend, settings$n_threads
-        )
-    }
-    list(knn = knn, perplexity = policy$perplexity, Y_init = Y_init)
+    # tsne_knn() initializes once, after selecting the requested GPU.
+    list(knn = knn, perplexity = policy$perplexity)
 }
 
 run_knn_input_tsne <- function(data, nn, settings, extra) {
@@ -402,7 +415,7 @@ run_knn_input_tsne <- function(data, nn, settings, extra) {
     prepared$n_neighbors <- prepared$knn$n_neighbors
     class(prepared) <- c("fastEmbedR_tsne_prepared", "list")
     overrides <- list(n_neighbors = prepared$n_neighbors,
-        perplexity = prepared$perplexity, Y_init = prepared$Y_init)
+        perplexity = prepared$perplexity)
     result <- timed_do_call(
         tsne_knn,
         tsne_knn_call_args(prepared, settings, overrides, extra)
@@ -536,6 +549,9 @@ tsne_matrix_fit_input <- function(state, settings) {
     graph <- state$result
     k <- graph$n_neighbors
     raw <- state$input
+    if (!identical(state$engine, "supplied") &&
+        is.null(settings$init_data) && isTRUE(raw$pca_data_compatible))
+        attr(raw, "fastEmbedR_same_pca_data") <- TRUE
     if (!identical(state$engine, "supplied") || is.null(graph$indices) ||
         !identical(settings$backend, "cuda") || settings$n_components != 2L ||
         !length(settings$devices) %in% c(2L, 4L, 8L) || k != 30L ||
@@ -784,7 +800,10 @@ dispatch_tsne_resident <- function(data, nn, settings, controls, extra,
         return(run_gpu_input_tsne(data, nn, settings, extra))
     if (is_knn_input(data))
         return(run_knn_input_tsne(data, nn, settings, extra))
-    run_matrix_input_tsne(data, nn, settings, extra, is_float32_matrix(data))
+    if (settings$backend == "cuda" && fastembedr_is_gpu_knn(nn))
+        settings$devices <- settings$devices %||% nn[["device"]]
+    with_tsne_devices(settings, nrow(data), function(cfg)
+        run_matrix_input_tsne(data, nn, cfg, extra, is_float32_matrix(data)))
 }
 
 validate_tsne_affinity_scope <- function(affinity_k, massive) {
@@ -988,7 +1007,9 @@ tsne_input_storage <- function(data, landmarks, massive, automatic,
 #'   Changed input, backend, or fit controls fail without recomputation.
 #'   One-call recovery requires a committed stage or native checkpoint;
 #'   an incomplete stage with no valid checkpoint fails closed.
-#' @param devices Optional CUDA device indices. For resident matrix fits
+#' @param devices Optional CUDA device indices, starting at zero.
+#'   Resident fits run CUDA PCA on the first selected GPU and restore
+#'   the previous device on return. For resident matrix fits
 #'   without a supplied graph, faissR selects the KNN strategy. With two
 #'   devices and a supplied graph of 30 non-self neighbors per row,
 #'   integer IDs and float32 distances, 2D fits at perplexity 30 can

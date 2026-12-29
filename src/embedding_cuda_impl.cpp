@@ -1959,6 +1959,23 @@ const float* cuda_float_device_ptr_from_external(SEXP ptr, const char* name) {
   return static_cast<const float*>(address);
 }
 
+#ifdef FASTEMBEDR_HAS_CUDA
+static void check_tsne_device_pointer(const void* ptr, const char* name) {
+  cudaPointerAttributes attr{};
+  int current = -1;
+  auto status = cudaGetDevice(&current);
+  if (status == cudaSuccess) status = cudaPointerGetAttributes(&attr, ptr);
+  if (status != cudaSuccess) {
+    cudaGetLastError();
+    Rcpp::stop("Could not verify %s: %s", name, cudaGetErrorString(status));
+  }
+  if (attr.type == cudaMemoryTypeManaged && attr.devicePointer) return;
+  if (attr.type != cudaMemoryTypeDevice || attr.device != current) {
+    Rcpp::stop("CUDA t-SNE requires %s on the selected GPU.", name);
+  }
+}
+#endif
+
 List knn_tsne_opentsne_cuda_gpu_impl(SEXP gpu_knn,
                                      int requested_k,
                                      NumericMatrix y_init,
@@ -2057,6 +2074,10 @@ List knn_tsne_opentsne_cuda_gpu_impl(SEXP gpu_knn,
 
   const int* device_indices = cuda_int_device_ptr_from_external(src["indices_ptr"], "indices_ptr");
   const float* device_distances = cuda_float_device_ptr_from_external(src["distances_ptr"], "distances_ptr");
+#ifdef FASTEMBEDR_HAS_CUDA
+  check_tsne_device_pointer(device_indices, "indices_ptr");
+  check_tsne_device_pointer(device_distances, "distances_ptr");
+#endif
   const bool pca_requested = !init && pca_init_data != R_NilValue;
   const bool has_resident_pca = pca_requested &&
     src.containsElementNamed("data_ptr") &&
@@ -2085,6 +2106,9 @@ List knn_tsne_opentsne_cuda_gpu_impl(SEXP gpu_knn,
     pca_device_ptr = cuda_float_device_ptr_from_external(
       src["data_ptr"], "data_ptr"
     );
+#ifdef FASTEMBEDR_HAS_CUDA
+    check_tsne_device_pointer(pca_device_ptr, "data_ptr");
+#endif
   } else if (use_device_pca) {
     if (cuda_is_float32_s4(pca_init_data)) {
       IntegerMatrix payload = cuda_float32_data_slot(pca_init_data);

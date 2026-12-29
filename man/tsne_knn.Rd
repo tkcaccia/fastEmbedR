@@ -108,9 +108,10 @@ early-exaggeration and 500 normal iterations. With \code{"auto"}, the
 opt-SNE-inspired learning rate is \code{n / 12} for this policy. Explicit
 iteration counts and numeric learning rates take precedence.}
 
-\item{devices}{Optional distinct CUDA device indices for one resident
-2D or 3D fit with NCCL. The input graph starts in host RAM. For 2D,
-each GPU stores a shard of the graph during optimization.}
+\item{devices}{Optional distinct CUDA device indices, starting at zero.
+The first selected GPU runs CUDA PCA. A single GPU must own any
+supplied device graph. Multiple GPUs use NCCL and a host graph.
+In 2D, each GPU stores a shard of the graph during optimization.}
 
 \item{...}{Additional low-level optimizer controls, including \code{theta} and
 \code{min_gain}.}

@@ -10,6 +10,7 @@
 #ifndef FASTEMBEDR_PCA_CUDA_RSVD_CUH
 #define FASTEMBEDR_PCA_CUDA_RSVD_CUH
 
+#include "cuda_device_cache.cuh"
 #include <algorithm>
 #include <cstddef>
 #include <stdexcept>
@@ -119,11 +120,6 @@ class RsvdHandleCache {
   cusolverDnHandle_t solver_ = nullptr;
   curandGenerator_t random_ = nullptr;
 };
-
-inline RsvdHandleCache& rsvd_handle_cache() {
-  static thread_local RsvdHandleCache cache;
-  return cache;
-}
 
 class RsvdWorkspace {
  public:
@@ -247,7 +243,7 @@ class RsvdWorkspace {
 
  private:
   void create_handles() {
-    RsvdHandleCache& cache = rsvd_handle_cache();
+    auto& cache = fastembedr_cuda::device_cache<RsvdHandleCache>();
     cache.bind(stream_);
     blas_ = cache.blas();
     solver_ = cache.solver();

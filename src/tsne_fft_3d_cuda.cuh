@@ -545,9 +545,8 @@ int cuda_tsne_fft_3d_from_knn(
     float min_gain, float max_step_norm,
     unsigned int seed, int index_offset, float* out,
     cudaMemcpyKind input_copy_kind) {
-  CudaStreamOwner& owner = cuda_execution_stream();
-  if (owner.init()) return 1;
-  cudaStream_t stream = owner.get();
+  cudaStream_t stream;
+  if (cuda_execution_stream(stream)) return 1;
   const int grid = n < 5000 ? 16 : 64;
   const int side = 2 * grid;
   const int bins = n < 5000 ?
