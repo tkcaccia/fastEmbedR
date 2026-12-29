@@ -19,7 +19,7 @@ test_that("single-GPU full KNN records physical device identity", {
     selected <- NULL
     with_mocked_bindings(
         massive_validate_devices = function(...) 1L,
-        massive_cuda_memory_cpp = function(...) list(device = 0L),
+        massive_cuda_device_cpp = function() 0L,
         massive_cuda_select_cpp = function(...) NULL,
         massive_sharded_graph = function(..., target_recall) {
             selected <<- target_recall
@@ -58,7 +58,7 @@ test_that("multi-GPU exact KNN selects the faissR v2 graph route", {
     selected <- NULL
     with_mocked_bindings(
         massive_validate_devices = function(...) c(0L, 1L),
-        massive_cuda_memory_cpp = function(...) list(device = 0L),
+        massive_cuda_device_cpp = function() 0L,
         massive_cuda_select_cpp = function(...) 0L,
         massive_cuda_device_uuids = function(...)
             c("GPU-A", "GPU-B"),
@@ -101,8 +101,15 @@ test_that("full KNN passes a tier to explicit CUDA device dispatch", {
         }, .package = "fastEmbedR")
 })
 
-test_that("exact file-backed CUDA KNN uses faissR on one device", {
+test_that("sharded CUDA KNN needs the GPU Faiss provider", {
     skip_if_not(faissR::cuda_available())
+    skip_if(faissR::faiss_gpu_available())
+    expect_error(fastEmbedR:::massive_cuda_shard_info(),
+        "Sharded CUDA KNN requires faissR GPU", fixed = TRUE)
+})
+
+test_that("exact file-backed CUDA KNN uses faissR on one device", {
+    skip_if_not(faissR::faiss_gpu_available())
     skip_if_not(fastEmbedR:::embedding_cuda_available_cpp())
     root <- tempfile("faissr_cuda_exact_")
     dir.create(root)

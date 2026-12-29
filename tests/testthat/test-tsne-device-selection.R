@@ -4,7 +4,7 @@ test_that("CUDA t-SNE scopes matrix preprocessing to the first GPU", {
     fail <- FALSE
     local_mocked_bindings(
         massive_cuda_device_count_cpp = function() 3L,
-        massive_cuda_memory_cpp = function() list(device = current),
+        massive_cuda_device_cpp = function() current,
         massive_cuda_select_cpp = function(device) {
             current <<- device
             visits <<- c(visits, device)
@@ -33,7 +33,7 @@ test_that("saved neighbors use the requested GPU for PCA and the fit", {
     local_mocked_bindings(
         resolve_embedding_backend = function(backend) backend,
         massive_cuda_device_count_cpp = function() 3L,
-        massive_cuda_memory_cpp = function() list(device = current),
+        massive_cuda_device_cpp = function() current,
         massive_cuda_select_cpp = function(device) current <<- device,
         make_opentsne_pca_init_from_data = function(...) {
             visited <<- c(visited, current)
@@ -63,7 +63,7 @@ test_that("CUDA graph ownership is checked before the fit", {
     local_mocked_bindings(
         resolve_embedding_backend = function(backend) backend,
         massive_cuda_device_count_cpp = function() 3L,
-        massive_cuda_memory_cpp = function() list(device = current),
+        massive_cuda_device_cpp = function() current,
         massive_cuda_select_cpp = function(device) current <<- device,
         run_gpu_tsne_knn = function(indices, init_data, settings, ...) {
             expect_identical(settings$devices[[1L]], current)

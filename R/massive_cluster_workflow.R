@@ -144,7 +144,7 @@ massive_cluster_workflow <- function(x, plan, paths, k, method,
     estimates <- massive_cluster_workflow_report(x, plan, paths,
         backend, method)
     if (!is.null(plan$devices)) {
-        original <- massive_cuda_memory_cpp()$device
+        original <- massive_cuda_device_cpp()
         on.exit(massive_cuda_select_cpp(original))
         massive_cuda_select_cpp(plan$devices[1L])
     }
@@ -211,7 +211,7 @@ massive_cluster_in_memory <- function(x, k, method, backend,
         parallel.mode = "restarts", target_recall = NULL) {
     message("EXPERIMENTAL auto clustering selected in-memory graph")
     if (length(devices) >= 1L) {
-        original <- massive_cuda_memory_cpp()$device
+        original <- massive_cuda_device_cpp()
         on.exit(massive_cuda_select_cpp(original))
         massive_cuda_select_cpp(devices[[1L]])
     }

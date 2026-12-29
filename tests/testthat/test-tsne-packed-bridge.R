@@ -48,7 +48,7 @@ test_that("packed CUDA admits wide counts on a single device", {
     local_mocked_bindings(
         embedding_cuda_available_cpp = function() TRUE,
         massive_tsne_packed_cuda_available_cpp = function() TRUE,
-        massive_cuda_memory_cpp = function() list(device = 0L),
+        massive_cuda_device_cpp = function() 0L,
         massive_auto_cuda_free = function(...) 100e9,
         massive_disk_available_cpp = function(...) 1e15,
         massive_available_ram_bytes = function() 1e12,
@@ -149,7 +149,7 @@ test_that("public CUDA t-SNE reuses a complete wide pack after a retry", {
     local_mocked_bindings(
         embedding_cuda_available_cpp = function() TRUE,
         massive_tsne_packed_cuda_available_cpp = function() TRUE,
-        massive_cuda_memory_cpp = function() list(device = 0L),
+        massive_cuda_device_cpp = function() 0L,
         massive_auto_cuda_free = function(...) 100e9,
         massive_disk_available_cpp = function(...) 1e15,
         massive_available_ram_bytes = function() 1e12,

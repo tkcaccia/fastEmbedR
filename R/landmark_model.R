@@ -708,7 +708,7 @@ compute_landmark_projection <- function(request, refinement_epochs,
                                         verbose, dots) {
     model <- request$model
     if (length(request$devices) > 1L) {
-        previous <- massive_cuda_memory_cpp()$device
+        previous <- massive_cuda_device_cpp()
         on.exit(massive_cuda_select_cpp(previous), add = TRUE)
         massive_cuda_select_cpp(request$devices[[1L]])
     }

@@ -650,7 +650,7 @@ test_that("explicit CUDA devices preserve faissR host KNN output", {
     captured$devices <- list()
     with_mocked_bindings(
         massive_cuda_device_count_cpp = function() 1L,
-        massive_cuda_memory_cpp = function() list(device = 0L),
+        massive_cuda_device_cpp = function() 0L,
         massive_cuda_select_cpp = function(device) {
             expect_identical(device, 0L)
         },

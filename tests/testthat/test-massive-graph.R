@@ -4009,7 +4009,7 @@ test_that("coordinated UMAP budgets padded device layouts", {
             expect_identical(resumed$resources$device_step_timing_scope,
                 "host_submission_and_wait")
         },
-        massive_cuda_memory_cpp = function() list(device = 1L),
+        massive_cuda_device_cpp = function() 1L,
         .package = "fastEmbedR"
     )
     output <- tempfile(fileext = ".f32")

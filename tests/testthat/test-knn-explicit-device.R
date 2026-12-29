@@ -15,6 +15,7 @@ test_that("resident CAGRA admits and uses the selected CUDA device", {
         resolve_embedding_backend = identity,
         massive_available_ram_bytes = function() 220 * 2^30,
         massive_cuda_device_count_cpp = function() 2L,
+        massive_cuda_device_cpp = function() current,
         massive_cuda_memory_cpp = function()
             list(device = current, free_bytes = free[current + 1L]),
         massive_cuda_select_cpp = function(i) current <<- i,
@@ -46,7 +47,7 @@ test_that("forced CAGRA checks the effective single-device profile", {
     current <- 0L
     result <- list(device_ids = 1L)
     testthat::local_mocked_bindings(
-        massive_cuda_memory_cpp = function() list(device = current),
+        massive_cuda_device_cpp = function() current,
         massive_cuda_select_cpp = function(i) current <<- i,
         .package = "fastEmbedR")
     testthat::local_mocked_bindings(

@@ -158,7 +158,7 @@ massive_pca_auto_route <- function(x, memory_limit, output,
     cols <- if (source) x$ncol else ncol(x)
     if (!is.null(devices)) {
         devices <- massive_validate_devices(devices, backend, rows)
-        previous <- massive_cuda_memory_cpp()$device
+        previous <- massive_cuda_device_cpp()
         on.exit(massive_cuda_select_cpp(previous))
         massive_cuda_select_cpp(devices[[1L]])
     }
@@ -1325,7 +1325,7 @@ massive_project_pca <- function(fit, x, output, backend = NULL,
     backend <- route$backend
     devices <- route$devices
     if (length(devices)) {
-        previous <- massive_cuda_memory_cpp()$device
+        previous <- massive_cuda_device_cpp()
         on.exit(massive_cuda_select_cpp(previous))
         massive_cuda_select_cpp(devices[[1L]])
     }
@@ -1373,7 +1373,7 @@ run_massive_pca <- function(x, ncomp, xtest, center, scale, backend,
     backend <- validated$backend
     devices <- massive_validate_devices(devices, backend, x$nrow)
     if (length(devices)) {
-        previous <- massive_cuda_memory_cpp()$device
+        previous <- massive_cuda_device_cpp()
         on.exit(massive_cuda_select_cpp(previous))
         massive_cuda_select_cpp(devices[[1L]])
     }

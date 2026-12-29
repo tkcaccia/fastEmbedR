@@ -435,7 +435,7 @@ massive_umap_cuda_result <- function(result, plan, built,
         synchronization = built$synchronization_seconds,
         finalization = built$finalization_block_seconds)
     result$gpu_devices <- if (is.null(plan$devices)) {
-        as.integer(massive_cuda_memory_cpp()$device)
+        as.integer(massive_cuda_device_cpp())
     } else built$devices
     cache_bytes <- built$device_graph_cache_bytes %||% 0
     result$resources$device_graph_cache_bytes <- cache_bytes

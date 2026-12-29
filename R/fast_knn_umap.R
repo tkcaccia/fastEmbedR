@@ -114,7 +114,7 @@ fast_knn_umap_core <- function(
         if (!isTRUE(massive_nccl_available_cpp())) stop(
             "Wide resident CUDA UMAP requires NCCL.",
             call. = FALSE)
-        selected <- as.integer(massive_cuda_memory_cpp()$device)
+        selected <- as.integer(massive_cuda_device_cpp())
         return(run_resident_umap_multigpu(
             indices, distances, n_components, seed, backend,
             n_threads, n_epochs, graph_mode, selected))
@@ -1264,7 +1264,7 @@ initialize_umap_metal_csr <- function(graph, n_components, cfg, seed) {
 
 initialize_umap_cuda_csr <- function(graph, n_components, cfg, seed) {
     if (!is.null(cfg$spectral_device)) {
-        previous <- massive_cuda_memory_cpp()$device
+        previous <- massive_cuda_device_cpp()
         on.exit(massive_cuda_select_cpp(previous), add = TRUE)
         massive_cuda_select_cpp(cfg$spectral_device)
     }

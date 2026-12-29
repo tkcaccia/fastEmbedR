@@ -181,7 +181,7 @@ massive_faissr_cuda_reference <- function(data, k, method,
             nrow(data), ncol(data), policy_k, "euclidean", target_recall)
     } else list(nlist = 1L, nprobe = 1L,
         tuning_benchmark_source = "exact_by_construction")
-    device <- as.integer(massive_cuda_memory_cpp()$device)
+    device <- as.integer(massive_cuda_device_cpp())
     index <- faissr_gpu_index_build_cpp(data, k,
         if (method == "exact") "flat" else "ivf", device,
         as.integer(params$nlist), as.integer(params$nprobe), FALSE)

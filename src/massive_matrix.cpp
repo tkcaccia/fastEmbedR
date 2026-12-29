@@ -400,6 +400,7 @@ using Rcpp::NumericMatrix;
 using Rcpp::NumericVector;
 
 int massive_cuda_device_count_cpp();
+int massive_cuda_device_cpp();
 int massive_cuda_select_cpp(int device);
 List massive_cuda_memory_cpp();
 
@@ -8498,8 +8499,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   }
   int previous_device = -1;
   if (device_ids.size() == 1) {
-    previous_device = Rcpp::as<int>(
-      massive_cuda_memory_cpp()["device"]);
+    previous_device = massive_cuda_device_cpp();
     massive_cuda_select_cpp(device_ids[0]);
   }
   struct DeviceRestore {
@@ -9806,7 +9806,7 @@ List massive_tsne_optimize_cuda_packed_cpp(List plan, List saved,
   struct RestoreDevice {
     int id;
     ~RestoreDevice() { fastembedr_massive_cuda_select_device(id); }
-  } restore{Rcpp::as<int>(massive_cuda_memory_cpp()["device"])};
+  } restore{massive_cuda_device_cpp()};
   const auto checked_initializer = start == 0
     ? pairtiles::inspect_init(init_path, n) : pairtiles::Initialization{};
   constexpr std::uint64_t chunk = 262144;
@@ -10032,7 +10032,7 @@ List massive_tsne_optimize_cuda_cpp(
     ~DeviceRestore() {
       fastembedr_massive_cuda_select_device(previous);
     }
-  } restore{Rcpp::as<int>(massive_cuda_memory_cpp()["device"])};
+  } restore{massive_cuda_device_cpp()};
   massive_cuda_select_cpp(devices[0]);
   void* raw = nullptr;
 #ifdef FASTEMBEDR_HAS_NCCL
@@ -12714,6 +12714,15 @@ List massive_pca_covariance_cuda_cpp(List spec,
   }
   return List::create(Rcpp::Named("center") = means,
                       Rcpp::Named("covariance") = covariance);
+}
+
+// Saving the caller's device must not query VRAM on an unselected GPU.
+// [[Rcpp::export]]
+int massive_cuda_device_cpp() {
+  int device = -1;
+  if (fastembedr_massive_cuda_current_device(&device))
+    Rcpp::stop(fastembedr_massive_pca_cuda_error());
+  return device;
 }
 
 // [[Rcpp::export]]

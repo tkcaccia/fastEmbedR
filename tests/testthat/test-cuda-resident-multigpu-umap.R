@@ -170,7 +170,7 @@ test_that("wide prepared CUDA selects the current GPU automatically", {
         expect_identical(cfg$gpu_identity, "GPU-X")
         expect_s4_class(fit, "float32")
     },
-    massive_cuda_memory_cpp = function() list(device = 1L),
+    massive_cuda_device_cpp = function() 1L,
     massive_nccl_available_cpp = function() TRUE,
     massive_validate_devices = function(devices, ...) devices,
     massive_cuda_device_uuids = function(...) "GPU-X",

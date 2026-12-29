@@ -737,6 +737,10 @@ massive_pca_covariance_cuda_cpp <- function(spec, chunk_rows, n_threads, center,
     .Call(`_fastEmbedR_massive_pca_covariance_cuda_cpp`, spec, chunk_rows, n_threads, center, saved_means, completed_rows, saved_cross, progress, checkpoint_every)
 }
 
+massive_cuda_device_cpp <- function() {
+    .Call(`_fastEmbedR_massive_cuda_device_cpp`)
+}
+
 massive_cuda_memory_cpp <- function() {
     .Call(`_fastEmbedR_massive_cuda_memory_cpp`)
 }

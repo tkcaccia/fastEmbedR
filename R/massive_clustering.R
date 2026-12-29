@@ -454,7 +454,7 @@ massive_cluster_landmarks <- function(
     devices <- massive_cluster_landmark_devices(devices, backend,
         reference_graph$n_vertices)
     if (length(devices) == 1L) {
-        original <- massive_cuda_memory_cpp()$device
+        original <- massive_cuda_device_cpp()
         on.exit(massive_cuda_select_cpp(original))
         massive_cuda_select_cpp(devices[[1L]])
     }

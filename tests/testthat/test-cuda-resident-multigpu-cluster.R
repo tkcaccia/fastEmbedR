@@ -92,7 +92,7 @@ test_that("auto resident clustering builds KNN on a requested GPU", {
         expect_identical(fit$mode, "in_memory")
         expect_identical(fit$gpu_devices, c(1L, 2L))
         expect_identical(selected, 0L)
-    }, massive_cuda_memory_cpp = function() list(device = 0L),
+    }, massive_cuda_device_cpp = function() 0L,
     massive_cuda_select_cpp = function(device) {
         selected <<- device
         invisible(NULL)

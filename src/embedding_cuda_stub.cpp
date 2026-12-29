@@ -44,6 +44,10 @@ extern "C" int fastembedr_massive_pca_cuda_memory(
   return 1;
 }
 
+extern "C" int fastembedr_massive_cuda_current_device(int*) {
+  return 1;
+}
+
 extern "C" int fastembedr_massive_cuda_device_count(int*) {
   return 1;
 }

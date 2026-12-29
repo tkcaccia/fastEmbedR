@@ -3228,6 +3228,16 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// massive_cuda_device_cpp
+int massive_cuda_device_cpp();
+RcppExport SEXP _fastEmbedR_massive_cuda_device_cpp() {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    rcpp_result_gen = Rcpp::wrap(massive_cuda_device_cpp());
+    return rcpp_result_gen;
+END_RCPP
+}
 // massive_cuda_memory_cpp
 List massive_cuda_memory_cpp();
 RcppExport SEXP _fastEmbedR_massive_cuda_memory_cpp() {
@@ -3704,6 +3714,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_massive_pca_wide_action_cpp", (DL_FUNC) &_fastEmbedR_massive_pca_wide_action_cpp, 6},
     {"_fastEmbedR_massive_pca_wide_action_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_pca_wide_action_cuda_cpp, 5},
     {"_fastEmbedR_massive_pca_covariance_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_pca_covariance_cuda_cpp, 9},
+    {"_fastEmbedR_massive_cuda_device_cpp", (DL_FUNC) &_fastEmbedR_massive_cuda_device_cpp, 0},
     {"_fastEmbedR_massive_cuda_memory_cpp", (DL_FUNC) &_fastEmbedR_massive_cuda_memory_cpp, 0},
     {"_fastEmbedR_massive_cuda_device_count_cpp", (DL_FUNC) &_fastEmbedR_massive_cuda_device_count_cpp, 0},
     {"_fastEmbedR_massive_cuda_select_cpp", (DL_FUNC) &_fastEmbedR_massive_cuda_select_cpp, 1},

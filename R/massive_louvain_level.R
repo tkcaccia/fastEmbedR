@@ -165,7 +165,7 @@ massive_louvain_run_level <- function(graph, output, passes,
     result$seed <- seed
     result$resolution <- resolution
     if (cuda) {
-        result$gpu_devices <- as.integer(massive_cuda_memory_cpp()$device)
+        result$gpu_devices <- as.integer(massive_cuda_device_cpp())
         result$gpu_identity <- massive_cuda_device_uuids(
             result$gpu_devices)
     }

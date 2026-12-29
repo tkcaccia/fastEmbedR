@@ -40,7 +40,7 @@ test_that("partial resident UMAP forwards devices to reference fit", {
     massive_validate_devices = function(devices, ...) devices,
     massive_nccl_available_cpp = function() TRUE,
     massive_cuda_device_uuids = function(...) c("GPU-A", "GPU-B"),
-    massive_cuda_memory_cpp = function() list(device = 0L),
+    massive_cuda_device_cpp = function() 0L,
     massive_cuda_select_cpp = function(...) NULL,
     fit_landmark_umap_reference = function(...) {
         expect_identical(tail(list(...), 1L)[[1L]], c(0L, 1L))
@@ -185,7 +185,7 @@ test_that("held-out multi-GPU KNN stays resident until host handoff", {
         expect_equal(dim(result$projection$layout), c(4L, 2L))
     },
     massive_cuda_select_cpp = function(...) NULL,
-    massive_cuda_memory_cpp = function() list(device = 0L),
+    massive_cuda_device_cpp = function() 0L,
     precompute_query_knn = function(...) gpu,
     fastembedr_is_gpu_knn = function(...) TRUE,
     fastembedr_gpu_knn_to_host = function(...) host,

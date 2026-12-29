@@ -111,7 +111,7 @@ full_backed_umap_init <- function(data, paths, dimensions, backend,
             seed = seed, devices = devices))
     } else ""
     if (initializer == "cuda" && length(devices)) {
-        previous <- massive_cuda_memory_cpp()$device
+        previous <- massive_cuda_device_cpp()
         on.exit(massive_cuda_select_cpp(previous), add = TRUE)
         massive_cuda_select_cpp(devices[[1L]])
     }

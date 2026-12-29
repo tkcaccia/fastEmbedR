@@ -650,7 +650,7 @@ run_landmark_umap <- function(data, landmarks, n_neighbors, n_components,
             "Resident landmark UMAP needs NCCL for multi-GPU use.",
             call. = FALSE)
         state$gpu_identity <- massive_cuda_device_uuids(devices)
-        previous <- massive_cuda_memory_cpp()$device
+        previous <- massive_cuda_device_cpp()
         on.exit(massive_cuda_select_cpp(previous), add = TRUE)
         massive_cuda_select_cpp(devices[[1L]])
     }

@@ -93,7 +93,7 @@ massive_leiden_refine_result <- function(result, graph, parent,
     if (identical(backend, "cuda")) {
         result$resources$cuda_state_bytes <-
             36 * graph$n_vertices + 4 * parent$n_communities
-        result$gpu_devices <- as.integer(massive_cuda_memory_cpp()$device)
+        result$gpu_devices <- as.integer(massive_cuda_device_cpp())
         result$gpu_identity <- massive_cuda_device_uuids(
             result$gpu_devices)
     }
@@ -419,7 +419,7 @@ massive_leiden_result <- function(graph, path, fitted, score,
     if (result$cpu_workers_effective > 1L)
         result$parallel_stage <- "row_candidate_preparation"
     if (identical(backend, "cuda")) {
-        result$gpu_devices <- as.integer(massive_cuda_memory_cpp()$device)
+        result$gpu_devices <- as.integer(massive_cuda_device_cpp())
         result$gpu_identity <- massive_cuda_device_uuids(
             result$gpu_devices)
     }

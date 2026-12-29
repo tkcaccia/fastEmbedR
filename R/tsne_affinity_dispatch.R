@@ -166,7 +166,7 @@ run_opentsne_materialized_request <- function(request) {
         request$devices
     )
     if (length(request$devices) == 1L) {
-        out$gpu_devices <- massive_cuda_memory_cpp()$device
+        out$gpu_devices <- massive_cuda_device_cpp()
         if (!isTRUE(out$gpu_devices == request$devices)) stop(
             "CUDA t-SNE returned on a different device.", call. = FALSE)
     }

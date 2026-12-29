@@ -471,7 +471,7 @@ run_massive_umap_graph <- function(data, init, output, n_components,
 massive_auto_cuda_free <- function(devices, rows) {
     selected <- massive_validate_devices(devices, "cuda", rows)
     if (is.null(selected)) return(massive_cuda_memory_cpp()$free_bytes)
-    original <- massive_cuda_memory_cpp()$device
+    original <- massive_cuda_device_cpp()
     on.exit(massive_cuda_select_cpp(original))
     min(vapply(selected, function(device) {
         massive_cuda_select_cpp(device)

@@ -980,7 +980,7 @@ run_faissr_cuda_cagra <- function(data, k, method, metric, output,
             getOption("faissR.cuvs_cagra_profile")
         if (is.null(cagra_profile) && !identical(as.integer(devices), 0L))
             stop("Unprofiled CAGRA requires CUDA device 0.", call. = FALSE)
-        previous <- massive_cuda_memory_cpp()$device
+        previous <- massive_cuda_device_cpp()
         on.exit(massive_cuda_select_cpp(previous), add = TRUE)
         massive_cuda_select_cpp(devices[[1L]])
     }

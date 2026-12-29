@@ -446,7 +446,7 @@ test_that("CUDA UMAP defers only fresh corrections for a private host KNN", {
     omit <- FALSE
     local_mocked_bindings(
         massive_nccl_available_cpp = function() TRUE,
-        massive_cuda_memory_cpp = function() list(device = 0L),
+        massive_cuda_device_cpp = function() 0L,
         massive_validate_devices = function(devices, ...) devices,
         massive_cuda_device_uuids = function(devices) as.character(devices),
         umap_cuda_optimize_csr_multigpu_cpp = function(...) {

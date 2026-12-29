@@ -262,6 +262,11 @@ extern "C" const char* fastembedr_massive_pca_cuda_error() {
   return pca_error.c_str();
 }
 
+extern "C" int fastembedr_massive_cuda_current_device(int* device) {
+  pca_error.clear();
+  return check(cudaGetDevice(device), "CUDA device query");
+}
+
 extern "C" int fastembedr_massive_pca_cuda_memory(
     std::size_t* free_bytes, std::size_t* total_bytes, int* device) {
   pca_error.clear();
@@ -270,7 +275,7 @@ extern "C" int fastembedr_massive_pca_cuda_memory(
     pca_error = "Invalid CUDA memory query output.";
     return 1;
   }
-  return check(cudaGetDevice(device), "CUDA PCA device query") ||
+  return fastembedr_massive_cuda_current_device(device) ||
     check(cudaMemGetInfo(free_bytes, total_bytes),
           "CUDA PCA memory query");
 }

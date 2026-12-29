@@ -474,7 +474,7 @@ massive_tsne_devices <- function(devices, backend, rows) {
     selected <- massive_validate_devices(devices, backend, rows)
     if (backend != "cuda") return(NULL)
     if (is.null(selected)) selected <- as.integer(
-        massive_cuda_memory_cpp()$device)
+        massive_cuda_device_cpp())
     if (length(selected) > 1L &&
             !isTRUE(massive_nccl_available_cpp())) stop(
         "Multi-GPU t-SNE requires NCCL; ",

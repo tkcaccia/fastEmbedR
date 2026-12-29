@@ -108,7 +108,7 @@ with_tsne_devices <- function(settings, n, fit) {
     if (is.null(settings$devices)) return(fit(settings))
     settings$devices <- massive_validate_devices(
         settings$devices, settings$backend, n)
-    previous <- massive_cuda_memory_cpp()$device
+    previous <- massive_cuda_device_cpp()
     on.exit(massive_cuda_select_cpp(previous), add = TRUE)
     massive_cuda_select_cpp(settings$devices[[1L]])
     fit(settings)
