@@ -94,20 +94,12 @@ static int tsne_exchange_incoming(MassiveTsneMultiCudaContext& ctx) {
     const auto total = std::size_t(source.rows) * source.k;
     for (std::size_t p = 0; p < total; p += capacity) {
       const int size = int(std::min(capacity, total - p));
-      if (massive_umap_nccl_check(ncclGroupStart(),
-          "start t-SNE ID exchange")) return 1;
-      int error = 0;
-      for (int r = 0; r < ranks; ++r) {
+      if (tsne_nccl_group(ctx, "exchange t-SNE ID tile", [&](int r) {
         auto* w = ctx.workers[r];
         auto* tile = reinterpret_cast<int*>(w->current);
-        error |= massive_umap_nccl_check(ncclBroadcast(
-          r == owner ? source.indices + p : tile, tile, size,
-          ncclInt32, owner, ctx.comms[r], w->stream),
-          "exchange t-SNE ID tile");
-      }
-      error |= massive_umap_nccl_check(ncclGroupEnd(),
-        "end t-SNE ID exchange");
-      if (error) return 1;
+        return ncclBroadcast(r == owner ? source.indices + p : tile,
+          tile, size, ncclInt32, owner, ctx.comms[r], w->stream);
+      })) return 1;
       for (int r = 0; r < ranks; ++r) {
         if (check_cuda(cudaSetDevice(ctx.devices[r]), "ID owner")) return 1;
         auto* w = ctx.workers[r];
@@ -187,18 +179,12 @@ static int tsne_prepare_incoming(MassiveTsneMultiCudaContext& ctx,
         w->gradient), s.rows, s.k, s.offset);
     if (check_cuda(cudaGetLastError(), "count incoming IDs")) return 1;
   }
-  if (massive_umap_nccl_check(ncclGroupStart(),
-      "start t-SNE counts")) return 1;
-  int error = 0;
-  for (int r = 0; r < ranks; ++r) {
+  if (tsne_nccl_group(ctx, "reduce t-SNE counts", [&](int r) {
     auto* w = ctx.workers[r];
     auto* count = reinterpret_cast<TsneOffset*>(w->gradient);
-    error |= massive_umap_nccl_check(ncclReduceScatter(
-      count, count + r * block, block, ncclUint64, ncclSum,
-      ctx.comms[r], w->stream), "reduce t-SNE counts");
-  }
-  error |= massive_umap_nccl_check(ncclGroupEnd(), "end t-SNE counts");
-  if (error) return 1;
+    return ncclReduceScatter(count, count + r * block, block, ncclUint64,
+      ncclSum, ctx.comms[r], w->stream);
+  })) return 1;
   std::vector<TsneOffset> entries(ranks);
   for (int r = 0; r < ranks; ++r) {
     auto& s = ctx.knn_shards[r];

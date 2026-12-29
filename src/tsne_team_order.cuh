@@ -90,21 +90,15 @@ __global__ void order_layout(const float2* layout, const int* perm,
 // parallel. All iterations use the existing canonical layout exchange.
 static int share(MassiveTsneMultiCudaContext& ctx, bool sorted) {
   const auto count = std::size_t(ctx.block_rows);
-  if (massive_umap_nccl_check(ncclGroupStart(), "begin t-SNE order"))
-    return 1;
-  int bad = 0;
-  for (std::size_t r = 0; r < ctx.devices.size(); ++r) {
+  return tsne_nccl_group(ctx, "exchange t-SNE row keys", [&](int r) {
     auto& w = *ctx.workers[r];
     int* here = reinterpret_cast<int*>(w.current);
     const auto base = sorted ? ctx.devices.size() * count : 0;
     int* from = here + base + r * count;
     int* into = sorted ? ctx.knn_shards[r].order : here;
-    bad |= massive_umap_nccl_check(ncclAllGather(
-      from, into, count, ncclInt32, ctx.comms[r], w.stream),
-      "exchange t-SNE row keys");
-  }
-  bad |= massive_umap_nccl_check(ncclGroupEnd(), "end t-SNE order");
-  return bad;
+    return ncclAllGather(from, into, count, ncclInt32, ctx.comms[r],
+      w.stream);
+  });
 }
 
 static int prepare(MassiveTsneMultiCudaContext& ctx) {

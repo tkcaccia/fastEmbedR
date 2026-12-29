@@ -62,17 +62,12 @@ static int tsne_pack_owner_grid(MassiveTsneMultiCudaContext& ctx) {
 static int tsne_interpolate_owner_grid(MassiveTsneMultiCudaContext& ctx) {
   auto& root = *ctx.workers[0];
   const auto grid = root.grid_stream.get();
-  if (massive_umap_nccl_check(ncclGroupStart(), "start grid sharing"))
-    return 1;
-  int error = 0;
-  for (int r = 0; r < int(ctx.devices.size()); ++r) {
+  if (tsne_nccl_group(ctx, "share t-SNE grid", [&](int r) {
     float* buffer = tsne_grid_buffer(ctx, r);
-    error |= massive_umap_nccl_check(ncclBroadcast(
-      buffer, buffer, ctx.grid_bytes, ncclUint8, 0, ctx.comms[r],
-      r ? ctx.workers[r]->stream : grid), "share t-SNE grid");
-  }
-  error |= massive_umap_nccl_check(ncclGroupEnd(), "end grid sharing");
-  if (error || check_cuda(cudaSetDevice(ctx.devices[0]), "grid root") ||
+    return ncclBroadcast(buffer, buffer, ctx.grid_bytes, ncclUint8, 0,
+      ctx.comms[r], r ? ctx.workers[r]->stream : grid);
+  })) return 1;
+  if (check_cuda(cudaSetDevice(ctx.devices[0]), "grid root") ||
       check_cuda(cudaEventRecord(ctx.grid_sent, grid), "grid sent") ||
       check_cuda(cudaStreamWaitEvent(root.stream, ctx.grid_sent, 0),
         "wait for grid broadcast")) return 1;

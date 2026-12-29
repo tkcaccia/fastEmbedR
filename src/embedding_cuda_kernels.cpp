@@ -10227,8 +10227,10 @@ struct MassiveTsneMultiCudaContext {
   std::size_t grid_bytes = 0;
   cudaEvent_t grid_packed = nullptr, grid_sent = nullptr;
   double pack_seconds = 0.0, broadcast_seconds = 0.0;
+  bool collectives_pending = false;
 };
 
+#include "tsne_nccl_group.cuh"
 #include "tsne_owned_grid.cuh"
 
 // Wait for the one global FFT only after launching every attraction shard.
@@ -10247,6 +10249,7 @@ static int tsne_grid_join(MassiveTsneMultiCudaContext& ctx) {
 extern "C" void fastembedr_massive_tsne_multigpu_destroy(void* raw) {
   auto* ctx = static_cast<MassiveTsneMultiCudaContext*>(raw);
   if (ctx == nullptr) return;
+  tsne_abort_pending(*ctx);
   for (std::size_t rank = 0; rank < ctx->devices.size(); ++rank) {
     cudaSetDevice(ctx->devices[rank]);
     if (ctx->workers[rank] != nullptr) {
@@ -10796,28 +10799,16 @@ extern "C" int fastembedr_massive_tsne_multigpu_finish(
   }
   const auto count = static_cast<std::size_t>(ctx->block_rows) *
     ctx->dimensions;
-  int failed = 0;
   if (ctx->grid_bytes) {
     if (tsne_interpolate_owner_grid(*ctx)) return 1;
   } else {
     // Add each row's repulsion exactly once, after this rank's attraction.
     if (ctx->workers[0]->grid_stream.get() && tsne_grid_join(*ctx)) return 1;
-    if (massive_umap_nccl_check(ncclGroupStart(),
-          "ncclGroupStart(t-SNE reduce)")) return 1;
-    for (int rank = 0; rank < static_cast<int>(ctx->devices.size());
-         ++rank) {
-      failed |= check_cuda(cudaSetDevice(ctx->devices[rank]),
-        "cudaSetDevice(t-SNE reduce)");
-      if (!failed) failed |= massive_umap_nccl_check(
-        ncclReduceScatter(ctx->workers[rank]->gradient,
-          ctx->workers[rank]->gradient + rank * count,
-          count, ncclFloat32, ncclSum, ctx->comms[rank],
-          ctx->workers[rank]->stream),
-        "ncclReduceScatter(t-SNE gradient)");
-    }
-    failed |= massive_umap_nccl_check(ncclGroupEnd(),
-      "ncclGroupEnd(t-SNE reduce)");
-    if (failed) return 1;
+    if (tsne_nccl_group(*ctx, "reduce t-SNE gradient", [&](int rank) {
+      auto* w = ctx->workers[rank];
+      return ncclReduceScatter(w->gradient, w->gradient + rank * count,
+        count, ncclFloat32, ncclSum, ctx->comms[rank], w->stream);
+    })) return 1;
   }
   for (int rank = 0; rank < static_cast<int>(ctx->devices.size());
        ++rank) {
@@ -10860,28 +10851,14 @@ extern "C" int fastembedr_massive_tsne_multigpu_finish(
             "tsne_finalize_mean_kernel(t-SNE owner)")) return 1;
     }
   }
-  if (massive_umap_nccl_check(ncclGroupStart(),
-        "ncclGroupStart(t-SNE mean)")) return 1;
-  failed = 0;
-  for (int rank = 0; rank < static_cast<int>(ctx->devices.size());
-       ++rank) {
-    failed |= check_cuda(cudaSetDevice(ctx->devices[rank]),
-      "cudaSetDevice(t-SNE mean)");
-    if (!failed) failed |= massive_umap_nccl_check(
-      ncclAllReduce(ctx->dimensions == 3 ?
-          ctx->workers[rank]->center3d :
-          static_cast<void*>(ctx->workers[rank]->stats),
-        ctx->dimensions == 3 ?
-          ctx->workers[rank]->center3d :
-          static_cast<void*>(ctx->workers[rank]->stats),
-        ctx->dimensions, ctx->dimensions == 3 ?
-          ncclFloat32 : ncclFloat64, ncclSum,
-        ctx->comms[rank], ctx->workers[rank]->stream),
-      "ncclAllReduce(t-SNE mean)");
-  }
-  failed |= massive_umap_nccl_check(ncclGroupEnd(),
-    "ncclGroupEnd(t-SNE mean)");
-  if (failed) return 1;
+  if (tsne_nccl_group(*ctx, "reduce t-SNE mean", [&](int rank) {
+    auto* w = ctx->workers[rank];
+    void* center = ctx->dimensions == 3 ?
+      w->center3d : static_cast<void*>(w->stats);
+    return ncclAllReduce(center, center, ctx->dimensions,
+      ctx->dimensions == 3 ? ncclFloat32 : ncclFloat64, ncclSum,
+      ctx->comms[rank], w->stream);
+  })) return 1;
   for (int rank = 0; rank < static_cast<int>(ctx->devices.size());
        ++rank) {
     if (check_cuda(cudaSetDevice(ctx->devices[rank]),
@@ -10905,22 +10882,11 @@ extern "C" int fastembedr_massive_tsne_multigpu_finish(
           ctx->knn_shards[rank].centered, worker->stream),
           "record t-SNE centered layout")) return 1;
   }
-  if (massive_umap_nccl_check(ncclGroupStart(),
-        "ncclGroupStart(t-SNE gather)")) return 1;
-  failed = 0;
-  for (int rank = 0; rank < static_cast<int>(ctx->devices.size());
-       ++rank) {
-    failed |= check_cuda(cudaSetDevice(ctx->devices[rank]),
-      "cudaSetDevice(t-SNE gather)");
-    if (!failed) failed |= massive_umap_nccl_check(
-      ncclAllGather(ctx->workers[rank]->current + rank * count,
-        ctx->workers[rank]->current, count, ncclFloat32,
-        ctx->comms[rank], ctx->workers[rank]->stream),
-      "ncclAllGather(t-SNE layout)");
-  }
-  failed |= massive_umap_nccl_check(ncclGroupEnd(),
-    "ncclGroupEnd(t-SNE gather)");
-  if (failed) return 1;
+  if (tsne_nccl_group(*ctx, "gather t-SNE layout", [&](int rank) {
+    auto* w = ctx->workers[rank];
+    return ncclAllGather(w->current + rank * count, w->current, count,
+      ncclFloat32, ctx->comms[rank], w->stream);
+  })) return 1;
   // Queue every marker before the first host wait.
   if (ctx->grid_bytes) {
     for (std::size_t rank = 0; rank < ctx->devices.size(); ++rank) {
@@ -10945,6 +10911,7 @@ extern "C" int fastembedr_massive_tsne_multigpu_finish(
     }
     if (ctx->grid_bytes && tsne_time_owner_grid(*ctx, rank)) return 1;
   }
+  ctx->collectives_pending = false;
   return check_cuda(cudaSetDevice(ctx->previous_device),
     "cudaSetDevice(t-SNE restore)");
 }
@@ -10980,24 +10947,12 @@ extern "C" int fastembedr_massive_tsne_multigpu_gather_state(
   const auto count = static_cast<std::size_t>(ctx->block_rows) *
     ctx->dimensions;
   for (int field = 1; field <= 2; ++field) {
-    if (massive_umap_nccl_check(ncclGroupStart(),
-          "ncclGroupStart(t-SNE state)")) return 1;
-    int failed = 0;
-    for (int rank = 0; rank < static_cast<int>(ctx->devices.size());
-         ++rank) {
-      failed |= check_cuda(cudaSetDevice(ctx->devices[rank]),
-        "cudaSetDevice(t-SNE state)");
-      float* values = field == 1 ? ctx->workers[rank]->update :
-        ctx->workers[rank]->gains;
-      if (!failed) failed |= massive_umap_nccl_check(
-        ncclAllGather(values + rank * count, values, count,
-          ncclFloat32, ctx->comms[rank],
-          ctx->workers[rank]->stream),
-        "ncclAllGather(t-SNE state)");
-    }
-    failed |= massive_umap_nccl_check(ncclGroupEnd(),
-      "ncclGroupEnd(t-SNE state)");
-    if (failed) return 1;
+    if (tsne_nccl_group(*ctx, "gather t-SNE state", [&](int rank) {
+      auto* w = ctx->workers[rank];
+      float* values = field == 1 ? w->update : w->gains;
+      return ncclAllGather(values + rank * count, values, count,
+        ncclFloat32, ctx->comms[rank], w->stream);
+    })) return 1;
   }
   for (int rank = 0; rank < static_cast<int>(ctx->devices.size());
        ++rank) {
@@ -11006,6 +10961,7 @@ extern "C" int fastembedr_massive_tsne_multigpu_gather_state(
         check_cuda(cudaStreamSynchronize(ctx->workers[rank]->stream),
           "cudaStreamSynchronize(t-SNE state)")) return 1;
   }
+  ctx->collectives_pending = false;
   return check_cuda(cudaSetDevice(ctx->previous_device),
     "cudaSetDevice(t-SNE restore)");
 }
