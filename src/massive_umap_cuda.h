@@ -3,6 +3,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <chrono>
+#include <vector>
 
 // A UMAP optimizer edge contains two IDs and the exact sampling period.
 // Fuzzy weights are needed to derive this schedule and to initialize the
@@ -10,9 +13,6 @@
 constexpr std::size_t kUmapCudaScheduleBytes =
   2u * sizeof(int) + sizeof(float);
 constexpr int kUmapOwnerTeam = 4;
-#ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
-#include <vector>
-#endif
 
 constexpr std::size_t kSpectralTransferValues = 1024 * 1024;
 constexpr std::size_t kSpectralWorkspace = 4 * 1024 * 1024;
@@ -198,13 +198,35 @@ extern "C" double fastembedr_massive_umap_multigpu_collective_seconds(
 extern "C" int fastembedr_massive_umap_multigpu_download(
     void* context, int first, int rows, float* layout);
 extern "C" void fastembedr_massive_umap_multigpu_destroy(void* context);
+// Own a communication team for one fit. Never expose it to R.
+struct UmapEarlyTeam {
+  std::chrono::steady_clock::time_point origin;
+  double join_offset = 0;
+  std::vector<double> trace;
+  std::unique_ptr<void, void (*)(void*)> owner{nullptr, nullptr};
+  double seconds = 0;
+  std::size_t reserved = 0;
+  std::size_t basis_bytes = 0;
+  double basis_seconds = 0;
+};
+
+UmapEarlyTeam umap_start_team(const int* devices, int cards,
+    int n, int k, unsigned seed);
+
+struct UmapSetupTimes {
+  double device_checks = 0;
+  double nccl_startup = 0;
+  double allocation_and_upload = 0;
+};
+
 // Returns 2 when a shard exceeds its available workspace budget.
 extern "C" int fastembedr_cuda_umap_wide_init(
     int n, const double* offsets, const int* neighbors,
     const int* weight_bits, int iterations, unsigned int seed,
     const int* devices, int cards, double device_limit, float* output,
     int* shard_rows, double* shard_edges, double* clocks,
-    void** retained = nullptr, double layout_scale = 0.0);
+    UmapSetupTimes* setup, void** retained = nullptr,
+    double layout_scale = 0.0, void* early_team = nullptr);
 // Borrowed, one-based, one-slot repairs. Only the native graph build
 // reads the validated arrays, before the originating R call returns.
 struct UmapNeighborCorrections {

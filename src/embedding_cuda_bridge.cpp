@@ -9,7 +9,15 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
+
+#if defined(FASTEMBEDR_HAS_CUDA) && defined(FASTEMBEDR_HAS_NCCL)
+#include <cuda_runtime_api.h>
+#if CUDART_VERSION >= 12050
+#include <cudaTypedefs.h>
+#endif
+#endif
 
 #include "umap_resident_repairs.h"
 #include "csr_edge_tiles.h"
@@ -437,6 +445,42 @@ NumericMatrix umap_cuda_optimize_csr_cpp(IntegerVector offsets,
 #if defined(FASTEMBEDR_HAS_CUDA) && defined(FASTEMBEDR_HAS_NCCL)
 namespace {
 
+#if CUDART_VERSION >= 12050
+// Resolve the same process-visible ordinals and MIG-aware UUIDs as gpuinfo.
+// Query only the requested devices and keep the caller's CUDA device current.
+Rcpp::CharacterVector resident_cuda_uuids(IntegerVector devices) {
+  auto driver = [](const char* name) {
+    void* entry = nullptr;
+    if (cudaGetDriverEntryPointByVersion(name, &entry, 11040,
+          cudaEnableDefault) != cudaSuccess || !entry)
+      Rcpp::stop("Cannot resolve CUDA device identity API.");
+    return entry;
+  };
+  const auto get = reinterpret_cast<PFN_cuDeviceGet_v2000>(
+    driver("cuDeviceGet"));
+  const auto uuid = reinterpret_cast<PFN_cuDeviceGetUuid_v11040>(
+    driver("cuDeviceGetUuid"));
+  constexpr auto hex = "0123456789ABCDEF";
+  Rcpp::CharacterVector ids(devices.size());
+  for (R_xlen_t rank = 0; rank < devices.size(); ++rank) {
+    CUdevice device;
+    CUuuid raw;
+    if (get(&device, devices[rank]) != CUDA_SUCCESS ||
+        uuid(&raw, device) != CUDA_SUCCESS)
+      Rcpp::stop("Could not identify a selected CUDA device.");
+    std::string id = "GPU-";
+    for (int i = 0; i < 16; ++i) {
+      if (i == 4 || i == 6 || i == 8 || i == 10) id += '-';
+      const auto byte = static_cast<unsigned char>(raw.bytes[i]);
+      id += hex[byte >> 4];
+      id += hex[byte & 15];
+    }
+    ids[rank] = id;
+  }
+  return ids;
+}
+#endif
+
 void resident_umap_check(int status) {
   if (status != 0) Rcpp::stop(std::string(
     "Resident multi-GPU UMAP failed: ") +
@@ -511,6 +555,13 @@ std::uint64_t resident_umap_rank_epoch(
   return visits;
 }
 
+List umap_setup_seconds(const UmapSetupTimes& setup) {
+  return List::create(
+    Rcpp::Named("device_checks") = setup.device_checks,
+    Rcpp::Named("nccl_startup") = setup.nccl_startup,
+    Rcpp::Named("allocation_and_upload") = setup.allocation_and_upload);
+}
+
 }  // namespace
 #endif
 
@@ -540,10 +591,12 @@ SEXP umap_cuda_init_csr_wide_cpp(
     Rcpp::Named("diffusion") = 0.0,
     Rcpp::Named("download") = 0.0,
     Rcpp::Named("max_device_workspace_bytes") = 0.0);
+  UmapSetupTimes setup;
   const int status = fastembedr_cuda_umap_wide_init(n, graph.wide_offsets,
     graph.neighbors, graph.float_weights, iterations,
     static_cast<unsigned int>(seed), devices.begin(), devices.size(),
-    device_limit, layout.data(), rows.begin(), edges.begin(), clocks.begin());
+    device_limit, layout.data(), rows.begin(), edges.begin(), clocks.begin(),
+    &setup);
   if (status == 2) return R_NilValue;
   resident_umap_check(status);
   NumericMatrix result(n, 2);
@@ -554,7 +607,9 @@ SEXP umap_cuda_init_csr_wide_cpp(
   }
   return List::create(Rcpp::Named("layout") = result,
     Rcpp::Named("device_rows") = rows, Rcpp::Named("device_edges") = edges,
-    Rcpp::Named("resources") = clocks);
+    Rcpp::Named("resources") = clocks,
+    Rcpp::Named("setup_seconds") = umap_setup_seconds(setup),
+    Rcpp::Named("csr_uploaded") = true);
 #else
   Rcpp::stop("Resident CUDA wide UMAP initialization requires CUDA and NCCL.");
 #endif
@@ -570,7 +625,8 @@ List umap_cuda_optimize_csr_multigpu_cpp(
     IntegerVector devices, int diffusion_iterations = 0,
     double diffusion_scale = 0.0, double device_limit = 0.0,
     int knn_col_start = -1, int knn_width = 0, double host_limit = 0.0,
-    Rcpp::Nullable<Rcpp::List> neighbor_corrections = R_NilValue) {
+    Rcpp::Nullable<Rcpp::List> neighbor_corrections = R_NilValue,
+    Rcpp::Nullable<Rcpp::Function> connectivity = R_NilValue) {
 #if defined(FASTEMBEDR_HAS_CUDA) && defined(FASTEMBEDR_HAS_NCCL)
   const bool from_knn = knn_col_start >= 0;
   const bool diffuse = diffusion_iterations > 0;
@@ -593,6 +649,12 @@ List umap_cuda_optimize_csr_multigpu_cpp(
       (init.nrow() != indices.nrow() || init.ncol() != 2)) {
     Rcpp::stop("Expected one 2D coordinate per CUDA graph row.");
   }
+  const bool overlap = connectivity.isNotNull();
+  if (overlap && (!from_knn || !diffuse || devices.size() < 2 ||
+      std::isfinite(device_limit)))
+    Rcpp::stop("Early CUDA UMAP setup requires automatic device memory.");
+  UmapEarlyTeam team;
+  double startup_wait = 0;
   double optimizer_limit = device_limit;
   const int n = from_knn ? indices.nrow() :
     reuse_csr ? static_cast<int>(XLENGTH(offsets) - 1) : init.nrow();
@@ -618,7 +680,6 @@ List umap_cuda_optimize_csr_multigpu_cpp(
   RetainedGraph retained(nullptr, fastembedr_cuda_umap_wide_graph_destroy);
   double initialization_seconds = 0;
   Rcpp::List initialization_resources;
-  std::vector<float> layout;
   if (reuse_csr) {
     if (!from_knn && (!graph.wide_offsets || !graph.float_weights)) {
       Rcpp::stop("Retained CUDA UMAP requires wide float32 CSR.");
@@ -629,6 +690,7 @@ List umap_cuda_optimize_csr_multigpu_cpp(
         sorted.end()) Rcpp::stop("Expected distinct CUDA UMAP devices.");
     if (from_knn) {
       const auto started = std::chrono::steady_clock::now();
+      double connectivity_seconds = 0;
       if (!Rf_isS4(weights) || !Rcpp::S4(weights).is("float32")) {
         Rcpp::stop("CUDA fuzzy graph requires float32 KNN distances.");
       }
@@ -642,6 +704,24 @@ List umap_cuda_optimize_csr_multigpu_cpp(
       const auto count = static_cast<std::size_t>(knn_width) * n;
       const auto* ids = indices.begin() + first;
       const auto* values = bits.begin() + first;
+      std::future<UmapEarlyTeam> pending;
+      if (overlap) {
+        // No R objects cross the thread boundary. The last future joins
+        // even when the host validation throws before get().
+        std::vector<int> order(devices.begin(), devices.end());
+        pending = std::async(std::launch::async,
+          [order, n, knn_width, seed]() {
+            return umap_start_team(order.data(), order.size(),
+              n, knn_width, seed);
+          });
+        Rcpp::Function check(connectivity.get());
+        const auto before = std::chrono::steady_clock::now();
+        diffusion_iterations = Rcpp::as<int>(check());
+        connectivity_seconds = std::chrono::duration<double>(
+          std::chrono::steady_clock::now() - before).count();
+        if (diffusion_iterations < 1)
+          Rcpp::stop("Missing UMAP connectivity decision.");
+      }
       int lowest = knn_col_start == 1 && indices(0, 0) == 0 ? 0 : n;
       int highest = 0;
       for (std::size_t i = 0; i < count; ++i) {
@@ -657,6 +737,14 @@ List umap_cuda_optimize_csr_multigpu_cpp(
         neighbor_corrections, n, knn_width, base, ids, values);
       double repair_staging = 0.0;
       const auto checked = std::chrono::steady_clock::now();
+      if (overlap) {
+        team = pending.get();
+        team.join_offset = std::chrono::duration<double>(
+          checked - team.origin).count();
+        startup_wait = std::chrono::duration<double>(
+          std::chrono::steady_clock::now() - checked).count();
+        // The builder now measures free VRAM with the team already live.
+      }
       NumericVector graph_edges(devices.size()), routed(devices.size());
       NumericVector graph_times(3);
       graph_times.names() = Rcpp::CharacterVector::create(
@@ -692,9 +780,11 @@ List umap_cuda_optimize_csr_multigpu_cpp(
         Rcpp::Named("membership_parameters_reused") = true,
         Rcpp::Named("stages") = graph_times,
         Rcpp::Named("input_check_seconds") =
-          std::chrono::duration<double>(checked - started).count(),
+          std::chrono::duration<double>(checked - started).count() -
+            connectivity_seconds,
         Rcpp::Named("seconds") = std::chrono::duration<double>(
-          std::chrono::steady_clock::now() - started).count());
+          std::chrono::steady_clock::now() - started).count() -
+            connectivity_seconds - startup_wait);
     }
   }
   if (diffuse) {
@@ -704,16 +794,17 @@ List umap_cuda_optimize_csr_multigpu_cpp(
       "setup_upload", "diffusion", "scale_on_device",
       "max_device_workspace_bytes");
     void* raw_graph = retained.get();
+    UmapSetupTimes setup;
     const auto start = std::chrono::steady_clock::now();
     const int status = fastembedr_cuda_umap_wide_init(n, graph.wide_offsets,
       graph.neighbors, graph.float_weights, diffusion_iterations, seed,
       devices.begin(), devices.size(), device_limit, nullptr,
-      init_rows.begin(), init_edges.begin(), times.begin(), &raw_graph,
-      diffusion_scale);
+      init_rows.begin(), init_edges.begin(), times.begin(), &setup, &raw_graph,
+      diffusion_scale, team.owner.get());
     if (status == 2) Rcpp::stop("Retained CUDA CSR exceeds the device budget.");
     resident_umap_check(status);
     if (!from_knn) retained.reset(raw_graph);
-    initialization_seconds = std::chrono::duration<double>(
+    initialization_seconds = startup_wait + std::chrono::duration<double>(
       std::chrono::steady_clock::now() - start).count();
     initialization_resources = List::create(
       Rcpp::Named("device_rows") = init_rows,
@@ -722,18 +813,22 @@ List umap_cuda_optimize_csr_multigpu_cpp(
       Rcpp::Named("normalization") = devices.size() > 1 ?
         "sharded_global_moments" : "device_global_moments",
       Rcpp::Named("nccl_reused_in_optimizer") = devices.size() > 1,
-      Rcpp::Named("resources") = times);
-  } else {
-    layout.resize(static_cast<std::size_t>(n) * dimensions);
-    for (int row = 0; row < n; ++row) {
-      for (int axis = 0; axis < dimensions; ++axis) {
-        const double value = init(row, axis);
-        if (!std::isfinite(static_cast<float>(value))) {
-          Rcpp::stop("Resident UMAP initialization is non-finite.");
-        }
-        layout[static_cast<std::size_t>(row) * dimensions + axis] =
-          static_cast<float>(value);
-      }
+      Rcpp::Named("resources") = times,
+      Rcpp::Named("setup_seconds") = umap_setup_seconds(setup),
+      Rcpp::Named("csr_uploaded") = !from_knn);
+    if (overlap) {
+      initialization_resources["early_team"] = List::create(
+        Rcpp::Named("seconds") = team.seconds,
+        Rcpp::Named("wait_seconds") = startup_wait,
+        Rcpp::Named("basis_seconds") = team.basis_seconds,
+        Rcpp::Named("basis_bytes_per_device") =
+          static_cast<double>(team.basis_bytes),
+        Rcpp::Named("max_free_drop_bytes") =
+          static_cast<double>(team.reserved));
+      initialization_resources["startup_trace"] = List::create(
+        Rcpp::Named("devices") = devices,
+        Rcpp::Named("join_offset") = team.join_offset,
+        Rcpp::Named("end_seconds") = team.trace);
     }
   }
   const double contributions = static_cast<double>(nnz) *
@@ -771,13 +866,27 @@ List umap_cuda_optimize_csr_multigpu_cpp(
   std::unique_ptr<void, decltype(
       &fastembedr_massive_umap_multigpu_destroy)> context(
     raw, fastembedr_massive_umap_multigpu_destroy);
-  constexpr int transfer_rows = 1000000;
-  for (int first = 0; !diffuse && first < n; ) {
-    const int rows = std::min(transfer_rows, n - first);
-    resident_umap_check(fastembedr_massive_umap_multigpu_upload(
-      context.get(), first, rows, layout.data() +
-        static_cast<std::size_t>(first) * dimensions));
-    first += rows;
+  // The device uses interleaved rows. Convert one transfer at a time
+  // rather than keeping a second complete host layout during the fit.
+  const int transfer_rows = std::min(n, 1000000);
+  std::vector<float> layout;
+  if (!diffuse) {
+    layout.resize(static_cast<std::size_t>(transfer_rows) * dimensions);
+    for (int first = 0; first < n; ) {
+      const int rows = std::min(transfer_rows, n - first);
+      for (int axis = 0; axis < dimensions; ++axis) {
+        const auto* in = init.begin() + static_cast<std::size_t>(axis) * n;
+        for (int row = 0; row < rows; ++row) {
+          const float value = static_cast<float>(in[first + row]);
+          if (!std::isfinite(value))
+            Rcpp::stop("Resident UMAP initialization is non-finite.");
+          layout[row * dimensions + axis] = value;
+        }
+      }
+      resident_umap_check(fastembedr_massive_umap_multigpu_upload(
+        context.get(), first, rows, layout.data()));
+      first += rows;
+    }
   }
   const int block_rows = (n - 1) / devices.size() + 1;
   std::vector<unsigned long long> rank_edges(devices.size());
@@ -838,45 +947,43 @@ List umap_cuda_optimize_csr_multigpu_cpp(
         context.get()));
     Rcpp::checkUserInterrupt();
   }
-  layout.resize(static_cast<std::size_t>(n) * dimensions);
-  for (int first = 0; first < n; ) {
-    const int rows = std::min(transfer_rows, n - first);
-    resident_umap_check(
-      fastembedr_massive_umap_multigpu_download(
-        context.get(), first, rows, layout.data() +
-          static_cast<std::size_t>(first) * dimensions));
-    first += rows;
-  }
-  for (const float value : layout) {
-    if (!std::isfinite(value)) {
-      Rcpp::stop("Resident CUDA UMAP produced nonfinite coordinates.");
+  const auto download_started = std::chrono::steady_clock::now();
+  layout.resize(static_cast<std::size_t>(transfer_rows) * dimensions);
+  auto download = [&](auto* output) {
+    for (int first = 0; first < n; ) {
+      const int rows = std::min(transfer_rows, n - first);
+      resident_umap_check(fastembedr_massive_umap_multigpu_download(
+        context.get(), first, rows, layout.data()));
+      for (int axis = 0; axis < dimensions; ++axis) {
+        auto* out = output + static_cast<std::size_t>(axis) * n + first;
+        for (int row = 0; row < rows; ++row) {
+          const float value = layout[row * dimensions + axis];
+          if (!std::isfinite(value))
+            Rcpp::stop("Resident CUDA UMAP produced nonfinite coordinates.");
+          if constexpr (std::is_same_v<decltype(output), int*>) {
+            std::memcpy(out + row, &value, sizeof(value));
+          } else {
+            out[row] = value;
+          }
+        }
+      }
+      first += rows;
     }
-  }
+  };
   Rcpp::RObject result;
   if (wide) {
-    Rcpp::IntegerMatrix payload(n, dimensions);
-    for (int row = 0; row < n; ++row) {
-      for (int axis = 0; axis < dimensions; ++axis) {
-        const float value = layout[
-          static_cast<std::size_t>(row) * dimensions + axis];
-        int bits;
-        std::memcpy(&bits, &value, sizeof(bits));
-        payload(row, axis) = bits;
-      }
-    }
+    Rcpp::IntegerMatrix payload = Rcpp::no_init(n, dimensions);
+    download(payload.begin());
     Rcpp::S4 packed("float32");
     packed.slot("Data") = payload;
     result = packed;
   } else {
-    Rcpp::NumericMatrix dense(n, dimensions);
-    for (int row = 0; row < n; ++row) {
-      for (int axis = 0; axis < dimensions; ++axis) {
-        dense(row, axis) = layout[
-          static_cast<std::size_t>(row) * dimensions + axis];
-      }
-    }
+    Rcpp::NumericMatrix dense = Rcpp::no_init(n, dimensions);
+    download(dense.begin());
     result = dense;
   }
+  const double download_seconds = std::chrono::duration<double>(
+    std::chrono::steady_clock::now() - download_started).count();
   Rcpp::List owner_update;
   if (from_knn && (exchanged || devices.size() == 1)) {
     const int gathers = devices.size() > 1 ? n_epochs : 0;
@@ -893,9 +1000,12 @@ List umap_cuda_optimize_csr_multigpu_cpp(
   }
   NumericMatrix phases(4, devices.size());
   fastembedr_massive_umap_multigpu_timings(context.get(), phases.begin());
-  return List::create(
+  auto out = List::create(
     Rcpp::Named("Y") = result,
     Rcpp::Named("device_phase_seconds") = phases,
+    Rcpp::Named("layout_transfer_buffer_bytes") =
+      static_cast<double>(layout.size() * sizeof(float)),
+    Rcpp::Named("layout_download_seconds") = download_seconds,
     Rcpp::Named("optimizer") =
       devices.size() > 1 ? "cuda_resident_umap_coordinated_nccl" :
       "cuda_resident_umap_coordinated",
@@ -916,6 +1026,10 @@ List umap_cuda_optimize_csr_multigpu_cpp(
     Rcpp::Named("synchronization_seconds") =
       fastembedr_massive_umap_multigpu_collective_seconds(
         context.get()));
+#if CUDART_VERSION >= 12050
+  out["gpu_identity"] = resident_cuda_uuids(devices);
+#endif
+  return out;
 #else
   Rcpp::stop("Resident multi-GPU UMAP requires CUDA and NCCL.");
 #endif

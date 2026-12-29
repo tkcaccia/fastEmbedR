@@ -512,3 +512,200 @@ test_that("a CUDA host CSR build receives the repaired host matrices", {
             backend = "cuda", devices = devices), "checked host CSR")
     }
 })
+
+mock_umap_screen <- function(patch, devices) {
+    if (!length(patch$rows)) {
+        patch$search_backend <- "none"
+        return(patch)
+    }
+    patch$search_backend <- "cuda_screen_cpu_exact"
+    patch$cuda <- list(devices = devices, workers = 2L, batches = 1L,
+        rows = c(50, 50), tiles = c(1, 1), survivors = c(2, 0),
+        h2d_bytes = c(404, 404), d2h_bytes = c(8, 8), device_limit = 0)
+    patch
+}
+
+test_that("UMAP requests CUDA repair only on eligible supplied graphs", {
+    skip_if_not_installed("float")
+    old <- options(memory_limit = "available", n.cores = 2L)
+    on.exit(options(old))
+    z <- neighbor_repair_fixture()
+    x <- float::fl(z$data)
+    graph <- z$nn
+    graph$distances <- float::fl(graph$distances)
+    state <- validate_umap_request("cuda", "fuzzy", 2L, NULL, FALSE)
+    local_mocked_bindings(massive_cuda_device_count_cpp = function() 2L,
+        massive_nccl_available_cpp = function() TRUE, .package = "fastEmbedR")
+    pick <- function(nn = graph, input = x, devices = 1:0, ...) {
+        cfg <- utils::modifyList(state, list(...))
+        umap_pending_repair(input, nn, graph, cfg, devices)$devices
+    }
+    expect_identical(pick(), 1:0)
+    expect_error(pick(devices = c(1L, 1L)), "distinct")
+    expect_error(pick(devices = c(0L, 2L)), "distinct")
+    expect_null(pick(NULL))
+    expect_null(pick(devices = 0L))
+    expect_null(pick(input = z$data))
+    expect_null(pick(n_threads = 1L))
+    expect_null(pick(backend = "cpu"))
+    expect_null(pick(graph_mode = "binary"))
+    expect_null(pick(n_components = 3L))
+    expect_null(pick(keep_knn = TRUE))
+    expect_null(pick(structure(graph, neighbor_repair = list())))
+    graph$neighbor_corrections <- list()
+    expect_null(pick())
+    graph$neighbor_corrections <- NULL
+    options(memory_limit = list(ram = "8GB", vram = "4GB"))
+    expect_null(pick())
+})
+
+test_that("resident UMAP checks device evidence and keeps CPU repair strict", {
+    patch <- list(rows = c(1, 2), idx = matrix(c(3, 4)), dist = matrix(1, 2),
+        scanned_zero_rows = 2, search_passes = 1L, groups = 2)
+    gpu <- mock_umap_screen(patch, 1:0)
+    check <- function(p, devices = 1:0)
+        checked_repair(p, list(n = 100L), 1L, 2L, devices, TRUE)
+    expect_identical(check(gpu)$cuda, gpu$cuda)
+    expect_error(check(gpu, NULL), "metadata")
+    expect_error(check(gpu, 0:1), "provenance")
+    bad <- gpu
+    bad$cuda$rows <- c(49, 51)
+    expect_error(check(bad), "provenance")
+    bad <- gpu
+    bad$cuda <- NULL
+    expect_error(check(bad), "provenance")
+    bad$search_backend <- "cpu_exact"
+    expect_error(check(bad), "provenance")
+    expect_identical(check(bad, NULL)$search_backend, "cpu_exact")
+    bad$search_passes <- 2L
+    expect_error(check(bad, NULL), "metadata")
+    gpu$search_passes <- 2L
+    expect_error(check(gpu), "provenance")
+    gpu$cuda$batches <- 2L
+    gpu$cuda$tiles <- c(2, 2)
+    expect_equal(check(gpu)$search_passes, 2)
+    gpu$search_passes <- 3L
+    expect_error(check(gpu), "counts")
+    empty <- list(rows = numeric(), idx = matrix(numeric(), 0, 1),
+        dist = matrix(numeric(), 0, 1), groups = 0, scanned_zero_rows = 0,
+        search_passes = 0L, search_backend = "none")
+    expect_identical(check(empty)$search_backend, "none")
+    expect_error(check(empty, NULL), "metadata")
+    empty$cuda <- gpu$cuda
+    expect_error(check(empty), "without groups")
+})
+
+test_that("CUDA host repair passes the validated one-slot patch to UMAP", {
+    skip_if_not_installed("float")
+    provider <- get0("faissr_duplicate_graph_repairs", asNamespace("faissR"))
+    skip_if_not(is.function(provider))
+    old <- options(memory_limit = "available")
+    on.exit(options(old))
+    z <- neighbor_repair_fixture()
+    x <- float::fl(z$data)
+    nn <- z$nn
+    nn$index_base <- 1L
+    nn$distances <- float::fl(nn$distances)
+    fixed <- repair_embedding_neighbors(x, nn, n.cores = 1L)
+    mock <- function(data, ids, d, slots, memory_limit, k, workers, devices) {
+        expect_identical(devices, 1:0)
+        expect_identical(slots, 1L)
+        expect_identical(workers, 2L)
+        patch <- provider(data, ids, d, slots, memory_limit, k, workers)
+        mock_umap_screen(patch, devices)
+    }
+    local_mocked_bindings(faissr_duplicate_graph_repairs = mock,
+        .package = "faissR")
+    local_mocked_bindings(massive_nccl_available_cpp = function() TRUE,
+        massive_cuda_device_count_cpp = function() 2L,
+        resident_umap_build_cuda = function(...) TRUE,
+        massive_cuda_device_uuids = function(...) c("B", "A"),
+        umap_cuda_optimize_csr_multigpu_cpp = function(...) {
+            check_umap_upload(list(...), nn, fixed)
+            list(Y = x, gpu_devices = 1:0, graph_build = list(
+                routing = "cuda_exchange", edges = 3000,
+                repair_upload_rows = 34L))
+        }, .package = "fastEmbedR")
+    fit <- umap(x, nn = nn, keep_knn = FALSE, n.cores = 2L,
+        devices = 1:0, backend = "cuda")
+    info <- fit$parameters$neighbor_repair
+    expect_identical(info$search_backend, "cuda_screen_cpu_exact")
+    expect_identical(info$cuda$devices, 1:0)
+    expect_null(fit$knn)
+})
+
+test_that("two CUDA devices match materialized one-slot UMAP corrections", {
+    skip_on_cran()
+    skip_if_not_installed("float")
+    skip_if_not(massive_nccl_available_cpp())
+    skip_if(massive_cuda_device_count_cpp() < 2L)
+    old <- options(memory_limit = "available")
+    on.exit(options(old))
+    z <- neighbor_repair_fixture()
+    x <- float::fl(z$data)
+    nn <- z$nn
+    nn$index_base <- 1L
+    nn$distances <- float::fl(nn$distances)
+    fit <- function(graph) umap(x, nn = graph, n.cores = 2L,
+        backend = "cuda", devices = 1:0, keep_knn = FALSE, seed = 42L)
+    ref <- fit(repair_embedding_neighbors(x, nn, n.cores = 1L))
+    out <- fit(nn)
+    info <- out$parameters$neighbor_repair
+    expect_identical(info$search_backend, "cuda_screen_cpu_exact")
+    expect_identical(info$cuda$devices, 1:0)
+    expect_identical(info$changed_rows, 34L)
+    expect_identical(float::dbl(out$layout), float::dbl(ref$layout))
+})
+
+test_that("automatic CUDA repair skips graphs with no valid anchor", {
+    skip_if_not_installed("float")
+    x <- float::fl(matrix(0, 34L, 2L))
+    ids <- t(vapply(seq_len(34L), function(i)
+        head(seq_len(34L)[-i], 30L), integer(30L)))
+    graph <- list(indices = ids, distances = float::fl(matrix(0, 34L, 30L)))
+    pending <- new.env(parent = emptyenv())
+    pending$devices <- 1:0
+    reject <- function(..., devices) {
+        expect_identical(devices, 1:0)
+        stop(errorCondition("insufficient anchors",
+            class = "faissr_duplicate_repair_insufficient_anchors",
+            search = list(groups = 1, scanned_zero_rows = 34,
+                search_passes = 1L, search_backend = "cuda_screen_cpu_exact")))
+    }
+    local_mocked_bindings(faissr_duplicate_graph_repairs = reject,
+        .package = "faissR")
+    g <- repair_embedding_neighbors_if_available(x, graph, 1L,
+        n.cores = 2L, pending = pending)
+    expect_identical(g$indices, ids)
+    expect_identical(g$distances, graph$distances)
+    expect_null(pending$patch)
+    expect_identical(g$neighbor_repair$search_backend, "cuda_screen_cpu_exact")
+    expect_identical(g$neighbor_repair$search_passes, 1L)
+    expect_silent(validate_embedding_neighbor_repair_metadata(
+        g$neighbor_repair, 34L))
+})
+
+test_that("multi-GPU UMAP rejects a CPU-only repair interface", {
+    skip_if_not_installed("float")
+    z <- neighbor_repair_fixture()
+    x <- float::fl(z$data)
+    nn <- z$nn
+    nn$distances <- float::fl(nn$distances)
+    nn$index_base <- 1L
+    pending <- new.env(parent = emptyenv())
+    pending$devices <- 1:0
+    old <- function(data, ids, d, slots, memory_limit, k, workers) {
+        stop("Called stale provider")
+    }
+    local_mocked_bindings(faissr_duplicate_graph_repairs = old,
+        .package = "faissR")
+    run <- function(plan)
+        repair_embedding_neighbors_if_available(x, nn, 1L,
+            n.cores = 2L, pending = plan)
+    expect_error(run(pending), "faissR build with CUDA graph repair")
+    expect_error(run(NULL), "Called stale provider")
+    with_mocked_bindings({
+        expect_error(run(pending), "faissR build with CUDA graph repair")
+        expect_identical(run(NULL), nn)
+    }, faissr_duplicate_graph_repairs = NULL, .package = "faissR")
+})

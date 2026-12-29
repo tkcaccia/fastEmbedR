@@ -310,11 +310,14 @@ umap_device_phases <- function(out, devices) {
 record_resident_umap_fit <- function(cfg, out, devices, from_gpu) {
     if (length(out$owner_update)) cfg$owner_update <- out$owner_update
     cfg$device_phase_seconds <- umap_device_phases(out, devices)
+    cfg$layout_transfer_buffer_bytes <- out$layout_transfer_buffer_bytes
+    cfg$layout_download_seconds <- out$layout_download_seconds
     cfg$sgd_loop <- "coordinated_fixed_point_deltas"
     cfg$optimization_elapsed_sec <- out$optimization_elapsed_sec
     cfg$optimizer <- out$optimizer
     cfg$gpu_devices <- out$gpu_devices
-    cfg$gpu_identity <- massive_cuda_device_uuids(devices)
+    cfg$gpu_identity <- resident_cuda_identity(devices, out$gpu_identity,
+        out$gpu_devices)
     cfg$per_device_edge_visits <- out$per_device_edge_visits
     cfg$delta_scale <- out$delta_scale
     cfg$graph_cache <- out[c("graph_cache_mode", "graph_cache_bytes")]
@@ -538,7 +541,7 @@ apply_prepared_umap_policy <- function(cfg, policy) {
 }
 
 prepared_umap_metadata <- function(cfg, knn, graph_mode,
-        neighbor_corrections = NULL) {
+        neighbor_corrections = NULL, timing = NULL) {
     cfg$input_had_self <- isTRUE(knn$has_self)
     cfg$knn_col_start <- as.integer(knn$col_start)
     cfg$knn_n_neighbors <- as.integer(knn$n_neighbors)
@@ -546,12 +549,16 @@ prepared_umap_metadata <- function(cfg, knn, graph_mode,
     cfg$knn_backend <- knn$input_backend
     cfg$graph_mode <- graph_mode
     cfg$sgd_loop <- "csr_float32_contiguous_inplace"
+    if (isTRUE(timing$defer) && cfg$n_threads > 1L) {
+        timing$pending <- TRUE
+        return(cfg)
+    }
     apply_umap_connectivity_spectral_rule(
         cfg,
         knn$indices,
         col_start = knn$col_start,
         n_neighbors = knn$n_neighbors,
-        neighbor_corrections = neighbor_corrections
+        neighbor_corrections = neighbor_corrections, timing = timing
     )
 }
 
@@ -583,7 +590,7 @@ build_prepared_umap_graph <- function(knn, cfg, graph_mode,
 }
 
 prepare_umap_configuration <- function(knn, backend, n.cores, graph_mode,
-        neighbor_corrections = NULL) {
+        neighbor_corrections = NULL, timing = NULL) {
     cfg <- fast_knn_umap_config(
         n = nrow(knn$indices),
         k = knn$n_neighbors,
@@ -595,7 +602,7 @@ prepare_umap_configuration <- function(knn, backend, n.cores, graph_mode,
     )
     cfg <- apply_prepared_umap_policy(cfg, policy)
     cfg <- apply_umap_thread_override(cfg, n.cores)
-    prepared_umap_metadata(cfg, knn, graph_mode, neighbor_corrections)
+    prepared_umap_metadata(cfg, knn, graph_mode, neighbor_corrections, timing)
 }
 
 fit_cuda_umap_from_neighbors <- function(indices, distances, seed,
@@ -607,16 +614,41 @@ fit_cuda_umap_from_neighbors <- function(indices, distances, seed,
         "CUDA wide fuzzy graph construction requires float32 KNN.",
         call. = FALSE)
     devices <- massive_validate_devices(devices, "cuda", nrow(knn$indices))
+    timing <- new.env(parent = emptyenv())
+    timing$connectivity <- 0
+    timing$defer <- length(devices) > 1L && is.null(initial) &&
+        nrow(knn$indices) >= 10000L &&
+        identical(fastembedr_memory_option(), "available")
+    started <- proc.time()[["elapsed"]]
     cfg <- prepare_umap_configuration(knn, "cuda", n_threads, "fuzzy",
-        neighbor_corrections)
+        neighbor_corrections, timing)
     cfg <- configure_prepared_umap(list(config = cfg), "cuda", 2L,
         n_threads, n_epochs)
+    timing$configuration <- proc.time()[["elapsed"]] - started
+    if (isTRUE(timing$pending)) {
+        timing$check <- function() {
+            # Reserve one worker for communicator startup during this check.
+            local <- cfg
+            local$n_threads <- cfg$n_threads - 1L
+            checked <- apply_umap_connectivity_spectral_rule(
+                local, knn$indices, knn$col_start, knn$n_neighbors,
+                neighbor_corrections, timing)
+            if (!isTRUE(checked$spectral_connectivity_checked)) stop(
+                "CUDA UMAP connectivity check failed: ",
+                checked$spectral_connectivity_error %||% "missing result",
+                call. = FALSE)
+            checked$n_threads <- cfg$n_threads
+            timing$checked <- checked
+            timing$configuration <- timing$configuration + timing$connectivity
+            checked$spectral_n_iter
+        }
+    }
     fit_resident_cuda_neighbors(knn, cfg, seed, devices, initial,
-        neighbor_corrections)
+        neighbor_corrections, timing)
 }
 
 fit_resident_cuda_neighbors <- function(knn, cfg, seed, devices, initial,
-        neighbor_corrections = NULL) {
+        neighbor_corrections, timing) {
     host_limit <- 0.9 * massive_auto_memory_limit(fastembedr_memory_option())
     supplied <- !is.null(initial)
     if (supplied) {
@@ -628,13 +660,17 @@ fit_resident_cuda_neighbors <- function(knn, cfg, seed, devices, initial,
         as.integer(cfg$n_epochs), as.integer(cfg$negative_sample_rate),
         cfg$learning_rate, cfg$min_dist, cfg$repulsion_strength,
         as.integer(seed), devices,
-        diffusion_iterations = if (supplied) 0L else as.integer(
-            cfg$spectral_n_iter),
+        diffusion_iterations = if (supplied) 0L else cfg$spectral_n_iter,
         diffusion_scale = cfg$init_scale,
         device_limit = fastembedr_device_memory_limit(
             fastembedr_memory_option()),
         knn_col_start = knn$col_start, knn_width = knn$n_neighbors,
-        host_limit = host_limit, neighbor_corrections = neighbor_corrections)
+        host_limit = host_limit, neighbor_corrections = neighbor_corrections,
+        connectivity = timing$check)
+    if (isTRUE(timing$pending) && (is.null(timing$checked) ||
+        is.null(out$initialization_resources$early_team))) stop(
+        "CUDA UMAP startup omitted the graph check.", call. = FALSE)
+    cfg <- timing$checked %||% cfg
     cfg$graph_build <- out$graph_build
     if (!is.null(neighbor_corrections) &&
         !identical(cfg$graph_build$repair_upload_rows,
@@ -652,7 +688,11 @@ fit_resident_cuda_neighbors <- function(knn, cfg, seed, devices, initial,
     cfg$prepared_reuse_hit <- FALSE
     cfg$initialization_elapsed_sec <- out$initialization_elapsed_sec
     cfg <- record_resident_umap_fit(cfg, out, devices, FALSE)
-    init <- list(reused = supplied, resources = out$initialization_resources,
+    resources <- out$initialization_resources
+    if (!supplied) resources$host_seconds <- list(
+        configuration = timing$configuration,
+        connectivity = timing$connectivity)
+    init <- list(reused = supplied, resources = resources,
         backend = if (supplied) "external" else "cuda_wide_csr_diffusion")
     finalize_prepared_umap(out$Y, list(offset_dtype = "uint64"), init, cfg,
         return_float32 = TRUE)
@@ -797,7 +837,8 @@ prepare_reusable_umap_init <- function(prepared, cfg, n_components, seed,
         return(list(
             value = scale_embedding_sdev_r(native$layout, cfg$init_scale),
             backend = "cuda_wide_csr_diffusion", reused = FALSE,
-            resources = native[c("device_rows", "device_edges", "resources")]))
+            resources = native[c("device_rows", "device_edges", "resources",
+                "setup_seconds", "csr_uploaded")]))
     }
     if (length(devices)) cfg$spectral_device <- devices[[1L]]
     result <- compute_prepared_umap_init(prepared, cfg, seed)
@@ -1786,17 +1827,21 @@ select_umap_spectral_iterations <- function(cfg, n, k) {
 
 apply_umap_connectivity_spectral_rule <- function(
     cfg, indices, col_start = 0L,
-    n_neighbors = ncol(indices) - col_start, neighbor_corrections = NULL
+    n_neighbors = ncol(indices) - col_start, neighbor_corrections = NULL,
+    timing = NULL
 ) {
     n <- nrow(indices)
     if (n < 10000L) {
         cfg$spectral_connectivity_checked <- FALSE
         return(cfg)
     }
+    if (!is.null(timing)) started <- proc.time()[["elapsed"]]
     stats <- compute_umap_connectivity(
         indices, col_start, n_neighbors, cfg$n_threads %||% 1L,
         neighbor_corrections
     )
+    if (!is.null(timing)) timing$connectivity <- proc.time()[["elapsed"]] -
+        started
     cfg <- record_umap_connectivity(cfg, stats)
     if (!isTRUE(cfg$spectral_connectivity_checked)) {
         return(cfg)

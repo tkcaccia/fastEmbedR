@@ -1,3 +1,27 @@
+test_that("resident UMAP retains selected CUDA UUIDs in native order", {
+    record <- fastEmbedR:::record_resident_umap_fit
+    devices <- c(3L, 0L)
+    ids <- c("GPU-00112233-4455-6677-8899-AABBCCDDEEFF",
+        "GPU-FFEEDDCC-BBAA-9988-7766-554433221100")
+    setup <- function(value, order = devices) {
+        out <- list(gpu_devices = order, gpu_identity = value)
+        record(list(), out, devices, FALSE)$gpu_identity
+    }
+    with_mocked_bindings({
+        expect_identical(setup(ids), ids)
+        expect_error(setup(ids, rev(devices)), "identities")
+        expect_error(setup(ids[1L]), "identities")
+        expect_error(setup(rep(ids[1L], 2L)), "identities")
+        expect_error(setup(c(NA, ids[2L])), "identities")
+        expect_error(setup(tolower(ids)), "identities")
+        expect_error(setup(c(1L, 2L)), "identities")
+        zero <- "GPU-00000000-0000-0000-0000-000000000000"
+        expect_error(setup(c(ids[1L], zero)), "identities")
+        expect_error(setup(NULL), "survey")
+    }, massive_cuda_device_uuids = function(...) stop("survey"),
+        .package = "fastEmbedR")
+})
+
 test_that("resident UMAP uses coordinated CUDA for both public APIs", {
     n <- 8L
     indices <- cbind(c(2:n, 1L), c(3:n, 1L, 2L))
@@ -16,6 +40,8 @@ test_that("resident UMAP uses coordinated CUDA for both public APIs", {
         expect_identical(cfg$graph_cache$graph_cache_mode,
             "resident_device_shards")
         expect_identical(cfg$graph_cache$graph_cache_bytes, 128)
+        expect_identical(cfg$layout_transfer_buffer_bytes, 64)
+        expect_identical(cfg$layout_download_seconds, 0.001)
         expect_lt(max(abs(as.vector(as.numeric(fit)) -
             as.vector(initial))), 1e-6)
         one <- umap(list(indices = indices, distances = distances),
@@ -41,6 +67,8 @@ test_that("resident UMAP uses coordinated CUDA for both public APIs", {
             delta_scale = 256,
             graph_cache_mode = "resident_device_shards",
             graph_cache_bytes = 128,
+            layout_transfer_buffer_bytes = 64,
+            layout_download_seconds = 0.001,
             synchronization_seconds = 0.01)
     }, .package = "fastEmbedR")
 })
@@ -267,6 +295,12 @@ test_that("native CUDA wide diffusion matches the CPU initialization", {
     expect_equal(sum(actual$device_rows), rows)
     expect_true(all(actual$device_rows > 0L))
     expect_equal(sum(actual$device_edges), graph$nnz)
+    fit <- function(limit) fastEmbedR:::umap_cuda_init_csr_wide_cpp(
+        graph$offsets, graph$neighbors, graph$weights, 20L, 42L,
+        devices, limit)
+    limit <- actual$resources[["max_device_workspace_bytes"]]
+    expect_identical(fit(limit)$layout, actual$layout)
+    expect_null(fit(limit - 1))
     expect_null(fastEmbedR:::umap_cuda_init_csr_wide_cpp(
         graph$offsets, graph$neighbors, graph$weights, 20L, 42L,
         devices, 64))
@@ -300,6 +334,24 @@ test_that("retained CUDA layout matches exported diffusion and scale", {
             expect_identical(info$device_rows,
                 if (cards > 1L) c(513L, 512L) else n)
             expect_true(info$layout_reused_on_device)
+            expect_true(info$csr_uploaded)
+            # Global current, owner-local next and two statistics buffers.
+            aligned <- function(x) 256 * ceiling(x / 256)
+            graph_bytes <- aligned(8 * (info$device_rows + 1)) +
+                2 * aligned(4 * pmax(1, info$device_edges))
+            block <- ceiling(n / cards)
+            scratch <- aligned(8 * block * cards) + aligned(8 * block) +
+                aligned(40 * ceiling(block / 256)) + aligned(40)
+            expect_equal(info$resources[["max_device_workspace_bytes"]],
+                max(graph_bytes) + scratch)
+            expect_named(info$resources, c("setup_upload", "diffusion",
+                "scale_on_device", "max_device_workspace_bytes"))
+            expect_named(info$setup_seconds, c("device_checks", "nccl_startup",
+                "allocation_and_upload"))
+            expect_true(all(unlist(info$setup_seconds) >= 0))
+            expect_equal(sum(unlist(info$setup_seconds)),
+                info$resources[["setup_upload"]], tolerance = 1e-12)
+            if (cards == 1L) expect_equal(info$setup_seconds$nccl_startup, 0)
             expect_identical(info$nccl_reused_in_optimizer, cards > 1L)
             expect_identical(info$normalization, if (cards > 1L)
                 "sharded_global_moments" else "device_global_moments")
@@ -357,6 +409,11 @@ test_that("CUDA wide UMAP keeps initializer CSR for the optimizer", {
     expect_lt(b$graph_cache$graph_cache_bytes, a$graph_cache$graph_cache_bytes)
     expect_equal(b$per_device_edge_visits, a$per_device_edge_visits)
     expect_equal(b$init_resources$device_edges, prepared$graph$nnz)
+    expect_true(a$init_resources$csr_uploaded)
+    expect_true(b$init_resources$csr_uploaded)
+    expect_equal(a$init_resources$setup_seconds$nccl_startup, 0)
+    expect_named(a$init_resources$resources, c("setup_upload", "diffusion",
+        "download", "max_device_workspace_bytes"))
     expect_equal(float::dbl(retained), float::dbl(baseline), tolerance = 1e-5)
     expect_error(run(TRUE, 1), "exceeds the device budget")
     expect_error(run(FALSE, 1, build = FALSE), "spectral.*RAM budget")
@@ -472,6 +529,9 @@ test_that("CUDA fuzzy row owners pass their graph straight to diffusion", {
     expect_equal(cfg$graph_build$cross_owner_records_via_cuda, 0)
     expect_equal(cfg$per_device_edge_visits, expected$per_device_edge_visits)
     expect_equal(float::dbl(device), float::dbl(host), tolerance = 1e-3)
+    expect_equal(cfg$layout_transfer_buffer_bytes, 8 * n)
+    expect_gte(cfg$layout_download_seconds, 0)
+    expect_lte(cfg$layout_download_seconds, cfg$optimization_elapsed_sec)
     expect_equal(cfg$graph_build$host_record_upper_bytes, 8 * (n + 1))
     expect_false(cfg$graph_build$outgoing_records_regenerated)
     staged <- run(TRUE, list(ram = "1MB", vram = "128MB"))
@@ -516,6 +576,12 @@ test_that("zero-distance CUDA rows keep all tied neighbors at weight one", {
             expect_identical(cfg$init_backend, "cuda_wide_csr_diffusion")
         }
         expect_gte(cfg$graph_build$input_check_seconds, 0)
+        info <- cfg$init_resources
+        expect_false(info$csr_uploaded)
+        expect_equal(info$host_seconds$connectivity, 0)
+        expect_gte(info$host_seconds$configuration, 0)
+        expect_equal(sum(unlist(info$setup_seconds)),
+            info$resources[["setup_upload"]], tolerance = 1e-12)
         expect_identical(float::dbl(same), float::dbl(reference))
     }
 })
@@ -540,6 +606,7 @@ test_that("GPU fuzzy owners consume a common start without diffusion", {
     expect_true(cfg$initialization_reuse_hit)
     expect_identical(cfg$graph_build$routing, "cuda_local")
     expect_equal(cfg$initialization_elapsed_sec, 0)
+    expect_null(cfg$init_resources$setup_seconds)
     expect_identical(cfg$owner_update$mode, "reciprocal_fixed_point")
     expect_equal(cfg$owner_update$next_bytes_per_device, n * 8)
     expect_equal(cfg$owner_update$delta_buffer_bytes_per_device, 0)
@@ -690,4 +757,60 @@ test_that("coordinated fuzzy construction checks shape and memory", {
     expect_false(build(values = x))
     options(memory_limit = list(ram = "1GB", vram = "32MB"))
     expect_false(build())
+})
+
+test_that("early UMAP startup reuses the team and preserves coordinates", {
+    skip_if_not(fastEmbedR:::massive_nccl_available_cpp())
+    skip_if(fastEmbedR:::massive_cuda_device_count_cpp() < 2L)
+    skip_if_not_installed("float")
+    old <- options(memory_limit = "available")
+    on.exit(options(old))
+    n <- 10000L
+    k <- 20L
+    ids <- vapply(seq_len(k), function(j) {
+        c((seq_len(n - 30L) + j - 1L) %% (n - 30L) + 1L,
+            (seq_len(30L) + j - 1L) %% 30L + n - 29L)
+    }, integer(n))
+    d <- float::fl(matrix(rep(seq_len(k), each = n), n))
+    run <- function(threads) fastEmbedR:::fit_cuda_umap_from_neighbors(
+        ids, d, 42L, threads, 5L, 1:0)
+    original <- run(1L)
+    candidate <- run(2L)
+    expect_identical(float::dbl(candidate), float::dbl(original))
+    info <- attr(candidate, "fastEmbedR_config")
+    expect_identical(info$spectral_n_iter, 25L)
+    expect_identical(info$graph_component_count, 2L)
+    expect_true(info$init_resources$nccl_reused_in_optimizer)
+    early <- info$init_resources$early_team
+    expect_named(early, c("seconds", "wait_seconds", "basis_seconds",
+        "basis_bytes_per_device", "max_free_drop_bytes"))
+    expect_gte(early$basis_bytes_per_device, 8 * n)
+    expect_lte(early$basis_seconds, early$seconds)
+    expect_true(all(is.finite(unlist(early)) & unlist(early) >= 0))
+    expect_null(attr(original, "fastEmbedR_config")$init_resources$early_team)
+})
+
+test_that("CUDA uses the same normalized basis for odd and even schedules", {
+    skip_if_not(fastEmbedR:::massive_nccl_available_cpp())
+    skip_if(fastEmbedR:::massive_cuda_device_count_cpp() < 2L)
+    skip_if_not_installed("float")
+    n <- 1025L
+    k <- 4L
+    ids <- outer(seq_len(n), seq_len(k), function(i, j)
+        (i + j - 1L) %% n + 1L)
+    d <- float::fl(matrix(rep(seq_len(k), each = n), n))
+    fit <- function(iter, check) {
+        fastEmbedR:::umap_cuda_optimize_csr_multigpu_cpp(
+            NULL, ids, d, NULL, 1L, 5L, 1, 0.1, 1, 42L, 1:0,
+            iter, 5, Inf, 0L, k, Inf, connectivity = check)
+    }
+    for (iter in c(20L, 25L, 30L)) {
+        ref <- fit(iter, NULL)
+        active <- fit(20L, function() iter)
+        expect_identical(float::dbl(ref$Y), float::dbl(active$Y))
+        res <- active$initialization_resources
+        expect_identical(res$device_rows, c(513L, 512L))
+        expect_equal(res$early_team$basis_bytes_per_device, 8960)
+        expect_true(res$nccl_reused_in_optimizer)
+    }
 })

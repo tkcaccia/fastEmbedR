@@ -574,6 +574,28 @@ umap <- function(data, n_neighbors = NULL, n_components = 2L,
         pca_dims, metric, nn, seed, verbose, state, devices)
 }
 
+# Corrections must come from the current call, never user graph fields.
+umap_pending_repair <- function(x, nn, graph, state, devices) {
+    if (state$keep_knn || state$backend != "cuda" || !length(devices) ||
+        state$n_components != 2L || state$graph_mode != "fuzzy" ||
+        fastembedr_is_gpu_knn(graph) || !is_float32_matrix(graph$distances))
+        return(NULL)
+    pending <- new.env(parent = emptyenv())
+    if (!is.null(nn) && length(devices) > 1L &&
+        resolve_n_cores(state$n_threads) >= 2L &&
+        is_float32_matrix(x) && is.matrix(graph$indices) &&
+        is.integer(graph$indices) && is.null(nn[["neighbor_repair"]]) &&
+        is.null(attr(nn, "neighbor_repair", exact = TRUE)) &&
+        is.null(nn[["neighbor_corrections"]]) &&
+        is.null(attr(nn, "neighbor_corrections", exact = TRUE)) &&
+        identical(fastembedr_memory_option(), "available")) {
+        pending$devices <- massive_validate_devices(devices, "cuda", nrow(x))
+        if (!isTRUE(massive_nccl_available_cpp())) stop(
+            "Resident multi-GPU UMAP requires CUDA and NCCL.", call. = FALSE)
+    }
+    pending
+}
+
 run_umap_matrix_request <- function(data, n_neighbors,
         standardize, pca_dims, metric, nn, seed, verbose,
         state, devices) {
@@ -603,11 +625,8 @@ run_umap_matrix_request <- function(data, n_neighbors,
                 (is.null(graph$index_base) &&
                     identical(knn_index_base(nn$indices), "one")))
     }
-    # Only this call can supply corrections, never user graph fields.
-    pending <- if (repair && !state$keep_knn && state$backend == "cuda" &&
-        length(devices) > 0L && state$n_components == 2L &&
-        state$graph_mode == "fuzzy" && !fastembedr_is_gpu_knn(knn_state$knn) &&
-        is_float32_matrix(knn_state$knn$distances)) new.env(parent = emptyenv())
+    pending <- if (repair)
+        umap_pending_repair(x, nn, knn_state$knn, state, devices)
     if (repair) {
         knn_state$knn <- repair_embedding_neighbors_if_available(x,
             knn_state$knn, 1L, n.cores = state$n_threads, pending = pending)

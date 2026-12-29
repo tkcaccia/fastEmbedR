@@ -26,6 +26,17 @@ massive_cuda_device_uuids <- function(devices) {
     massive_cuda_manifest_uuids(manifest, devices)
 }
 
+resident_cuda_identity <- function(devices, ids, selected = devices) {
+    # Builds before CUDA 12.5 use the existing hardware manifest.
+    if (is.null(ids)) return(massive_cuda_device_uuids(devices))
+    if (!identical(selected, devices) || !is.character(ids) ||
+        length(ids) != length(devices) || anyNA(ids) || anyDuplicated(ids) ||
+        any(ids == "GPU-00000000-0000-0000-0000-000000000000") ||
+        any(!grepl("^GPU-[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$", ids)))
+        stop("Invalid resident CUDA device identities.", call. = FALSE)
+    ids
+}
+
 massive_cuda_manifest_uuids <- function(manifest, devices) {
     visible <- Filter(function(item) identical(item$backend, "cuda") &&
         isTRUE(item$process_visible), manifest$devices)

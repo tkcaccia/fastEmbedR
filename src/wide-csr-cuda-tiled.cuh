@@ -27,7 +27,7 @@ __global__ void wide_reverse_records(const WideEdgeKey* keys,
 }
 
 bool wide_can_exchange(int n, int k, int block, const int* devices,
-    int cards, double limit) {
+    int cards, double limit, std::size_t reserve = 0) {
   if (8.0 * cards * (n + 1.0) > 12.0 * n * k) return false;
   const auto items = static_cast<WideRecordCount>(block) * k;
   // Bound the worst possible owner skew, including sort and tile scratch.
@@ -38,7 +38,8 @@ bool wide_can_exchange(int n, int k, int block, const int* devices,
     std::size_t free = 0, total = 0;
     wide_build_check(cudaSetDevice(devices[rank]), "graph budget device");
     wide_build_check(cudaMemGetInfo(&free, &total), "graph exchange budget");
-    if (bound > 0.85 * std::min(limit, static_cast<double>(free))) {
+    if (reserve >= free || bound >
+        0.85 * std::min(limit, static_cast<double>(free - reserve))) {
       return false;
     }
   }

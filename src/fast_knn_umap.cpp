@@ -413,6 +413,17 @@ ConnectivityCounts parallel_connectivity(
   ConnectivityCounts total;
   std::vector<ConnectivityCounts> counts(threads);
   std::vector<unsigned char> members;
+  // One cache-sized word table. A collision costs one redundant union.
+  constexpr std::size_t words = 1u << 13;
+  std::vector<std::uint64_t> possible;
+  bool filtered = false;
+  auto bit_pair = [](unsigned id) {
+    return (1ull << ((id >> 13) & 63)) | (1ull << ((id >> 19) & 63));
+  };
+  auto might_need = [&](int id) {
+    const auto mask = bit_pair(id);
+    return (possible[id & (words - 1)] & mask) == mask;
+  };
   auto merge = [&](int first, int last) {
     parallel_for_chunks(n, threads, [&](int lo, int hi, int worker) {
       ConnectivityCounts local;
@@ -426,7 +437,8 @@ ConnectivityCounts parallel_connectivity(
           } else if (id == row) {
             ++local.self;
           } else if (total.joins < n - 1 &&
-                     (members.empty() || !members[row] || !members[id])) {
+                     (filtered ? might_need(id) :
+                      members.empty() || !members[row] || !members[id])) {
             local.joins += dsu.unite(row, id);
           }
         });
@@ -448,6 +460,48 @@ ConnectivityCounts parallel_connectivity(
       parallel_for_chunks(n, threads, [&](int lo, int hi, int) {
         for (int row = lo; row < hi; ++row) members[row] = dsu.root(row) == 0;
       });
+      // If only a few vertices remain, visit their incident outgoing
+      // arcs first. A successful join is counted here only once.
+      // Bound extra source visits to 1/64 of the remaining entries.
+      // Short inputs keep the direct check and avoid allocating the table.
+      const auto unknown = n >= 65536 ?
+        std::count(members.begin(), members.end(), 0) : 0;
+      if (unknown && unknown <= n / 64) {
+        parallel_for_chunks(n, threads, [&](int lo, int hi, int worker) {
+          int joins = 0;
+          for (int row = lo; row < hi; ++row) {
+            if (members[row]) continue;
+            for (int col = 2; col < k; ++col) {
+              int value = begin[static_cast<std::size_t>(col) * n + row];
+              if (col == k - 1 && edits.count) {
+                const auto end = edits.rows + edits.count;
+                const auto it = std::lower_bound(edits.rows, end, row + 1);
+                if (it != end && *it == row + 1)
+                  value = static_cast<int>(edits.ids[it - edits.rows]);
+              }
+              const int id = value - offset;
+              if (id >= 0 && id < n && id != row)
+                joins += dsu.unite(row, id);
+            }
+          }
+          counts[worker].joins = joins;
+        });
+        for (const auto& result : counts) total.joins += result.joins;
+        // Outgoing links of every original outsider were just joined.
+        // A link from the original component can now add a union only
+        // if its destination is still outside. Freeze this superset after
+        // all workers finish. Count invalid and self links in merge only.
+        possible.resize(words);
+        int left = 0;
+        for (int row = 0; row < n; ++row) {
+          if (!members[row] && dsu.root(row) != 0) {
+            ++left;
+            possible[row & (words - 1)] |= bit_pair(row);
+          }
+        }
+        // Above two destinations per word, keep the original mask.
+        filtered = static_cast<std::size_t>(left) <= 2 * words;
+      }
     }
     merge(2, k);
     release_vector(members);
