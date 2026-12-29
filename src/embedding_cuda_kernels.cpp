@@ -1732,20 +1732,7 @@ __global__ void normalize_init_kernel(float* values,
   values[base + 1u] = static_cast<float>(y);
 }
 
-__global__ void tsvd_scores_to_rowmajor_init_kernel(const float* scores,
-                                                    float* values,
-                                                    int n,
-                                                    int n_components) {
-  const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-  if (row >= n) return;
-  const float x = scores[static_cast<std::size_t>(row)];
-  const float y = n_components > 1 ?
-    scores[static_cast<std::size_t>(n) + row] :
-    0.0f;
-  const std::size_t base = static_cast<std::size_t>(row) * 2u;
-  values[base] = isfinite(x) ? x : 0.0f;
-  values[base + 1u] = isfinite(y) ? y : 0.0f;
-}
+#include "tsne_pca_scores.cuh"
 
 __global__ void finalize_tsne_pca_init_stats_kernel(const double* partial,
                                                     double* stats,
@@ -2260,7 +2247,7 @@ __global__ void opentsne_affinity_sparse_kernel(const int* indices,
     const auto pos = static_cast<std::size_t>(j) * n + row;
     const double d = distances[pos];
     if (nb < 0 || nb >= global_n || !isfinite(d) || d < 0.0) {
-      if (invalid != nullptr) atomicExch(invalid, 1);
+      if (invalid != nullptr) atomicMax(invalid, 1);
       continue;
     }
     if (nb == global_row) continue;
@@ -2268,7 +2255,7 @@ __global__ void opentsne_affinity_sparse_kernel(const int* indices,
   }
   if (valid == 0) {
     // Silently omitting a row would lose its conditional probability mass.
-    if (invalid != nullptr) atomicExch(invalid, 2);
+    if (invalid != nullptr) atomicMax(invalid, 2);
     return;
   }
   // At maximum entropy the conditional distribution is exactly uniform.
@@ -11242,6 +11229,14 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
 
   if (graph.in && tsne_build_incoming(graph, d_grad, d_current, n, k,
       index_offset, edge_blocks, threads)) return 1;
+  // The incoming cursors are dead. Repulsion writes every gradient later.
+  auto* d_invalid = reinterpret_cast<int*>(d_grad);
+  const bool validate = use_device_pca_init || !uniform;
+  if (validate && check_cuda(cudaMemset(d_invalid, 0, sizeof(int)),
+        "cudaMemset(t-SNE setup validation)")) {
+    cleanup();
+    return 1;
+  }
   if (has_init) {
     if (check_cuda(cudaMemcpy(d_current, init, embed_bytes, cudaMemcpyHostToDevice), "cudaMemcpy(opentsne init H2D)")) {
       cleanup();
@@ -11278,10 +11273,9 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
       cleanup();
       return 1;
     }
-    tsvd_scores_to_rowmajor_init_kernel<<<point_blocks, threads>>>(
-      d_scores, d_current, n, n_components
-    );
-    if (check_cuda(cudaGetLastError(), "tsvd_scores_to_rowmajor_init_kernel launch")) {
+    tsne_copy_pca_scores<2><<<point_blocks, threads>>>(
+      d_scores, d_current, n, d_invalid);
+    if (check_cuda(cudaGetLastError(), "2D t-SNE PCA scores")) {
       cleanup();
       return 1;
     }
@@ -11307,15 +11301,7 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
     return 1;
   }
 
-  // Initialization is finished. Reuse the statistics buffer until the
-  // first FFT bounds reduction overwrites it, before graph capture.
-  auto* d_invalid = reinterpret_cast<int*>(d_stats);
   if (!uniform) {
-    if (check_cuda(cudaMemset(d_invalid, 0, sizeof(int)),
-          "cudaMemset(t-SNE affinity validation)")) {
-      cleanup();
-      return 1;
-    }
     opentsne_affinity_sparse_kernel<DistanceT><<<point_blocks, threads>>>(
       d_indices, d_distances, d_probabilities, n, k, index_offset,
       perplexity, n, 0, d_invalid);
@@ -11334,15 +11320,13 @@ int fastembedr_cuda_opentsne_fft_from_knn_impl(const int* indices,
     return 1;
   }
   int invalid = 0;
-  if (!uniform && check_cuda(cudaMemcpy(&invalid, d_invalid, sizeof(int),
-        cudaMemcpyDeviceToHost), "cudaMemcpy(t-SNE affinity validation)")) {
+  if (validate && check_cuda(cudaMemcpy(&invalid, d_invalid, sizeof(int),
+        cudaMemcpyDeviceToHost), "cudaMemcpy(t-SNE setup validation)")) {
     cleanup();
     return 1;
   }
   if (invalid != 0) {
-    set_embedding_error(invalid == 2 ?
-      "CUDA t-SNE requires a valid non-self neighbor in every row" :
-      "invalid CUDA t-SNE neighbor or distance");
+    set_embedding_error(tsne_setup_error(invalid));
     cleanup();
     return 1;
   }

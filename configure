@@ -632,7 +632,7 @@ embedding_cuda_kernels.o: embedding_cuda_kernels.cpp massive_umap_cuda.h embeddi
   cuda_device_cache.cuh pca_cuda_rsvd.cuh tsne_fft_3d_cuda.cuh \
   spectral_pair_cuda.cuh wide-csr-cuda-build.cuh wide-csr-cuda-diffusion.cuh \
   wide-csr-cuda-tiled.cuh tsne_incoming_rows.cuh tsne_incoming_shards.cuh \
-  tsne_owned_grid.cuh tsne_team_order.cuh \
+  tsne_owned_grid.cuh tsne_team_order.cuh tsne_pca_scores.cuh \
   \$(wildcard ordered_provider/spectral_packed_cuda*.h)
 	\$(NVCC) \$(CUDA_NVCCFLAGS) -c \$< -o \$@
 

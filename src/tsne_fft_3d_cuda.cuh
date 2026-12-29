@@ -487,23 +487,9 @@ __global__ void cuda_tsne_random_init_3d(
   }
 }
 
-__global__ void cuda_tsne_scores_init_3d(
-    const float* scores, float* y, int n) {
-  const int row = static_cast<int>(blockIdx.x * blockDim.x +
-                                   threadIdx.x);
-  if (row >= n) return;
-  for (int axis = 0; axis < 3; ++axis) {
-    const float value = scores[
-      static_cast<std::size_t>(axis) * n + row
-    ];
-    y[static_cast<std::size_t>(row) * 3u + axis] =
-      isfinite(value) ? value : 0.0f;
-  }
-}
-
 __global__ void cuda_tsne_normalize_init_3d(
-    float* y, int n) {
-  if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    float* y, int n, int* invalid) {
+  if (blockIdx.x != 0 || threadIdx.x != 0 || *invalid) return;
   float mean[3] = {};
   float max_abs = 0.0f;
   for (int i = 0; i < n; ++i) {
@@ -519,6 +505,10 @@ __global__ void cuda_tsne_normalize_init_3d(
                                3u + axis] - mean[axis];
       max_abs = fmaxf(max_abs, fabsf(centered));
     }
+  }
+  if (!isfinite(max_abs)) {
+    *invalid = tsne_bad_pca;
+    return;
   }
   const float scale = 1.0e-4f / fmaxf(max_abs, 1.0e-12f);
   for (int i = 0; i < n; ++i) {
@@ -545,8 +535,9 @@ int cuda_tsne_fft_3d_from_knn(
     float min_gain, float max_step_norm,
     unsigned int seed, int index_offset, float* out,
     cudaMemcpyKind input_copy_kind) {
-  cudaStream_t stream;
-  if (cuda_execution_stream(stream)) return 1;
+  // Order all users with the workspace's async allocation and release,
+  // including early returns after a failed upload or a rejected start.
+  const cudaStream_t stream = nullptr;
   const int grid = n < 5000 ? 16 : 64;
   const int side = 2 * grid;
   const int bins = n < 5000 ?
@@ -681,6 +672,10 @@ int cuda_tsne_fft_3d_from_knn(
       bounds == nullptr ||
       params == nullptr || center == nullptr) return 1;
 
+  // The first scatter overwrites every bin link. Reuse one slot until then.
+  int* invalid = bin_next;
+  if (check_cuda(cudaMemsetAsync(invalid, 0, sizeof(int), stream),
+        "3D t-SNE validation reset")) return 1;
   if (has_init) {
     if (check_cuda(cudaMemcpyAsync(
           current, init, layout_items * sizeof(float),
@@ -711,15 +706,10 @@ int cuda_tsne_fft_3d_from_knn(
       );
     }
     if (status != 0) return 1;
-    if (check_cuda(cudaDeviceSynchronize(),
-                   "3D t-SNE PCA initialization completion")) {
-      return 1;
-    }
-    cuda_tsne_scores_init_3d<<<point_blocks, threads,
-                               0, stream>>>(scores, current, n);
-    cuda_tsne_normalize_init_3d<<<1, 1, 0, stream>>>(
-      current, n
-    );
+    tsne_copy_pca_scores<3><<<point_blocks, threads, 0, stream>>>(
+      scores, current, n, invalid);
+    if (check_cuda(cudaGetLastError(), "3D t-SNE PCA scores")) return 1;
+    cuda_tsne_normalize_init_3d<<<1, 1, 0, stream>>>(current, n, invalid);
   } else {
     cuda_tsne_random_init_3d<<<point_blocks, threads,
                                0, stream>>>(current, n, seed);
@@ -732,10 +722,6 @@ int cuda_tsne_fft_3d_from_knn(
       ), "3D t-SNE update reset")) return 1;
   fill_float_kernel<<<(layout_items - 1u) / threads + 1u, threads,
                       0, stream>>>(gains, layout_items, 1.0f);
-  // The first scatter overwrites every bin link. Reuse one slot until then.
-  int* invalid = bin_next;
-  if (check_cuda(cudaMemsetAsync(invalid, 0, sizeof(int), stream),
-        "3D t-SNE validation reset")) return 1;
   opentsne_affinity_sparse_kernel<DistanceT>
       <<<point_blocks, threads, 0, stream>>>(
     d_indices, d_distances, probabilities, n, k,
@@ -748,9 +734,7 @@ int cuda_tsne_fft_3d_from_knn(
       check_cuda(cudaStreamSynchronize(stream),
         "3D t-SNE affinity completion")) return 1;
   if (error) {
-    set_embedding_error(error == 2 ?
-      "CUDA t-SNE requires a valid non-self neighbor in every row" :
-      "invalid CUDA t-SNE neighbor or distance");
+    set_embedding_error(tsne_setup_error(error));
     return 1;
   }
 
