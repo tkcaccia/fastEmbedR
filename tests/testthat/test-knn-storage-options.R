@@ -284,7 +284,7 @@ test_that("omitted working budgets use detected RAM and VRAM", {
         .package = "fastEmbedR")
     old <- options(memory_limit = NULL,
         fastEmbedR.knn.use_available_vram = NULL)
-    on.exit(options(old))
+    on.exit(options(old), add = TRUE)
     expect_equal(massive_memory_bytes(fastembedr_memory_option()), 24 * 2^30)
     expect_equal(massive_auto_memory_limit("available"), 24 * 2^30)
     expect_equal(massive_cuda_knn_budget(list(free_bytes = 16 * 2^30)),

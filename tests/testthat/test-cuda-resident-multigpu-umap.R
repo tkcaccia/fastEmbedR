@@ -745,7 +745,7 @@ test_that("coordinated fuzzy construction checks shape and memory", {
         .package = "fastEmbedR")
     old <- options(fastEmbedR.cuda_wide_csr_build = NULL,
         memory_limit = "available")
-    on.exit(options(old))
+    on.exit(options(old), add = TRUE)
     x <- matrix(1:30, 10L)
     d <- float::fl(x)
     build <- function(ids = x, width = 2L, mode = "fuzzy", values = d)

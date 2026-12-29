@@ -29,7 +29,7 @@ test_that("file-backed Louvain moves agree with resident communities", {
         paste0(facade, c(".part", ".level0.clusters.u32",
             ".coarse.edges.bin", ".coarse.edges.bin.work")),
         paste0(fuzzy_prefix, ".work"))
-    on.exit(unlink(files, recursive = TRUE))
+    on.exit(unlink(files, recursive = TRUE), add = TRUE)
     neighbors <- t(vapply(seq_len(8L), function(row) {
         setdiff(if (row <= 4L) 1:4 else 5:8, row)
     }, integer(3L)))

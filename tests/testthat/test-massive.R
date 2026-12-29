@@ -1231,7 +1231,7 @@ test_that("auto PCA reports its route and preserves explicit limits", {
     x <- matrix(sin(seq_len(120) / 7), nrow = 30L)
     raw <- make_massive_fixture(x)
     output <- tempfile(fileext = ".f32")
-    on.exit(unlink(c(raw, output, paste0(output, ".part"))))
+    on.exit(unlink(c(raw, output, paste0(output, ".part"))), add = TRUE)
     source <- massive_matrix(raw, nrow = 30L, ncol = 4L)
     expect_message(dense <- pca(source, ncomp = 2L,
         backend = "cpu", massive = "auto",
@@ -2033,7 +2033,7 @@ test_that("row-sharded KNN merges into exact source order", {
     directory <- tempfile()
     dir.create(directory)
     on.exit(unlink(c(raw, reference_file, directory),
-        recursive = TRUE))
+        recursive = TRUE), add = TRUE)
     source <- massive_matrix(raw, nrow = 29L, ncol = 4L)
     landmarks <- massive_matrix(reference_file, nrow = 13L, ncol = 4L)
     prefix <- file.path(directory, "joined")
@@ -2088,7 +2088,7 @@ test_that("fresh multi-GPU KNN shards reject fallback and wrong method", {
     ref <- make_massive_fixture(reference)
     directory <- tempfile()
     dir.create(directory)
-    on.exit(unlink(c(raw, ref, directory), recursive = TRUE))
+    on.exit(unlink(c(raw, ref, directory), recursive = TRUE), add = TRUE)
     source <- massive_matrix(raw, 9L, 3L)
     landmarks <- massive_matrix(ref, 6L, 3L)
     reported_backend <- "cpu"
@@ -2157,7 +2157,7 @@ test_that("multi-GPU KNN resumes verified shards and interrupted merges", {
     ref <- make_massive_fixture(reference)
     directory <- tempfile()
     dir.create(directory)
-    on.exit(unlink(c(raw, ref, directory), recursive = TRUE))
+    on.exit(unlink(c(raw, ref, directory), recursive = TRUE), add = TRUE)
     source <- massive_matrix(raw, 19L, 4L)
     landmarks <- massive_matrix(ref, 11L, 4L)
     prefix <- file.path(directory, "joined")
