@@ -21,7 +21,9 @@ umap_knn(
 \item{indices}{Integer matrix of nearest-neighbor indices, one row per
 observation, or a KNN object containing \code{indices} and \code{distances}.
 One-based and zero-based indices are accepted. A self-neighbor first
-column is removed automatically.}
+column is removed automatically. Set \code{index_base = 0L} in a zero-based
+list if no neighbor has ID zero. Otherwise, a list without a zero
+is treated as one-based.}
 
 \item{distances}{Numeric matrix matching \code{indices}. Leave as \code{NULL} when
 \code{indices} is a KNN object.}

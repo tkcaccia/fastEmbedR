@@ -85,7 +85,9 @@ so one-call results match a KNN object computed from the supplied matrix.}
 \item{metric}{KNN distance metric for one-call matrix input: \code{"euclidean"},
 \code{"cosine"}, or \code{"correlation"}.}
 
-\item{nn}{Optional precomputed KNN output for resident matrix input. In
+\item{nn}{Optional precomputed KNN output for resident matrix input.
+Set \code{index_base = 0L} in zero-based lists passed as \code{data} or \code{nn}
+when no neighbor has ID zero. In
 EXPERIMENTAL \code{massive = "landmark"} mode, a previous massive landmark
 embedding reuses its saved selection and query-to-landmark KNN. Its
 source, reference, neighbor count, and backend must match.}

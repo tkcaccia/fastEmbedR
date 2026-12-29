@@ -23,7 +23,8 @@
 #'   one row per observation. By default all non-self neighbors are used.
 #'   Explicit `n_neighbors` selects the first requested host KNN columns and
 #'   must not exceed the available width. GPU-resident KNN requires an exact
-#'   width match. In
+#'   width match. Set `index_base = 0L` in zero-based lists passed as `data`
+#'   or `nn` when no neighbor has ID zero. In
 #'   EXPERIMENTAL `massive = "landmark"` mode, a previous massive landmark
 #'   embedding reuses its saved selection and query-to-landmark KNN. Its
 #'   source, reference, neighbor count, and backend must match.
@@ -210,6 +211,7 @@ prepare_umap_matrix <- function(data, standardize, pca_dims, seed, backend,
 validate_umap_supplied_knn <- function(nn, backend, n, n_neighbors,
         n_threads = NULL) {
     if (!fastembedr_is_gpu_knn(nn)) {
+        nn <- canonical_knn_list(nn)
         knn <- coerce_knn_input(nn, n_threads = n_threads)
         if (nrow(knn$indices) != n) {
             stop("KNN matrix row count must match `nrow(data)`.", call. = FALSE)

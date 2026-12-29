@@ -66,7 +66,8 @@ from the supplied matrix.}
 one row per observation. By default all non-self neighbors are used.
 Explicit \code{n_neighbors} selects the first requested host KNN columns and
 must not exceed the available width. GPU-resident KNN requires an exact
-width match. In
+width match. Set \code{index_base = 0L} in zero-based lists passed as \code{data}
+or \code{nn} when no neighbor has ID zero. In
 EXPERIMENTAL \code{massive = "landmark"} mode, a previous massive landmark
 embedding reuses its saved selection and query-to-landmark KNN. Its
 source, reference, neighbor count, and backend must match.}

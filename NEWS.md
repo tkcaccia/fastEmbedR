@@ -1,5 +1,9 @@
 # fastEmbedR 0.2
 
+* Resident KNN readers now honor `index_base = 0L` when the first row
+  never occurs as a neighbor. This prevents a shift in every neighbor ID
+  in t-SNE, UMAP, graph construction and neighborhood evaluation.
+
 * When t-SNE selects a shorter prefix of a repaired neighbor graph,
   it now tracks only the corrections retained in that prefix. If all
   corrections were dropped, eligible matrix fits check the shorter

@@ -13,7 +13,9 @@
 #' literature while using fastEmbedR's own R API and native kernels.
 #'
 #' @param indices A list containing KNN `indices` and `distances`, or an integer
-#'   KNN index matrix.
+#'   KNN index matrix. For a zero-based KNN list, set `index_base = 0L`
+#'   so the first vertex need not occur among the neighbors. Without a
+#'   marker, IDs are one-based unless a zero occurs.
 #' @param distances Numeric KNN distance matrix matching `indices`. Leave
 #'   `NULL` when `indices` is a KNN list.
 #' @param n_neighbors Optional number of non-self neighbor columns to use from
@@ -519,6 +521,7 @@ compute_tsne_matrix_knn <- function(
 
 host_tsne_matrix_knn <- function(x, nn, n, n_neighbors, keep_knn, engine,
         n_threads, repair_neighbors) {
+    nn <- canonical_knn_list(nn)
     result <- normalize_supplied_knn(nn, n, n_neighbors,
         keep_self = keep_knn, n_threads = resolve_n_cores(n_threads))
     result$nn_backend <- nn$backend_used %||% attr(nn, "backend") %||%
@@ -888,7 +891,9 @@ tsne_input_storage <- function(data, landmarks, massive, automatic,
 #' @param pca_dims Optional PCA dimension before KNN.
 #' @param metric KNN distance metric for one-call matrix input: `"euclidean"`,
 #'   `"cosine"`, or `"correlation"`.
-#' @param nn Optional precomputed KNN output for resident matrix input. In
+#' @param nn Optional precomputed KNN output for resident matrix input.
+#'   Set `index_base = 0L` in zero-based lists passed as `data` or `nn`
+#'   when no neighbor has ID zero. In
 #'   EXPERIMENTAL `massive = "landmark"` mode, a previous massive landmark
 #'   embedding reuses its saved selection and query-to-landmark KNN. Its
 #'   source, reference, neighbor count, and backend must match.

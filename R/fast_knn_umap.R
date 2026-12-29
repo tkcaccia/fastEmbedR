@@ -2008,7 +2008,9 @@ spectral_knn_init <- function(
 #' @param indices Integer matrix of nearest-neighbor indices, one row per
 #'   observation, or a KNN object containing `indices` and `distances`.
 #'   One-based and zero-based indices are accepted. A self-neighbor first
-#'   column is removed automatically.
+#'   column is removed automatically. Set `index_base = 0L` in a zero-based
+#'   list if no neighbor has ID zero. Otherwise, a list without a zero
+#'   is treated as one-based.
 #' @param distances Numeric matrix matching `indices`. Leave as `NULL` when
 #'   `indices` is a KNN object.
 #' @param n_components Output dimensionality. The CPU backend supports positive

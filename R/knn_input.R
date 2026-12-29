@@ -1,3 +1,28 @@
+# A zero-based graph can omit vertex zero. Convert declared zero-based
+# lists once, before the self check, repair, or any column selection.
+canonical_knn_list <- function(nn) {
+    if (!is.list(nn) || is.null(nn[["indices"]])) return(nn)
+    field <- nn[["index_base"]]
+    tag <- attr(nn, "index_base", exact = TRUE)
+    base <- field %||% tag
+    if (is.null(base)) return(nn)
+    valid <- function(x) is.numeric(x) && is.null(dim(x)) &&
+        length(x) == 1L && x %in% 0:1
+    if (!valid(base) || (!is.null(tag) && (!valid(tag) || tag != base)))
+        stop("KNN `index_base` must consistently specify 0 or 1.",
+            call. = FALSE)
+    if (base == 1L) return(nn)
+    ids <- nn[["indices"]]
+    if (!is.matrix(ids)) ids <- as.matrix(ids)
+    if (!is.numeric(ids) || !length(ids) || anyNA(ids) || min(ids) < 0 ||
+        max(ids) >= nrow(ids) || (!is.integer(ids) && any(ids != trunc(ids))))
+        stop("Invalid zero-based KNN indices.", call. = FALSE)
+    nn$indices <- ids + 1L
+    nn$index_base <- 1L
+    attr(nn, "index_base") <- NULL
+    nn
+}
+
 knn_input_source <- function(indices, distances, arg_name) {
     if (!is.null(distances)) {
         return(list(
@@ -19,6 +44,7 @@ knn_input_source <- function(indices, distances, arg_name) {
             call. = FALSE
         )
     }
+    indices <- canonical_knn_list(indices)
     list(
         indices = indices$indices,
         distances = indices$distances,

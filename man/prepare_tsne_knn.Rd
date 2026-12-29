@@ -13,7 +13,9 @@ prepare_tsne_knn(
 }
 \arguments{
 \item{indices}{A list containing KNN \code{indices} and \code{distances}, or an integer
-KNN index matrix.}
+KNN index matrix. For a zero-based KNN list, set \code{index_base = 0L}
+so the first vertex need not occur among the neighbors. Without a
+marker, IDs are one-based unless a zero occurs.}
 
 \item{distances}{Numeric KNN distance matrix matching \code{indices}. Leave
 \code{NULL} when \code{indices} is a KNN list.}
