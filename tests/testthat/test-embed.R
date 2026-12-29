@@ -336,6 +336,31 @@ test_that("float32 layouts are decoded before plotting and scoring", {
     expect_equal(decoded, expected, tolerance = 1e-7)
 })
 
+test_that("float32 preprocessing respects the CPU worker limit", {
+    skip_if_not_installed("float")
+    old <- options(n.cores = 2L)
+    on.exit(options(old), add = TRUE)
+    x <- float::fl(matrix(1:12, 4L))
+    seen <- integer()
+    scan <- fastEmbedR:::float32_all_finite_cpp
+    observe <- function(data, n_threads = 0L) {
+        seen <<- c(seen, n_threads)
+        scan(data, n_threads)
+    }
+    testthat::local_mocked_bindings(float32_all_finite_cpp = observe,
+        .package = "fastEmbedR")
+    prepare <- function(cores = NULL) {
+        prepare_embedding_data(x, FALSE, NULL, 1L, n.cores = cores)$data
+    }
+    expect_identical(prepare(1L), x)
+    expect_identical(prepare(8L), x)
+    expect_identical(prepare(), x)
+    options(n.cores = NULL)
+    expect_identical(prepare(), x)
+    expect_error(prepare(0L), "positive integer")
+    expect_identical(seen, c(1L, 8L, 2L, 4L))
+})
+
 test_that("float32 finiteness validation avoids coercion", {
     skip_if_not_installed("float")
     x <- float::fl(matrix(c(1, 2, 3, 4), nrow = 2L))
@@ -343,6 +368,26 @@ test_that("float32 finiteness validation avoids coercion", {
     bad <- float::fl(matrix(c(1, 2, Inf, 4), nrow = 2L))
     expect_false(float32_all_finite_cpp(bad))
     expect_s4_class(prepare_embedding_data(x, FALSE, NULL, 1L)$data, "float32")
+})
+
+test_that("float32 scans handle special bits and partial worker tiles", {
+    skip_if_not_installed("float")
+    x <- float::fl(matrix(c(-0, 2^-149, -2^-149, 2^127), 2L))
+    expect_true(float32_all_finite_cpp(x, 1L))
+    x <- float::fl(matrix(0, 1000003L, 1L))
+    bad <- float::fl(c(Inf, -Inf, NA_real_, NaN))@Data
+    positions <- c(1L, 16384L, 16385L, 1000003L)
+    for (workers in c(1L, 3L)) {
+        expect_true(float32_all_finite_cpp(x, workers))
+        for (j in seq_along(positions)) {
+            i <- positions[j]
+            x@Data[i] <- bad[j]
+            expect_false(float32_all_finite_cpp(x, workers))
+            x@Data[i] <- 0L
+        }
+    }
+    expect_error(prepare_embedding_data(x, FALSE, NULL, 1L, n.cores = 0L),
+        "positive integer")
 })
 
 test_that("float32 KNN bridge uses faissR Flat below 5000 rows", {
@@ -604,6 +649,11 @@ test_that("explicit CUDA devices preserve faissR host KNN output", {
     captured$methods <- list()
     captured$devices <- list()
     with_mocked_bindings(
+        massive_cuda_device_count_cpp = function() 1L,
+        massive_cuda_memory_cpp = function() list(device = 0L),
+        massive_cuda_select_cpp = function(device) {
+            expect_identical(device, 0L)
+        },
         run_faissr_cuda_embedding_knn = function(
                 data, k, method, metric, output, target_recall,
                 devices = NULL, prefer_resident = FALSE,

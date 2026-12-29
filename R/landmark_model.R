@@ -45,7 +45,7 @@ select_landmarks <- function(data,
         standardize = FALSE,
         pca_dims = NULL,
         seed = seed,
-        backend = "cpu"
+        backend = "cpu", n.cores = n.cores
     )
     x <- prepared$data
     indices <- resolve_landmarks(
@@ -154,8 +154,8 @@ apply_landmark_standardization <- function(x, transform) {
     sweep(x, 2L, transform$scale, "/", check.margin = FALSE)
 }
 
-apply_landmark_preprocess <- function(model, data) {
-    input <- coerce_embedding_data(data)$data
+apply_landmark_preprocess <- function(model, data, n.cores) {
+    input <- coerce_embedding_data(data, n.cores)$data
     transform <- model$preprocess_transform
     input_p <- transform$input_p %||% ncol(model$reference_data)
     if (ncol(input) != input_p) {
@@ -168,12 +168,12 @@ apply_landmark_preprocess <- function(model, data) {
     x
 }
 
-landmark_query_data <- function(model, data, query_indices = NULL) {
-    x <- apply_landmark_preprocess(model, data)
+landmark_query_data <- function(model, data, query_indices, n.cores) {
+    x <- apply_landmark_preprocess(model, data, n.cores)
     expected <- model$selection$query_indices
     full_input <- !is.null(query_indices) && nrow(x) == model$n_total &&
         identical(as.integer(query_indices), expected)
-    selected <- select_landmark_query_rows(x, query_indices, model$n.cores)
+    selected <- select_landmark_query_rows(x, query_indices, n.cores)
     query <- selected$data
     query_indices <- selected$indices
     if (ncol(query) != ncol(model$reference_data)) {
@@ -603,7 +603,7 @@ prepare_landmark_projection <- function(model, data, query_indices,
         initialization, c("median", "weighted", "random")
     )
     n_threads <- normalize_nn_threads(n.cores %||% model$n.cores)
-    query_info <- landmark_query_data(model, data, query_indices)
+    query_info <- landmark_query_data(model, data, query_indices, n_threads)
     if (!is.null(devices)) {
         devices <- massive_validate_devices(
             devices, model$backend, nrow(query_info$data))

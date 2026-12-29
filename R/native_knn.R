@@ -519,7 +519,7 @@ precompute_knn <- function(data, k = 30L,
         "File-backed KNN controls require a disk-backed massive_matrix().",
         call. = FALSE)
     prepared <- prepare_embedding_data(data, standardize = FALSE,
-        pca_dims = NULL, seed = 4L, backend = backend)
+        pca_dims = NULL, seed = 4L, backend = backend, n.cores = n.cores)
     x <- prepared$data
     devices <- massive_validate_devices(devices, backend, nrow(x))
     n <- nrow(x)
@@ -583,12 +583,12 @@ precompute_knn_backed <- function(data, k, metric, backend, n.cores,
     graph
 }
 
-prepare_query_knn_inputs <- function(reference, query, backend) {
+prepare_query_knn_inputs <- function(reference, query, backend, n.cores) {
     args <- list(
         standardize = FALSE,
         pca_dims = NULL,
         seed = 4L,
-        backend = backend
+        backend = backend, n.cores = n.cores
     )
     reference <- do.call(
         prepare_embedding_data,
@@ -666,7 +666,7 @@ precompute_query_knn <- function(reference,
     target_recall <- fastembedr_target_recall(target_recall)
     backend <- resolve_embedding_backend(backend)
     metric <- resolve_embedding_metric(metric, reference)
-    inputs <- prepare_query_knn_inputs(reference, query, backend)
+    inputs <- prepare_query_knn_inputs(reference, query, backend, n.cores)
     reference <- inputs$reference
     query <- inputs$query
     if (ncol(reference) != ncol(query)) {

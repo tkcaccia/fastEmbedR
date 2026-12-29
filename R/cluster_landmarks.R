@@ -36,7 +36,7 @@ cluster_landmarks <- function(data, landmarks, method = c("leiden",
     target_recall <- fastembedr_target_recall(target_recall)
     method <- match.arg(method)
     backend <- resolve_embedding_backend(backend)
-    x <- coerce_embedding_data(data)$data
+    x <- coerce_embedding_data(data, n.cores)$data
     selected <- select_landmarks(x, landmarks, seed, n.cores)
     k <- validate_precompute_k(k, selected$n_landmarks - 1L,
         "nrow(reference) - 1")

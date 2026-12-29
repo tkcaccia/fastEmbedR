@@ -688,35 +688,38 @@ bool float32_all_finite_cpp(SEXP data, int n_threads = 0) {
   }
   const R_xlen_t length = Rf_xlength(payload);
   const int* source = INTEGER(payload);
+  // IEEE binary32 marks both infinities and NaNs with an all-one exponent.
+  // Inspect raw bits so R's NA_INTEGER payload (negative zero) is valid.
+  static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
+  constexpr unsigned exponent = 0x7f800000u;
+  constexpr int tile = 16384;
+  constexpr int batch = 1 << 27;
+  const int workers = n_threads < 1 ? 4 : std::min(8, n_threads);
   std::atomic<bool> finite(true);
-  const int threads = std::min(
-    4,
-    resolve_projection_threads(n_threads, static_cast<int>(std::min<R_xlen_t>(
-      length, static_cast<R_xlen_t>(std::numeric_limits<int>::max())
-    )))
-  );
-  if (threads <= 1 || length < 1000000) {
-    for (R_xlen_t i = 0; i < length; ++i) {
-      if (!std::isfinite(int_bits_to_float(source[i]))) return false;
-    }
-    return true;
-  }
-  std::vector<std::thread> workers;
-  workers.reserve(static_cast<std::size_t>(threads));
-  for (int thread = 0; thread < threads; ++thread) {
-    const R_xlen_t begin = length * thread / threads;
-    const R_xlen_t end = length * (thread + 1) / threads;
-    workers.emplace_back([&, begin, end]() {
-      for (R_xlen_t i = begin; i < end && finite.load(std::memory_order_relaxed); ++i) {
-        if (!std::isfinite(int_bits_to_float(source[i]))) {
+  for (R_xlen_t offset = 0; offset < length;) {
+    Rcpp::checkUserInterrupt();
+    const int count = std::min<R_xlen_t>(length - offset, batch);
+    const int tiles = (count + tile - 1) / tile;
+    const int threads = count < 1000000 ? 1 : workers;
+    parallel_for_rows(tiles, threads, [&](int begin, int end, int) {
+      for (int block = begin; block < end; ++block) {
+        if (!finite.load(std::memory_order_relaxed)) break;
+        const int pos = block * tile;
+        const auto* values = source + offset + pos;
+        unsigned invalid = 0;
+        const int size = std::min(count - pos, tile);
+        for (int j = 0; j < size; ++j)
+          invalid |= (values[j] & exponent) == exponent;
+        if (invalid) {
           finite.store(false, std::memory_order_relaxed);
           break;
         }
       }
     });
+    if (!finite.load(std::memory_order_relaxed)) return false;
+    offset += count;
   }
-  for (auto& worker : workers) worker.join();
-  return finite.load(std::memory_order_relaxed);
+  return true;
 }
 
 // [[Rcpp::export]]

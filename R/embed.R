@@ -39,7 +39,7 @@ resolve_embedding_metric <- function(metric, data = NULL) {
     match.arg(metric, c("euclidean", "cosine", "correlation"))
 }
 
-coerce_embedding_data <- function(data) {
+coerce_embedding_data <- function(data, n.cores = NULL) {
     input_float32 <- is_float32_matrix(data)
     x <- if (input_float32) {
         data
@@ -54,7 +54,7 @@ coerce_embedding_data <- function(data) {
         )
     }
     finite <- if (input_float32) {
-        float32_all_finite_cpp(x)
+        float32_all_finite_cpp(x, resolve_n_cores(n.cores, default = 4L))
     } else {
         all(is.finite(x))
     }
@@ -208,7 +208,7 @@ prepare_embedding_data <- function(data,
                                     seed,
                                     backend = "cpu",
                                     n.cores = NULL) {
-    input <- coerce_embedding_data(data)
+    input <- coerce_embedding_data(data, n.cores)
     metadata <- initial_preprocess_metadata(
         standardize,
         input$float32
