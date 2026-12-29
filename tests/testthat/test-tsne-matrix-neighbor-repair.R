@@ -29,3 +29,38 @@ test_that("compact matrix t-SNE repairs computed and supplied host neighbors", {
     expect_false(isTRUE(all.equal(as.numeric(supplied$layout),
         as.numeric(external$layout), tolerance = 1e-8)))
 })
+
+test_that("t-SNE accounts for repairs after selecting a graph prefix", {
+    skip_if_not(is.function(get0("faissr_duplicate_graph_repairs",
+        envir = asNamespace("faissR"), inherits = FALSE)))
+    x <- rbind(matrix(0, 34L, 2L), cbind(seq_len(66L), 1))
+    nn <- precompute_knn(x, k = 32L, backend = "cpu", n.cores = 1L)
+    fixed <- repair_embedding_neighbors(x, nn, slots = 2L, n.cores = 1L)
+    init <- matrix(sin(seq_len(200L)) / 100, ncol = 2L)
+    fit <- function(data, nn = NULL, p = 30L) {
+        tsne(data, nn = nn, perplexity = p, Y_init = init, backend = "cpu",
+            early_exaggeration_iter = 1L, n_iter = 2L, n.cores = 1L,
+            keep_knn = TRUE)
+    }
+    restored <- fit(x, fixed)
+    control <- fit(x, nn)
+    expect_identical(restored$knn, control$knn)
+    expect_identical(as.numeric(restored$layout), as.numeric(control$layout))
+    expect_equal(restored$knn$indices[1L, 29:30], c(35L, 36L))
+    graph <- fit(fixed)
+    expect_null(graph$parameters$knn_input_provenance$neighbor_repair)
+    expect_null(graph$knn$neighbor_repair)
+    expect_identical(graph$knn$indices, nn$indices[, 1:30])
+    expect_identical(fixed$neighbor_repair$slots, 2L)
+    attr(fixed, "neighbor_repair") <- fixed$neighbor_repair
+    fixed$neighbor_repair <- NULL
+    for (z in list(fit(x, fixed, 31L), fit(fixed, p = 31L))) {
+        expect_equal(z$knn$indices[1L, 31L], 35L)
+        expect_identical(z$knn$neighbor_repair$slots, 1L)
+        expect_identical(z$parameters$knn_input_provenance$neighbor_repair,
+            z$knn$neighbor_repair)
+    }
+    attr(fixed, "neighbor_repair")$slots <- 0L
+    expect_error(fit(x, fixed), "Invalid neighbor repair metadata")
+    expect_error(fit(fixed), "Invalid neighbor repair metadata")
+})

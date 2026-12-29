@@ -972,119 +972,36 @@ fastembedr_rsvd_tuning <- function(n, p, rank, backend) {
     )
 }
 
-coerce_supplied_knn <- function(nn) {
-    if (!all(c("indices", "distances") %in% names(nn))) {
-        stop("`nn` must contain `indices` and `distances`.", call. = FALSE)
-    }
-    indices <- nn$indices
-    distances <- nn$distances
-    if (!is.matrix(indices)) indices <- as.matrix(indices)
-    distance_is_float32 <- is_float32_matrix(distances)
-    if (!distance_is_float32 && !is.matrix(distances)) {
-        distances <- as.matrix(
-            distances
-        )
-    }
-    if (!is.integer(indices)) storage.mode(indices) <- "integer"
-    if (!distance_is_float32 && !identical(typeof(distances), "double")) {
-        storage.mode(distances) <- "double"
-    }
-    list(
-        indices = indices,
-        distances = distances,
-        float32 = distance_is_float32
-    )
-}
-
-validate_supplied_knn <- function(knn, n) {
-    indices <- knn$indices
-    distances <- knn$distances
-    if (!identical(dim(indices), dim(distances))) {
-        stop("KNN `indices` and `distances` must have the same dimensions.",
-            call. = FALSE
-        )
-    }
-    if (nrow(indices) != n) {
-        stop("KNN matrix row count must match `nrow(data)`.", call. = FALSE)
-    }
-    if (ncol(indices) < 1L) {
-        stop("KNN matrices must have at least one neighbor column.",
-            call. = FALSE
-        )
-    }
-    if (!knn$float32 && (any(!is.finite(distances)) || any(
-        distances < 0
-    ))) {
-        stop("KNN `distances` must be finite and non-negative.", call. = FALSE)
-    }
-    invisible(NULL)
-}
-
-strip_supplied_self_neighbors <- function(knn, keep_self, n_threads) {
-    stripped <- if (knn$float32) {
-        strip_self_neighbors_float_cpp(knn$indices, knn$distances,
-            n_threads)
-    } else {
-        strip_self_neighbors(knn$indices, knn$distances)
-    }
-    has_self <- stripped$has_self
-    knn_with_self <- if (isTRUE(keep_self) && has_self) {
-        list(indices = knn$indices, distances = knn$distances)
-    } else {
-        NULL
-    }
-    if (has_self) {
-        knn$indices <- stripped$indices
-        knn$distances <- stripped$distances
-    }
-    if (ncol(knn$indices) < 1L) {
-        stop("KNN matrices must contain at least one non-self neighbor.",
-            call. = FALSE
-        )
-    }
-    knn$has_self <- isTRUE(has_self)
-    knn$knn_with_self <- knn_with_self
-    knn
-}
-
 trim_supplied_knn <- function(knn, n_neighbors) {
-    if (is.null(n_neighbors)) {
-        n_neighbors <- ncol(knn$indices)
-    } else {
-        n_neighbors <- integer_scalar(n_neighbors)
-        invalid_n_neighbors <- is.na(n_neighbors) || n_neighbors < 1L
-        if (invalid_n_neighbors) {
-            stop("`n_neighbors` must be NULL or a positive integer.",
-                call. = FALSE
-            )
-        }
-        if (n_neighbors > ncol(knn$indices)) {
-            stop("`n_neighbors` is larger than the supplied KNN width.",
-                call. = FALSE
-            )
-        }
-        if (n_neighbors < ncol(knn$indices)) {
-            keep <- seq_len(n_neighbors)
-            knn$indices <- knn$indices[, keep, drop = FALSE]
-            knn$distances <- knn$distances[, keep, drop = FALSE]
-        }
+    start <- knn$col_start %||% 0L
+    available <- ncol(knn$indices) - start
+    n_neighbors <- integer_scalar(n_neighbors %||% available)
+    if (is.na(n_neighbors) || n_neighbors < 1L) {
+        stop("`n_neighbors` must be NULL or a positive integer.",
+            call. = FALSE)
     }
-    list(
-        indices = knn$indices,
-        distances = knn$distances,
-        n_neighbors = as.integer(n_neighbors),
-        has_self = knn$has_self,
-        knn_with_self = knn$knn_with_self
-    )
+    if (n_neighbors > available) {
+        stop("`n_neighbors` is larger than the supplied KNN width.",
+            call. = FALSE)
+    }
+    selected <- materialize_knn_range(knn$indices, knn$distances, start,
+        n_neighbors)
+    c(selected, list(n_neighbors = n_neighbors, has_self = knn$has_self,
+        knn_with_self = knn$knn_with_self))
 }
 
 normalize_supplied_knn <- function(
     nn, n, n_neighbors = NULL,
     keep_self = FALSE, n_threads = 1L
 ) {
-    knn <- coerce_supplied_knn(nn)
-    validate_supplied_knn(knn, n)
-    knn <- strip_supplied_self_neighbors(knn, keep_self, n_threads)
+    knn <- coerce_knn_input(nn, arg_name = "nn", n_threads = n_threads)
+    if (nrow(knn$indices) != n) {
+        stop("KNN matrix row count must match `nrow(data)`.", call. = FALSE)
+    }
+    if (isTRUE(keep_self) && knn$has_self) {
+        original <- normalize_knn_input_matrices(nn$indices, nn$distances)
+        knn$knn_with_self <- original[c("indices", "distances")]
+    }
     trim_supplied_knn(knn, n_neighbors)
 }
 

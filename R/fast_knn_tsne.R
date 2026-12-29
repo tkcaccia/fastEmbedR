@@ -413,6 +413,9 @@ prepare_tsne_knn_input_run <- function(data, nn, settings) {
 run_knn_input_tsne <- function(data, nn, settings, extra) {
     prepared <- prepare_tsne_knn_input_run(data, nn, settings)
     prepared$n_neighbors <- prepared$knn$n_neighbors
+    provenance <- fastembedr_knn_provenance(data)
+    provenance$neighbor_repair <- selected_neighbor_repair(data,
+        prepared$knn$n, prepared$n_neighbors, prepared$knn$has_self)
     class(prepared) <- c("fastEmbedR_tsne_prepared", "list")
     overrides <- list(n_neighbors = prepared$n_neighbors,
         perplexity = prepared$perplexity)
@@ -433,12 +436,12 @@ run_knn_input_tsne <- function(data, nn, settings, extra) {
         nn_backend = backend, keep_knn = settings$keep_knn
     ), cfg, list(
         preprocess = "none_precomputed_knn",
-        knn_input_provenance = fastembedr_knn_provenance(data)
+        knn_input_provenance = provenance
     ))
-    kept <- if (settings$keep_knn) {
-        prepared$knn[c("indices", "distances")]
-    } else {
-        NULL
+    kept <- NULL
+    if (settings$keep_knn) {
+        kept <- prepared$knn[c("indices", "distances")]
+        kept$neighbor_repair <- provenance$neighbor_repair
     }
     metrics <- tsne_runtime_metrics(
         layout, prepared$knn$n, NA_integer_, timings,
@@ -520,6 +523,9 @@ host_tsne_matrix_knn <- function(x, nn, n, n_neighbors, keep_knn, engine,
         keep_self = keep_knn, n_threads = resolve_n_cores(n_threads))
     result$nn_backend <- nn$backend_used %||% attr(nn, "backend") %||%
         "supplied"
+    nn$neighbor_repair <- selected_neighbor_repair(nn, n, n_neighbors,
+        result$has_self)
+    attr(nn, "neighbor_repair") <- NULL
     graph_metric <- nn$metric %||% attr(nn, "metric") %||% "euclidean"
     index_base <- nn$index_base %||% attr(nn, "index_base")
     if (repair_neighbors && n_neighbors > 2L && !result$has_self &&

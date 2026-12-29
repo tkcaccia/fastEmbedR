@@ -226,16 +226,8 @@ validate_umap_supplied_knn <- function(nn, backend, n, n_neighbors,
         result$metric <- nn$metric %||% attr(nn, "metric", exact = TRUE)
         result$index_base <- nn$index_base %||%
             attr(nn, "index_base", exact = TRUE)
-        repair <- nn$neighbor_repair %||%
-            attr(nn, "neighbor_repair", exact = TRUE)
-        validate_embedding_neighbor_repair_metadata(repair, n)
-        dropped <- knn$n_neighbors - n_neighbors
-        if (!is.null(repair) && !knn$has_self &&
-            (dropped == 0L || (repair$changed_rows > 0L &&
-                dropped < repair$slots))) {
-            repair$slots <- repair$slots - dropped
-            result$neighbor_repair <- repair
-        }
+        result$neighbor_repair <- selected_neighbor_repair(nn, n,
+            n_neighbors, knn$has_self)
         return(result)
     }
     nn <- fastembedr_as_gpu_knn(nn)

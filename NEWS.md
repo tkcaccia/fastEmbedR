@@ -1,5 +1,12 @@
 # fastEmbedR 0.2
 
+* When t-SNE selects a shorter prefix of a repaired neighbor graph,
+  it now tracks only the corrections retained in that prefix. If all
+  corrections were dropped, eligible matrix fits check the shorter
+  graph for duplicates again. Graph-only fits use the supplied prefix.
+  Matrix fits and neighborhood evaluation also exclude the leading
+  self-neighbor before selecting a prefix, just as graph-only fits do.
+
 * The CPU t-SNE diagnostic now computes KL divergence in double precision
   and no longer adds a fixed offset to small probabilities. This corrects
   underestimated costs for distant neighbors. Fixed-length fits use the

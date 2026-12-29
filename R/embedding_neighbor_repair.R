@@ -306,6 +306,20 @@ valid_repair_backend <- function(value, skipped) {
         identical(key, "cuda_screen_cpu_exact")
 }
 
+# Repairs replace the last slots of a non-self graph. A shorter prefix
+# can keep all, some or none of those slots.
+selected_neighbor_repair <- function(nn, n, n_neighbors, has_self) {
+    repair <- nn[["neighbor_repair"]] %||%
+        attr(nn, "neighbor_repair", exact = TRUE)
+    validate_embedding_neighbor_repair_metadata(repair, n)
+    if (is.null(repair) || has_self) return(NULL)
+    dropped <- ncol(nn$indices) - n_neighbors
+    if (dropped == 0L) return(repair)
+    if (repair$changed_rows == 0L || dropped >= repair$slots) return(NULL)
+    repair$slots <- repair$slots - dropped
+    repair
+}
+
 validate_embedding_neighbor_repair_metadata <- function(value, n) {
     if (is.null(value)) return(invisible(NULL))
     count <- embedding_neighbor_repair_count

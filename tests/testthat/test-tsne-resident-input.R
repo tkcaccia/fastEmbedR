@@ -103,6 +103,9 @@ test_that("slicing preserves float distances and unambiguous zero IDs", {
     trim <- function(x) fastEmbedR:::materialize_knn_range(x, d, 0L, 2L)
     out <- trim(ids)
     expect_identical(out$indices, ids[, 1:2] + 1L)
+    nn <- list(indices = ids, distances = d)
+    selected <- fastEmbedR:::normalize_supplied_knn(nn, nrow(ids), 2L)
+    expect_identical(selected$indices, out$indices)
     expect_identical(out$distances@Data, d@Data[, 1:2])
     ids[2L, c(2, 3)] <- c(0L, 4L)
     expect_identical(trim(ids)$indices, ids[, 1:2])
@@ -213,4 +216,29 @@ test_that("saved float t-SNE graphs respect worker limits on the first scan", {
     prep <- prepare_tsne_knn(nn, perplexity = 6)
     invisible(fit(tsne_knn, prep))
     expect_identical(observed, c(1L, 2L, 1L, 2L))
+})
+
+test_that("matrix t-SNE selects the same non-self prefix as graph input", {
+    skip_if_not_installed("float")
+    n <- 41L
+    row <- seq_len(n)
+    x <- cbind(sin(row), cos(row))
+    ids <- outer(row - 1L, 0:5, function(i, j) (i + j) %% n + 1L)
+    d <- matrix(rep(0:5, each = n), n) * 1.0
+    fit <- function(data, nn = NULL) {
+        tsne(data, nn = nn, perplexity = 4L, Y_init = x / 100,
+            early_exaggeration_iter = 1L, n_iter = 2L, n.cores = 1L,
+            backend = "cpu", keep_knn = TRUE)
+    }
+    for (convert in list(identity, float::fl)) {
+        nn <- list(indices = ids, distances = convert(d))
+        input <- fit(x, nn)
+        graph <- fit(nn)
+        expect_identical(input$knn$indices, ids[, 2:5])
+        expect_identical(input$knn, graph$knn)
+        expect_identical(input$knn_with_self, nn)
+        expect_identical(c(as.numeric(input$layout)),
+            c(as.numeric(graph$layout)))
+        expect_error(fastEmbedR:::normalize_supplied_knn(nn, n, 6L), "larger")
+    }
 })
