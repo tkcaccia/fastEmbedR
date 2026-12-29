@@ -8,6 +8,7 @@
  * source is copied, translated, linked, or vendored.
  */
 
+#include "tsne_fft_diagonal.h"
 #include <Rcpp.h>
 #include "parallel_executor.h"
 
@@ -1169,13 +1170,16 @@ void compute_gradient_fft_grid_f(const SparseProbabilitiesF* p,
     ws.mass, ws.mass_x, ws.mass_y, grid_size, spacing, n_threads, ws
   );
 
+  const TsneFftDiagonal diagonal(spacing);
   std::fill(ws.partial_sum_q.begin(), ws.partial_sum_q.end(), 0.0);
   parallel_for(n, n_threads, [&](Row begin, Row end, const int thread_id) {
     double local_sum_q = 0.0;
     for (Row i = begin; i < end; ++i) {
-      local_sum_q += static_cast<double>(bilinear_grid_value_t<float>(
-        ws.q_grid, grid_size, ws.gx[static_cast<std::size_t>(i)], ws.gy[static_cast<std::size_t>(i)]
-      ));
+      const auto row = static_cast<std::size_t>(i);
+      const float x = ws.gx[row], y_grid = ws.gy[row];
+      local_sum_q += bilinear_grid_value_t<float>(
+        ws.q_grid, grid_size, x, y_grid
+      ) + diagonal.deficit(x, y_grid);
     }
     ws.partial_sum_q[static_cast<std::size_t>(thread_id)] = local_sum_q;
   });

@@ -493,3 +493,42 @@ test_that("explicit small-data Metal FFT records the validated grid floor", {
         128L
     )
 })
+
+test_that("FFT self interactions respect the bilinear stencil", {
+    n <- 257L
+    i <- seq_len(n) - 1L
+    ids <- outer(i, 1:30, function(a, b) (a + b) %% n + 1L)
+    d <- matrix(rep(as.numeric(1:30), each = n), n, 30L)
+    grid <- cbind(i %% 17L - 8, i %/% 17L - 7.5)
+    for (spacing in c(6, 10)) {
+        fit <- fastEmbedR:::opentsne_force_diagnostic_cpp(
+            ids, d, grid * spacing, 30, 1, 128L, 2L
+        )
+        expect_lt(tsne_relative_l2(
+            fit$repulsive_force_fft, fit$repulsive_force_exact
+        ), 0.08)
+    }
+})
+
+test_that("CUDA uses the interpolated FFT self mass on sparse layouts", {
+    skip_if_not(isTRUE(fastEmbedR:::embedding_cuda_available_cpp()))
+    withr::local_envvar(FASTEMBEDR_TSNE_FFT_GRID = "256")
+    n <- 257L
+    i <- seq_len(n) - 1L
+    ids <- outer(i, 1:30, function(a, b) (a + b) %% n + 1L)
+    d <- matrix(rep(as.numeric(1:30), each = n), n, 30L)
+    y <- cbind(i %% 17L - 8, i %/% 17L - 7.5) * 10
+    ref <- fastEmbedR:::opentsne_force_diagnostic_cpp(
+        ids, d, y, 30, 1, 256L, 1L
+    )
+    fit <- fastEmbedR:::knn_tsne_opentsne_cuda_cpp(
+        ids, d, y, TRUE, 2L, 30, 0L, 1L, 1, 1, 4096, FALSE,
+        0, 0, 0.01, Inf, "fft", 0L, FALSE
+    )
+    expect_identical(fit$repulsion, "fft_grid_cuda_cufft")
+    # The first update has gain 1.2 and recenters the layout.
+    g <- scale(y - fit$Y, scale = FALSE) / (4096 * 1.2)
+    expect_lt(tsne_relative_l2(
+        g - ref$attractive_force, ref$repulsive_force_exact
+    ), 0.08)
+})

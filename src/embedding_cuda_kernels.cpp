@@ -8,6 +8,7 @@
  * in fastEmbedR. See inst/THIRD_PARTY_DEPENDENCIES.json.
  */
 
+#include "tsne_fft_diagonal.h"
 #include "umap_fuzzy_union.h"
 #include <algorithm>
 #include <array>
@@ -2589,6 +2590,7 @@ __global__ void opentsne_fft_sum_q_kernel(const cufftComplex* q_grid,
                                           float fft_scale) {
   extern __shared__ double shared[];
   const int tid = static_cast<int>(threadIdx.x);
+  const TsneFftDiagonal diagonal(static_cast<float>(stats[2]));
   double local = 0.0;
   for (auto row = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
          threadIdx.x; row < static_cast<std::size_t>(n);
@@ -2597,7 +2599,7 @@ __global__ void opentsne_fft_sum_q_kernel(const cufftComplex* q_grid,
       current[2 * row], current[2 * row + 1], stats, grid_size);
     local += static_cast<double>(
       fft_scale * bilinear_grid_complex_real(q_grid, fft_size, grid_size, gp.x, gp.y)
-    );
+    ) + diagonal.deficit(gp.x, gp.y);
   }
   shared[tid] = local;
   __syncthreads();
