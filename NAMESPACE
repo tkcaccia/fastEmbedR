@@ -1,4 +1,5 @@
 useDynLib(fastEmbedR, .registration = TRUE)
+importFrom(faissR, cuda_available)
 importFrom(Rcpp, evalCpp)
 importFrom(stats, dist)
 importFrom(utils, head)

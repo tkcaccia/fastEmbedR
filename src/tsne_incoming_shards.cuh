@@ -1,118 +1,141 @@
 // SPDX-License-Identifier: MIT
-// Sort reverse IDs once on each owner. Repeated IDs are retained.
-template<typename Size>
-__device__ __forceinline__ void tsne_order_long_row(int* keys, Size count,
-    int lane) {
-  for (Size half = 1; half < count; half *= 2) {
-    const Size span = ((count - 1) | (2 * half - 1)) + 1;
-    for (Size step = half; step; step /= 2) {
-      const Size mask = step == half ? 2 * step - 1 : step;
-      for (Size pair = lane; pair < span / 2; pair += 32) {
-        const Size lo = pair + (pair & ~(step - 1));
-        const Size hi = lo ^ mask;
-        if (hi < count) {
-          const int a = keys[lo], b = keys[hi];
-          if (a > b) {
-            keys[lo] = b;
-            keys[hi] = a;
-          }
-        }
-      }
-      __syncwarp();
+// Only the final shard can be short. Gather equal prefixes of the flat
+// ID arrays, then send the exact suffix of each full shard. Two columns
+// of the shortest shard per sender fit in the idle 2D layout.
+template<class Visit>
+static int tsne_incoming_tiles(int n, int ranks, int block, int k,
+    Visit visit) {
+  const auto shortest = std::size_t(n - (ranks - 1) * block);
+  const auto capacity = 2 * shortest;
+  const auto common = shortest * k;
+  const auto full = std::size_t(block) * k;
+  for (std::size_t p = 0; p < full; ) {
+    const auto end = p < common ? common : full;
+    const int size = int(std::min(capacity, end - p));
+    if (p < common) {
+      if (visit(0, ranks, p, size)) return 1;
+    } else {
+      for (int r = 0; r < ranks - 1; ++r)
+        if (visit(r, 1, p, size)) return 1;
     }
+    p += size;
   }
+  return 0;
 }
 
-__global__ void tsne_order_sources(TsneIncoming graph, int rows) {
-  __shared__ int scratch[8][256];
-  const int warp = threadIdx.x / 32;
-  const int lane = threadIdx.x % 32;
-  const auto i = TsneOffset(blockIdx.x) * 8 + warp;
-  if (i >= TsneOffset(rows)) return;
-  const auto start = graph.row[i];
-  const auto count = graph.row[i + 1] - start;
-  if (count < 2) return;
-  auto* keys = graph.in + start;
-  if (count <= 32) {
-    int x = lane < int(count) ? keys[lane] : INT_MAX;
-    for (int half = 1; half < int(count); half *= 2) {
-      for (int step = half; step; step /= 2) {
-        const int mask = step == half ? 2 * step - 1 : step;
-        const int y = __shfl_xor_sync(0xffffffffu, x, mask);
-        if ((lane & step) ? y > x : y < x) x = y;
-      }
-    }
-    if (lane < int(count)) keys[lane] = x;
-  } else if (count <= 256) {
-    auto* local = scratch[warp];
-    for (int j = lane; j < int(count); j += 32) local[j] = keys[j];
-    __syncwarp();
-    tsne_order_long_row(local, int(count), lane);
-    for (int j = lane; j < int(count); j += 32) keys[j] = local[j];
-  } else {
-    // The tail needs no degree limit, padding or global work array.
-    tsne_order_long_row(keys, count, lane);
+// The last sender may use a shorter column stride. A tile starts
+// anywhere in a column and crosses at most two column boundaries.
+struct TsneIncomingSpan {
+  int first, base;
+  unsigned rows, start;
+
+#ifdef __CUDACC__
+  __host__ __device__
+#endif
+  int source(unsigned p) const {
+    unsigned i = start + p;
+    if (i >= rows) i -= rows;
+    if (i >= rows) i -= rows;
+    return first + int(i);
   }
+};
+
+// Leave room even for a malformed exchange directing every graph
+// edge to a single row. Never let the cursor carry into its row end.
+static constexpr bool tsne_pair_cursor(unsigned long long edges,
+    unsigned long long largest_shard) {
+  return edges <= 0xffffffffull && largest_shard <= 0xffffffffull - edges;
 }
 
-static int tsne_order_incoming(TsneIncoming graph, int rows,
-    cudaStream_t stream) {
-  if (rows <= 0) return 0;
-  tsne_order_sources<<<(rows - 1) / 8 + 1, 256, 0, stream>>>(graph, rows);
-  return check_cuda(cudaGetLastError(), "order incoming t-SNE sources");
+#ifdef __CUDACC__
+struct TsneIncomingBatch {
+  TsneIncomingSpan span[8];
+};
+
+__global__ void tsne_seed_incoming(TsneOffset* cursor,
+    const TsneOffset* row, int rows) {
+  const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < rows) cursor[i] = (row[i + 1] << 32) | row[i];
 }
 
 // For the uniform 2D optimizer only. Count all incoming IDs, reduce their
 // counts to the row owners, then distribute each original ID tile once.
 // current and gradient are scratch until the initial layout is uploaded.
 __global__ void tsne_route_incoming(TsneIncoming graph,
-    TsneOffset* cursor, const int* tile, std::size_t offset, int size,
-    int origin, int stride, int base, int first, int rows) {
+    TsneOffset* cursor, const int* tile,
+#if defined(__grid_constant__) && __CUDA_ARCH__ >= 700
+    const __grid_constant__ TsneIncomingBatch batch,
+#else
+    const TsneIncomingBatch batch,
+#endif
+    int size, int first, int rows, bool paired) {
   const int p = int(blockIdx.x * blockDim.x + threadIdx.x);
   if (p >= size) return;
-  const int target = tile[p] - base - first;
+  const auto& span = batch.span[blockIdx.y];
+  const auto at = std::size_t(blockIdx.y) * size + p;
+  const int target = tile[at] - span.base - first;
   if (target < 0 || target >= rows) return;
-  const auto pos = graph.row[target] + atomicAdd(cursor + target, 1ull);
-  // Count excess arrivals but never overwrite another row. The audit
-  // below rejects either an extra arrival or an unfilled slot.
-  if (pos < graph.row[target + 1])
-    graph.in[pos] = origin + int((offset + p) % stride);
+  // One atomic yields both the position and its upper bound for
+  // narrow shards. Larger inputs keep full-width CSR addressing.
+  const auto state = atomicAdd(cursor + target, 1ull);
+  if (paired) {
+    if (unsigned(state) < unsigned(state >> 32))
+      graph.in[unsigned(state)] = span.source(p);
+  } else {
+    const auto pos = graph.row[target] + state;
+    if (pos < graph.row[target + 1]) graph.in[pos] = span.source(p);
+  }
 }
 
 __global__ void tsne_check_incoming(const TsneOffset* row,
-    const TsneOffset* cursor, int rows, unsigned* bad) {
+    const TsneOffset* cursor, int rows, unsigned* bad, bool paired) {
   const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
-  if (i < rows && cursor[i] != row[i + 1] - row[i]) atomicOr(bad, 1u);
+  if (i >= rows) return;
+  const auto end = row[i + 1];
+  const auto expected = paired ? (end << 32) | end : end - row[i];
+  if (cursor[i] != expected) atomicOr(bad, 1u);
 }
 
-static int tsne_exchange_incoming(MassiveTsneMultiCudaContext& ctx) {
+static int tsne_exchange_incoming(MassiveTsneMultiCudaContext& ctx,
+    bool paired) {
   const int ranks = int(ctx.devices.size());
-  const auto capacity = std::min<std::size_t>(
-    4u << 20, 2u * std::size_t(ctx.n));
-  for (int owner = 0; owner < ranks; ++owner) {
-    const auto& source = ctx.knn_shards[owner];
-    const auto total = std::size_t(source.rows) * source.k;
-    for (std::size_t p = 0; p < total; p += capacity) {
-      const int size = int(std::min(capacity, total - p));
-      if (tsne_nccl_group(ctx, "exchange t-SNE ID tile", [&](int r) {
-        auto* w = ctx.workers[r];
-        auto* tile = reinterpret_cast<int*>(w->current);
-        return ncclBroadcast(r == owner ? source.indices + p : tile,
-          tile, size, ncclInt32, owner, ctx.comms[r], w->stream);
-      })) return 1;
-      for (int r = 0; r < ranks; ++r) {
-        if (check_cuda(cudaSetDevice(ctx.devices[r]), "ID owner")) return 1;
-        auto* w = ctx.workers[r];
-        const auto& s = ctx.knn_shards[r];
-        tsne_route_incoming<<<(size + 255) / 256, 256, 0, w->stream>>>(
-          s.incoming, reinterpret_cast<TsneOffset*>(w->gradient),
-          reinterpret_cast<const int*>(w->current), p, size,
-          source.first, source.rows, source.offset, s.first, s.rows);
-        if (check_cuda(cudaGetLastError(), "route t-SNE IDs")) return 1;
-      }
-    }
+  if (ranks > 8) {
+    set_embedding_error("Too many t-SNE ID senders.");
+    return 1;
   }
-  return 0;
+  auto exchange = [&](int owner, int senders, std::size_t p, int size) {
+    // Each grid row consumes one sender's contiguous NCCL contribution.
+    TsneIncomingBatch batch{};
+    const dim3 blocks((size - 1) / 256 + 1, senders);
+    for (int i = 0; i < senders; ++i) {
+      const auto& s = ctx.knn_shards[owner + i];
+      batch.span[i] = {s.first, s.offset, unsigned(s.rows),
+                       unsigned(p % s.rows)};
+    }
+    if (tsne_nccl_group(ctx, "exchange t-SNE ID tile", [&](int r) {
+      auto* w = ctx.workers[r];
+      auto* tile = reinterpret_cast<int*>(w->current);
+      const int* ids = ctx.knn_shards[r].indices;
+      if (senders == ranks)
+        return ncclAllGather(ids + p, tile, size, ncclInt32,
+          ctx.comms[r], w->stream);
+      return ncclBroadcast(r == owner ? ids + p : tile, tile, size,
+        ncclInt32, owner, ctx.comms[r], w->stream);
+    })) return 1;
+    for (int r = 0; r < ranks; ++r) {
+      if (check_cuda(cudaSetDevice(ctx.devices[r]), "ID owner")) return 1;
+      auto* w = ctx.workers[r];
+      const auto& s = ctx.knn_shards[r];
+      const auto* tile = reinterpret_cast<const int*>(w->current);
+      tsne_route_incoming<<<blocks, 256, 0, w->stream>>>(
+        s.incoming, reinterpret_cast<TsneOffset*>(w->gradient),
+        tile, batch, size, s.first, s.rows, paired);
+      if (check_cuda(cudaGetLastError(), "route t-SNE IDs")) return 1;
+    }
+    return 0;
+  };
+  return tsne_incoming_tiles(ctx.n, ranks, ctx.block_rows,
+    ctx.knn_shards.front().k, exchange);
 }
 
 // NCCL can allocate communication buffers on the first reduce-scatter.
@@ -124,7 +147,7 @@ static bool tsne_incoming_room(TsneOffset entries, std::size_t planned,
 }
 
 static int tsne_prepare_incoming(MassiveTsneMultiCudaContext& ctx,
-    bool& enabled) {
+    bool& enabled, double* workspace) {
   const int ranks = int(ctx.devices.size());
   const auto block = std::size_t(ctx.block_rows);
   const auto padded = ranks * block;
@@ -185,6 +208,9 @@ static int tsne_prepare_incoming(MassiveTsneMultiCudaContext& ctx,
     return ncclReduceScatter(count, count + r * block, block, ncclUint64,
       ncclSum, ctx.comms[r], w->stream);
   })) return 1;
+  // The first pinned batch slot is idle until optimization and holds
+  // at least three floats. Enqueue all size reads before waiting.
+  static_assert(sizeof(TsneOffset) <= 3 * sizeof(float));
   std::vector<TsneOffset> entries(ranks);
   for (int r = 0; r < ranks; ++r) {
     auto& s = ctx.knn_shards[r];
@@ -198,11 +224,9 @@ static int tsne_prepare_incoming(MassiveTsneMultiCudaContext& ctx,
         check_cuda(cub::DeviceScan::InclusiveSum(w->current, scratch,
           count + r * block, row + 1, s.rows, w->stream),
           "scan incoming shard") ||
-        check_cuda(cudaMemcpyAsync(&entries[r], row + s.rows,
+        check_cuda(cudaMemcpyAsync(ctx.staged[2 * r].host, row + s.rows,
           sizeof(*row), cudaMemcpyDeviceToHost, w->stream),
-          "get shard size") ||
-        check_cuda(cudaMemsetAsync(count, 0, row_bytes - sizeof(*row),
-          w->stream), "clear shard cursor")) return 1;
+          "get shard size")) return 1;
   }
   bool fit = true;
   TsneOffset sum = 0;
@@ -210,6 +234,7 @@ static int tsne_prepare_incoming(MassiveTsneMultiCudaContext& ctx,
     if (check_cuda(cudaSetDevice(ctx.devices[r]), "check owner") ||
         check_cuda(cudaStreamSynchronize(ctx.workers[r]->stream),
           "confirm shard size")) return 1;
+    std::memcpy(&entries[r], ctx.staged[2 * r].host, sizeof(TsneOffset));
     std::size_t available = 0, total = 0;
     if (check_cuda(cudaMemGetInfo(&available, &total),
         "recheck incoming memory")) return 1;
@@ -232,44 +257,59 @@ static int tsne_prepare_incoming(MassiveTsneMultiCudaContext& ctx,
         entries[r] * sizeof(int)), "allocate shard inputs")) return 1;
   }
   if (!fit) return 0;
-  if (tsne_exchange_incoming(ctx)) return 1;
+  const bool paired = tsne_pair_cursor(sum,
+    *std::max_element(entries.begin(), entries.end()));
+  for (int r = 0; r < ranks; ++r) {
+    auto* w = ctx.workers[r];
+    auto* cursor = reinterpret_cast<TsneOffset*>(w->gradient);
+    const auto& s = ctx.knn_shards[r];
+    if (check_cuda(cudaSetDevice(ctx.devices[r]), "cursor owner")) return 1;
+    if (paired) {
+      tsne_seed_incoming<<<(s.rows - 1) / 256 + 1, 256, 0, w->stream>>>(
+        cursor, s.incoming.row, s.rows);
+      if (check_cuda(cudaGetLastError(), "seed incoming cursor")) return 1;
+    } else if (check_cuda(cudaMemsetAsync(cursor, 0,
+        s.rows * sizeof(*cursor), w->stream), "clear shard cursor")) return 1;
+  }
+  if (tsne_exchange_incoming(ctx, paired)) return 1;
   for (int r = 0; r < ranks; ++r) {
     auto& s = ctx.knn_shards[r];
     auto* w = ctx.workers[r];
-    // No layout has been uploaded. Reuse the final broadcast buffer.
+    // No layout has been uploaded. Reuse the final receive buffer.
     auto* flag = reinterpret_cast<unsigned*>(w->current);
-    unsigned bad = 0;
     if (check_cuda(cudaSetDevice(ctx.devices[r]), "finalize owner") ||
-        check_cuda(cudaMemsetAsync(flag, 0, sizeof(bad), w->stream),
+        check_cuda(cudaMemsetAsync(flag, 0, sizeof(*flag), w->stream),
           "clear t-SNE incoming audit")) return 1;
     tsne_check_incoming<<<(s.rows - 1) / 256 + 1, 256, 0, w->stream>>>(
       s.incoming.row, reinterpret_cast<TsneOffset*>(w->gradient),
-      s.rows, flag);
+      s.rows, flag, paired);
     if (check_cuda(cudaGetLastError(), "audit incoming edges") ||
-        check_cuda(cudaMemcpyAsync(&bad, flag, sizeof(bad),
-          cudaMemcpyDeviceToHost, w->stream), "get incoming audit") ||
-        check_cuda(cudaStreamSynchronize(w->stream),
+        check_cuda(cudaMemcpyAsync(ctx.staged[2 * r].host, flag,
+          sizeof(*flag), cudaMemcpyDeviceToHost, w->stream),
+          "get incoming audit")) return 1;
+  }
+  for (int r = 0; r < ranks; ++r) {
+    if (check_cuda(cudaSetDevice(ctx.devices[r]), "audit owner") ||
+        check_cuda(cudaStreamSynchronize(ctx.workers[r]->stream),
           "finish incoming edges")) return 1;
+    unsigned bad;
+    std::memcpy(&bad, ctx.staged[2 * r].host, sizeof(bad));
     if (bad) {
       set_embedding_error("t-SNE incoming row lengths do not match.");
       return 1;
     }
-    s.incoming_edges = entries[r];
+    ctx.knn_shards[r].incoming_edges = entries[r];
   }
-  // Audit all owners before changing ID order. Queue independent sorts
-  // before waiting for completion so devices can prepare in parallel.
+  // All owners passed. Sorting and remapping use the same stream on
+  // each GPU, so preparing row keys needs no host barrier here.
   for (int r = 0; r < ranks; ++r) {
     const auto& s = ctx.knn_shards[r];
     if (check_cuda(cudaSetDevice(ctx.devices[r]), "order owner") ||
         tsne_order_incoming(s.incoming, s.rows, ctx.workers[r]->stream))
       return 1;
   }
-  for (int r = 0; r < ranks; ++r) {
-    if (check_cuda(cudaSetDevice(ctx.devices[r]), "finish owner") ||
-        check_cuda(cudaStreamSynchronize(ctx.workers[r]->stream),
-          "finish ordering incoming t-SNE sources")) return 1;
-  }
-  if (tsne_team::prepare(ctx)) return 1;
+  if (tsne_team::prepare(ctx, workspace)) return 1;
   enabled = true;
   return 0;
 }
+#endif

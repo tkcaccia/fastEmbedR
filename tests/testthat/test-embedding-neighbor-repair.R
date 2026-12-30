@@ -380,7 +380,7 @@ test_that("resident t-SNE reuses the supplied float graph after repair", {
     state <- host_tsne_matrix_knn(float::fl(fixture$data), nn, 100L,
         30L, TRUE, "supplied", 1L, TRUE)
     expect_equal(state$input$neighbor_repair$changed_rows, 34L)
-    for (g in c(2L, 4L, 8L)) {
+    for (g in c(1L, 2L, 4L, 8L)) {
         alt <- settings
         alt$devices <- seq_len(g) - 1L
         prepared <- tsne_matrix_fit_input(state, alt)
@@ -390,7 +390,7 @@ test_that("resident t-SNE reuses the supplied float graph after repair", {
         expect_true(prepared$supplied_float)
         expect_identical(prepared$knn, raw$knn)
     }
-    for (g in c(1L, 3L, 5L, 6L, 7L)) {
+    for (g in c(3L, 5L, 6L, 7L)) {
         alt <- settings
         alt$devices <- seq_len(g) - 1L
         expect_identical(tsne_matrix_fit_input(state, alt), state$input)
@@ -708,4 +708,131 @@ test_that("multi-GPU UMAP rejects a CPU-only repair interface", {
         expect_error(run(pending), "faissR build with CUDA graph repair")
         expect_identical(run(NULL), nn)
     }, faissr_duplicate_graph_repairs = NULL, .package = "faissR")
+})
+
+check_tsne_deferred <- function(args, nn, fixed) {
+    patch <- args$neighbor_corrections
+    expect_identical(args[[1L]], nn$indices)
+    expect_identical(args[[2L]], nn$distances)
+    expect_identical(patch$rows, 1:34)
+    expect_identical(patch$ids, fixed$indices[1:34, 29:30])
+    expected <- float::dbl(fixed$distances)[1:34, 29:30]
+    expect_identical(float::dbl(float::fl(patch$distances)), expected)
+}
+
+test_that("only private uniform CUDA t-SNE fits defer two-slot edits", {
+    skip_if_not_installed("float")
+    skip_if_not(is.function(get0("faissr_duplicate_graph_repairs",
+        envir = asNamespace("faissR"), inherits = FALSE)))
+    f <- neighbor_repair_fixture()
+    x <- float::fl(f$data)
+    nn <- f$nn
+    nn$distances <- float::fl(nn$distances)
+    nn$index_base <- 1L
+    nn$measured_recall <- 1
+    nn$neighbor_corrections <- list(rows = 42L)
+    init <- matrix(seq_len(200L) / 1e4, 100L)
+    reference <- repair_embedding_neighbors(x, nn, 2L)
+    captured <- list()
+    omit <- FALSE
+    local_mocked_bindings(
+        embedding_cuda_available_cpp = function() TRUE,
+        cuda_opentsne_native_available = function() TRUE,
+        massive_validate_devices = function(devices, ...) devices,
+        massive_cuda_device_cpp = function() 0L,
+        massive_cuda_select_cpp = function(device) device,
+        massive_cuda_device_uuids = function(devices) as.character(devices),
+        knn_tsne_opentsne_cuda_multigpu_cpp = function(...) {
+            args <- list(...)
+            captured[[length(captured) + 1L]] <<- args
+            rows <- length(args$neighbor_corrections$rows)
+            list(Y = args[[3L]], gpu_devices = args[[17L]], n_threads = 1L,
+                optimizer = "cuda_resident_coordinated_nccl",
+                repulsion = "fft_grid", precision = "float32",
+                repair_upload_rows = if (omit) 0L else rows)
+        }, .package = "fastEmbedR")
+    run <- function(keep = FALSE, p = 30) tsne(x, nn = nn, Y_init = init,
+        perplexity = p, affinity_k = 30, backend = "cuda", devices = 0:1,
+        n.cores = 1L, keep_knn = keep)
+    fit <- run()
+    expect_identical(fit$parameters$repair_upload_rows, 34L)
+    expect_null(fit$parameters$knn_input_provenance$measured_recall)
+    expect_null(fit$knn)
+    check_tsne_deferred(captured[[1L]], nn, reference)
+    expect_identical(run(TRUE)$knn$indices, reference$indices)
+    expect_null(captured[[2L]]$neighbor_corrections)
+    expect_identical(run(p = 10)$parameters$repair_upload_rows, 0L)
+    expect_null(captured[[3L]]$neighbor_corrections)
+    omit <- TRUE
+    expect_error(run(), "did not apply all corrected rows")
+})
+
+test_that("partial self IDs materialize both CUDA t-SNE repair slots", {
+    skip_if_not_installed("float")
+    skip_if_not(is.function(get0("faissr_duplicate_graph_repairs",
+        envir = asNamespace("faissR"), inherits = FALSE)))
+    f <- neighbor_repair_fixture()
+    x <- float::fl(f$data)
+    nn <- f$nn
+    nn$indices[35L, 1L] <- 35L
+    nn$distances[35L, 1L] <- 0
+    nn$distances <- float::fl(nn$distances)
+    nn$index_base <- 1L
+    original <- nn
+    expected <- repair_embedding_neighbors(x, nn, 2L, n.cores = 1L)
+    for (devices in list(NULL, 0L, 1:0)) {
+        settings <- list(backend = "cuda", n_components = 2L, devices = devices,
+            keep_knn = FALSE, Y_init = matrix(0, 100L, 2L))
+        plan <- tsne_pending_repair(nn, settings,
+            list(n_neighbors = 30L, perplexity = 30), x)
+        expect_false(plan$materialize)
+        state <- host_tsne_matrix_knn(x, nn, 100L, 30L, FALSE,
+            "supplied", 1L, TRUE, plan)
+        expect_true(plan$materialize)
+        expect_null(plan$patch)
+        expect_identical(state$result$indices, expected$indices)
+        expect_identical(state$result$distances, expected$distances)
+        expect_equal(state$input$neighbor_repair$changed_rows, 34L)
+        expect_identical(nn, original)
+    }
+})
+
+test_that("single CUDA t-SNE uploads only fresh duplicate-row repairs", {
+    skip_if_not_installed("float")
+    skip_if_not(is.function(get0("faissr_duplicate_graph_repairs",
+        envir = asNamespace("faissR"), inherits = FALSE)))
+    f <- neighbor_repair_fixture()
+    x <- float::fl(f$data)
+    nn <- f$nn
+    nn$distances <- float::fl(nn$distances)
+    nn$index_base <- 1L
+    ref <- repair_embedding_neighbors(x, nn, 2L, n.cores = 1L)
+    captured <- NULL
+    omit <- FALSE
+    local_mocked_bindings(
+        embedding_cuda_available_cpp = function() TRUE,
+        cuda_opentsne_native_available = function() TRUE,
+        knn_tsne_opentsne_cuda_float_cpp = function(...) {
+            args <- list(...)
+            captured <<- args
+            rows <- length(args$neighbor_corrections$rows)
+            list(Y = args[[3L]], n_threads = 1L,
+                optimizer = "opentsne_fitsne_fft_grid_native_cuda",
+                repulsion = "fft_grid_cuda_cufft", precision = "float32",
+                repair_upload_rows = if (omit) 0L else rows)
+        }, .package = "fastEmbedR")
+    run <- function(graph = nn, keep = FALSE) tsne(x, nn = graph,
+        Y_init = matrix(seq_len(200L) / 1e4, 100L), perplexity = 30,
+        affinity_k = 30, backend = "cuda", n.cores = 1L, keep_knn = keep)
+    fit <- run()
+    expect_identical(fit$parameters$repair_upload_rows, 34L)
+    expect_null(fit$knn)
+    check_tsne_deferred(captured, nn, ref)
+    expect_identical(run(keep = TRUE)$knn$indices, ref$indices)
+    expect_null(captured$neighbor_corrections)
+    expect_identical(run(ref)$parameters$repair_upload_rows, 0L)
+    expect_identical(captured[[1L]], ref$indices)
+    expect_null(captured$neighbor_corrections)
+    omit <- TRUE
+    expect_error(run(), "did not apply all corrected rows")
 })

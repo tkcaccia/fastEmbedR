@@ -64,15 +64,34 @@ repair_embedding_neighbors_impl <- function(data, nn, slots, output,
         "The installed faissR lacks duplicate-aware graph repair.",
         call. = FALSE)
     workers <- normalize_nn_threads(resolve_n_cores(n.cores))
+    plan <- NULL
+    if (isTRUE(pending$share_pca)) {
+        plan <- pending$prepare(data, input$ids, input$distance, slots,
+            memory_limit = limit, k = input$k, workers = workers)
+        if (!is.null(plan$handle)) {
+            pending$handle <- plan$handle
+            pending$limit <- limit
+            pending$graph <- nn
+            return(nn)
+        }
+    }
+    if (isTRUE(pending$materialize)) pending <- NULL
     args <- list(data, input$ids, input$distance, slots,
         memory_limit = limit, k = input$k, workers = workers)
     if (length(pending$devices) && !"devices" %in% names(formals(repair)))
         stop("Multi-GPU UMAP needs a faissR build with CUDA graph repair.",
             call. = FALSE)
     args$devices <- pending$devices
-    patch <- do.call(repair, args)
+    patch <- plan$patch %||% do.call(repair, args)
+    apply_neighbor_repairs(data, nn, input, patch, slots, limit, pending,
+        file, output, workers = workers)
+}
+
+apply_neighbor_repairs <- function(data, nn, input, patch, slots, limit,
+        pending, file = FALSE, output = NULL, borrowed = FALSE,
+        workers = NULL) {
     nn$neighbor_repair <- checked_repair(patch, input, slots, workers,
-        pending$devices, file || is_float32_matrix(nn$distances))
+        pending$devices, file || is_float32_matrix(nn$distances), borrowed)
     if (!is.null(input$source_identity))
         embedding_neighbor_repair_file_identity(data, nn, input)
     if (!length(patch$rows)) return(nn)
@@ -89,21 +108,36 @@ repair_embedding_neighbors_impl <- function(data, nn, slots, output,
     embedding_neighbor_repair_matrix(nn, patch, cols, limit, pending)
 }
 
-checked_repair <- function(patch, input, slots, workers, devices, float) {
+checked_repair <- function(patch, input, slots, workers = NULL,
+        devices = NULL, float, borrowed = FALSE) {
     embedding_neighbor_repair_validate(patch, input$n, slots, float)
     info <- list(slots = slots, changed_rows = length(patch$rows),
         groups = patch[["groups"]],
         scanned_zero_rows = patch[["scanned_zero_rows"]],
         search_passes = patch[["search_passes"]],
         search_backend = patch[["search_backend"]])
-    if (is.null(devices)) {
-        if (!is.null(patch[["cuda"]])) stop(
-            "Invalid CPU repair metadata.", call. = FALSE)
-        validate_embedding_neighbor_repair_metadata(info, input$n)
-    } else {
+    if (!is.null(devices)) {
+        if (borrowed) stop("Conflicting CUDA repair owners.", call. = FALSE)
         info$cuda <- patch[["cuda"]]
         validate_umap_repair_search(info, input$n, devices, workers)
+        return(info)
     }
+    if (borrowed) {
+        stats <- patch[["cuda"]]
+        count <- embedding_neighbor_repair_count
+        if (slots != 2L || !float || !is.list(stats) ||
+            anyDuplicated(names(stats)) ||
+            !identical(info$search_backend, "cuda_screen_cpu_exact") ||
+            !count(stats$rows, input$n, input$n) ||
+            !count(stats$groups, 1, input$n) ||
+            !identical(stats$groups, info$groups) ||
+            !count(stats$device, 0, .Machine$integer.max) ||
+            !count(stats$feature_upload_bytes, 0, 0)) stop(
+            "Invalid CUDA PCA repair metadata.", call. = FALSE)
+    } else if (!is.null(patch[["cuda"]]) ||
+        !identical(info$search_backend, "cpu_exact")) stop(
+        "Invalid CPU repair metadata.", call. = FALSE)
+    validate_embedding_neighbor_repair_metadata(info, input$n)
     info
 }
 
@@ -299,11 +333,15 @@ embedding_neighbor_repair_count <- function(value, lower, upper) {
         value == floor(value)
 }
 
-valid_repair_backend <- function(value, skipped) {
+valid_repair_backend <- function(value, changed) {
     key <- value[["search_backend"]]
     if (identical(key, "cpu_exact")) return(TRUE)
-    skipped && value$slots == 1L && value$search_passes > 0L &&
-        identical(key, "cuda_screen_cpu_exact")
+    if (!identical(key, "cuda_screen_cpu_exact") ||
+        !is.null(value[["source_graph"]])) return(FALSE)
+    if (!is.null(value[["skip_reason"]]))
+        return(value$slots %in% 1:2 && value$search_passes > 0)
+    # A shorter prefix can retain the first of two CUDA repairs.
+    changed > 0 && value$slots %in% 1:2
 }
 
 # Repairs replace the last slots of a non-self graph. A shorter prefix
@@ -339,7 +377,7 @@ validate_embedding_neighbor_repair_metadata <- function(value, n) {
         !count(value[["scanned_zero_rows"]], max(changed, groups), n) ||
         !count(value[["search_passes"]], groups > 0,
             if (skipped) groups else changed > 0) ||
-        !valid_repair_backend(value, skipped)) stop(
+        !valid_repair_backend(value, changed)) stop(
         "Invalid neighbor repair metadata.", call. = FALSE)
     source <- value[["source_graph"]]
     fields <- c("bytes", "modified", "status_changed")

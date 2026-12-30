@@ -146,7 +146,8 @@ List knn_tsne_opentsne_cuda_impl(IntegerMatrix,
                                  double,
                                  std::string,
                                  int,
-                                 bool) {
+                                 bool,
+                                 int) {
   Rcpp::stop("CUDA openTSNE FFT-grid is available only when the package is built with the native CUDA openTSNE backend.");
 }
 
@@ -168,7 +169,8 @@ List knn_tsne_opentsne_cuda_float_impl(IntegerMatrix,
                                        double,
                                        std::string,
                                        int,
-                                       bool) {
+                                       bool,
+                                       int, SEXP) {
   Rcpp::stop("CUDA float32 openTSNE FFT-grid is available only when the package is built with the native CUDA openTSNE backend.");
 }
 
@@ -328,6 +330,7 @@ List pca_tsvd_cuda_impl(SEXP,
                         int,
                         int,
                         int,
-                        int) {
+                        int,
+                        SEXP) {
   Rcpp::stop("native RAPIDS RAFT TSVD PCA is available only when the package is built with CUDA and RAFT support.");
 }

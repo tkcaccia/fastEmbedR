@@ -202,8 +202,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // knn_tsne_opentsne_cuda_cpp
-List knn_tsne_opentsne_cuda_cpp(IntegerMatrix indices, NumericMatrix distances, NumericMatrix y_init, bool init, int n_components, double perplexity, int early_exaggeration_iter, int n_iter, double early_exaggeration, double exaggeration, double learning_rate, bool learning_rate_auto, double initial_momentum, double final_momentum, double min_gain, double max_step_norm, std::string negative_gradient_method, int seed, bool record_costs);
-RcppExport SEXP _fastEmbedR_knn_tsne_opentsne_cuda_cpp(SEXP indicesSEXP, SEXP distancesSEXP, SEXP y_initSEXP, SEXP initSEXP, SEXP n_componentsSEXP, SEXP perplexitySEXP, SEXP early_exaggeration_iterSEXP, SEXP n_iterSEXP, SEXP early_exaggerationSEXP, SEXP exaggerationSEXP, SEXP learning_rateSEXP, SEXP learning_rate_autoSEXP, SEXP initial_momentumSEXP, SEXP final_momentumSEXP, SEXP min_gainSEXP, SEXP max_step_normSEXP, SEXP negative_gradient_methodSEXP, SEXP seedSEXP, SEXP record_costsSEXP) {
+List knn_tsne_opentsne_cuda_cpp(IntegerMatrix indices, NumericMatrix distances, NumericMatrix y_init, bool init, int n_components, double perplexity, int early_exaggeration_iter, int n_iter, double early_exaggeration, double exaggeration, double learning_rate, bool learning_rate_auto, double initial_momentum, double final_momentum, double min_gain, double max_step_norm, std::string negative_gradient_method, int seed, bool record_costs, int n_threads);
+RcppExport SEXP _fastEmbedR_knn_tsne_opentsne_cuda_cpp(SEXP indicesSEXP, SEXP distancesSEXP, SEXP y_initSEXP, SEXP initSEXP, SEXP n_componentsSEXP, SEXP perplexitySEXP, SEXP early_exaggeration_iterSEXP, SEXP n_iterSEXP, SEXP early_exaggerationSEXP, SEXP exaggerationSEXP, SEXP learning_rateSEXP, SEXP learning_rate_autoSEXP, SEXP initial_momentumSEXP, SEXP final_momentumSEXP, SEXP min_gainSEXP, SEXP max_step_normSEXP, SEXP negative_gradient_methodSEXP, SEXP seedSEXP, SEXP record_costsSEXP, SEXP n_threadsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -226,13 +226,14 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< std::string >::type negative_gradient_method(negative_gradient_methodSEXP);
     Rcpp::traits::input_parameter< int >::type seed(seedSEXP);
     Rcpp::traits::input_parameter< bool >::type record_costs(record_costsSEXP);
-    rcpp_result_gen = Rcpp::wrap(knn_tsne_opentsne_cuda_cpp(indices, distances, y_init, init, n_components, perplexity, early_exaggeration_iter, n_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, negative_gradient_method, seed, record_costs));
+    Rcpp::traits::input_parameter< int >::type n_threads(n_threadsSEXP);
+    rcpp_result_gen = Rcpp::wrap(knn_tsne_opentsne_cuda_cpp(indices, distances, y_init, init, n_components, perplexity, early_exaggeration_iter, n_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, negative_gradient_method, seed, record_costs, n_threads));
     return rcpp_result_gen;
 END_RCPP
 }
 // knn_tsne_opentsne_cuda_float_cpp
-List knn_tsne_opentsne_cuda_float_cpp(IntegerMatrix indices, SEXP distances, NumericMatrix y_init, bool init, int n_components, double perplexity, int early_exaggeration_iter, int n_iter, double early_exaggeration, double exaggeration, double learning_rate, bool learning_rate_auto, double initial_momentum, double final_momentum, double min_gain, double max_step_norm, std::string negative_gradient_method, int seed, bool record_costs);
-RcppExport SEXP _fastEmbedR_knn_tsne_opentsne_cuda_float_cpp(SEXP indicesSEXP, SEXP distancesSEXP, SEXP y_initSEXP, SEXP initSEXP, SEXP n_componentsSEXP, SEXP perplexitySEXP, SEXP early_exaggeration_iterSEXP, SEXP n_iterSEXP, SEXP early_exaggerationSEXP, SEXP exaggerationSEXP, SEXP learning_rateSEXP, SEXP learning_rate_autoSEXP, SEXP initial_momentumSEXP, SEXP final_momentumSEXP, SEXP min_gainSEXP, SEXP max_step_normSEXP, SEXP negative_gradient_methodSEXP, SEXP seedSEXP, SEXP record_costsSEXP) {
+List knn_tsne_opentsne_cuda_float_cpp(IntegerMatrix indices, SEXP distances, NumericMatrix y_init, bool init, int n_components, double perplexity, int early_exaggeration_iter, int n_iter, double early_exaggeration, double exaggeration, double learning_rate, bool learning_rate_auto, double initial_momentum, double final_momentum, double min_gain, double max_step_norm, std::string negative_gradient_method, int seed, bool record_costs, int n_threads, SEXP neighbor_corrections);
+RcppExport SEXP _fastEmbedR_knn_tsne_opentsne_cuda_float_cpp(SEXP indicesSEXP, SEXP distancesSEXP, SEXP y_initSEXP, SEXP initSEXP, SEXP n_componentsSEXP, SEXP perplexitySEXP, SEXP early_exaggeration_iterSEXP, SEXP n_iterSEXP, SEXP early_exaggerationSEXP, SEXP exaggerationSEXP, SEXP learning_rateSEXP, SEXP learning_rate_autoSEXP, SEXP initial_momentumSEXP, SEXP final_momentumSEXP, SEXP min_gainSEXP, SEXP max_step_normSEXP, SEXP negative_gradient_methodSEXP, SEXP seedSEXP, SEXP record_costsSEXP, SEXP n_threadsSEXP, SEXP neighbor_correctionsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -255,7 +256,9 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< std::string >::type negative_gradient_method(negative_gradient_methodSEXP);
     Rcpp::traits::input_parameter< int >::type seed(seedSEXP);
     Rcpp::traits::input_parameter< bool >::type record_costs(record_costsSEXP);
-    rcpp_result_gen = Rcpp::wrap(knn_tsne_opentsne_cuda_float_cpp(indices, distances, y_init, init, n_components, perplexity, early_exaggeration_iter, n_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, negative_gradient_method, seed, record_costs));
+    Rcpp::traits::input_parameter< int >::type n_threads(n_threadsSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type neighbor_corrections(neighbor_correctionsSEXP);
+    rcpp_result_gen = Rcpp::wrap(knn_tsne_opentsne_cuda_float_cpp(indices, distances, y_init, init, n_components, perplexity, early_exaggeration_iter, n_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, negative_gradient_method, seed, record_costs, n_threads, neighbor_corrections));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -530,8 +533,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // pca_tsvd_cuda_cpp
-List pca_tsvd_cuda_cpp(SEXP data, int n_components, bool center, bool scale, int seed, int requested_method, int oversample, int power);
-RcppExport SEXP _fastEmbedR_pca_tsvd_cuda_cpp(SEXP dataSEXP, SEXP n_componentsSEXP, SEXP centerSEXP, SEXP scaleSEXP, SEXP seedSEXP, SEXP requested_methodSEXP, SEXP oversampleSEXP, SEXP powerSEXP) {
+List pca_tsvd_cuda_cpp(SEXP data, int n_components, bool center, bool scale, int seed, int requested_method, int oversample, int power, SEXP anchors);
+RcppExport SEXP _fastEmbedR_pca_tsvd_cuda_cpp(SEXP dataSEXP, SEXP n_componentsSEXP, SEXP centerSEXP, SEXP scaleSEXP, SEXP seedSEXP, SEXP requested_methodSEXP, SEXP oversampleSEXP, SEXP powerSEXP, SEXP anchorsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -543,7 +546,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< int >::type requested_method(requested_methodSEXP);
     Rcpp::traits::input_parameter< int >::type oversample(oversampleSEXP);
     Rcpp::traits::input_parameter< int >::type power(powerSEXP);
-    rcpp_result_gen = Rcpp::wrap(pca_tsvd_cuda_cpp(data, n_components, center, scale, seed, requested_method, oversample, power));
+    Rcpp::traits::input_parameter< SEXP >::type anchors(anchorsSEXP);
+    rcpp_result_gen = Rcpp::wrap(pca_tsvd_cuda_cpp(data, n_components, center, scale, seed, requested_method, oversample, power, anchors));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -3337,9 +3341,31 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// tsne_scale_pca_cpp
+SEXP tsne_scale_pca_cpp(SEXP data, int components);
+RcppExport SEXP _fastEmbedR_tsne_scale_pca_cpp(SEXP dataSEXP, SEXP componentsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< SEXP >::type data(dataSEXP);
+    Rcpp::traits::input_parameter< int >::type components(componentsSEXP);
+    rcpp_result_gen = Rcpp::wrap(tsne_scale_pca_cpp(data, components));
+    return rcpp_result_gen;
+END_RCPP
+}
+// tsne_with_cuda_team_cpp
+SEXP tsne_with_cuda_team_cpp(IntegerVector devices, Rcpp::Function fit);
+RcppExport SEXP _fastEmbedR_tsne_with_cuda_team_cpp(SEXP devicesSEXP, SEXP fitSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< IntegerVector >::type devices(devicesSEXP);
+    Rcpp::traits::input_parameter< Rcpp::Function >::type fit(fitSEXP);
+    rcpp_result_gen = Rcpp::wrap(tsne_with_cuda_team_cpp(devices, fit));
+    return rcpp_result_gen;
+END_RCPP
+}
 // knn_tsne_opentsne_cuda_multigpu_cpp
-List knn_tsne_opentsne_cuda_multigpu_cpp(IntegerMatrix indices, SEXP distances, SEXP y_init, int n_components, double perplexity, int early_iter, int normal_iter, double early_exag, double exag, double learning_rate, bool learning_rate_auto, double initial_momentum, double final_momentum, double min_gain, double max_step_norm, int n_threads, IntegerVector devices, bool supplied_float);
-RcppExport SEXP _fastEmbedR_knn_tsne_opentsne_cuda_multigpu_cpp(SEXP indicesSEXP, SEXP distancesSEXP, SEXP y_initSEXP, SEXP n_componentsSEXP, SEXP perplexitySEXP, SEXP early_iterSEXP, SEXP normal_iterSEXP, SEXP early_exagSEXP, SEXP exagSEXP, SEXP learning_rateSEXP, SEXP learning_rate_autoSEXP, SEXP initial_momentumSEXP, SEXP final_momentumSEXP, SEXP min_gainSEXP, SEXP max_step_normSEXP, SEXP n_threadsSEXP, SEXP devicesSEXP, SEXP supplied_floatSEXP) {
+List knn_tsne_opentsne_cuda_multigpu_cpp(IntegerMatrix indices, SEXP distances, SEXP y_init, int n_components, double perplexity, int early_iter, int normal_iter, double early_exag, double exag, double learning_rate, bool learning_rate_auto, double initial_momentum, double final_momentum, double min_gain, double max_step_norm, int n_threads, IntegerVector devices, bool supplied_float, SEXP neighbor_corrections, SEXP cuda_team);
+RcppExport SEXP _fastEmbedR_knn_tsne_opentsne_cuda_multigpu_cpp(SEXP indicesSEXP, SEXP distancesSEXP, SEXP y_initSEXP, SEXP n_componentsSEXP, SEXP perplexitySEXP, SEXP early_iterSEXP, SEXP normal_iterSEXP, SEXP early_exagSEXP, SEXP exagSEXP, SEXP learning_rateSEXP, SEXP learning_rate_autoSEXP, SEXP initial_momentumSEXP, SEXP final_momentumSEXP, SEXP min_gainSEXP, SEXP max_step_normSEXP, SEXP n_threadsSEXP, SEXP devicesSEXP, SEXP supplied_floatSEXP, SEXP neighbor_correctionsSEXP, SEXP cuda_teamSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -3361,7 +3387,9 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< int >::type n_threads(n_threadsSEXP);
     Rcpp::traits::input_parameter< IntegerVector >::type devices(devicesSEXP);
     Rcpp::traits::input_parameter< bool >::type supplied_float(supplied_floatSEXP);
-    rcpp_result_gen = Rcpp::wrap(knn_tsne_opentsne_cuda_multigpu_cpp(indices, distances, y_init, n_components, perplexity, early_iter, normal_iter, early_exag, exag, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, n_threads, devices, supplied_float));
+    Rcpp::traits::input_parameter< SEXP >::type neighbor_corrections(neighbor_correctionsSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type cuda_team(cuda_teamSEXP);
+    rcpp_result_gen = Rcpp::wrap(knn_tsne_opentsne_cuda_multigpu_cpp(indices, distances, y_init, n_components, perplexity, early_iter, normal_iter, early_exag, exag, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, n_threads, devices, supplied_float, neighbor_corrections, cuda_team));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -3541,8 +3569,8 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_umap_cuda_optimize_csr_cpp", (DL_FUNC) &_fastEmbedR_umap_cuda_optimize_csr_cpp, 12},
     {"_fastEmbedR_umap_cuda_init_csr_wide_cpp", (DL_FUNC) &_fastEmbedR_umap_cuda_init_csr_wide_cpp, 7},
     {"_fastEmbedR_umap_cuda_optimize_csr_multigpu_cpp", (DL_FUNC) &_fastEmbedR_umap_cuda_optimize_csr_multigpu_cpp, 19},
-    {"_fastEmbedR_knn_tsne_opentsne_cuda_cpp", (DL_FUNC) &_fastEmbedR_knn_tsne_opentsne_cuda_cpp, 19},
-    {"_fastEmbedR_knn_tsne_opentsne_cuda_float_cpp", (DL_FUNC) &_fastEmbedR_knn_tsne_opentsne_cuda_float_cpp, 19},
+    {"_fastEmbedR_knn_tsne_opentsne_cuda_cpp", (DL_FUNC) &_fastEmbedR_knn_tsne_opentsne_cuda_cpp, 20},
+    {"_fastEmbedR_knn_tsne_opentsne_cuda_float_cpp", (DL_FUNC) &_fastEmbedR_knn_tsne_opentsne_cuda_float_cpp, 21},
     {"_fastEmbedR_knn_tsne_opentsne_cuda_gpu_cpp", (DL_FUNC) &_fastEmbedR_knn_tsne_opentsne_cuda_gpu_cpp, 20},
     {"_fastEmbedR_standardize_cuda_cpp", (DL_FUNC) &_fastEmbedR_standardize_cuda_cpp, 1},
     {"_fastEmbedR_project_embedding_knn_cuda_cpp", (DL_FUNC) &_fastEmbedR_project_embedding_knn_cuda_cpp, 3},
@@ -3557,7 +3585,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_landmark_umap_project_refine_cuda_devices_cpp", (DL_FUNC) &_fastEmbedR_landmark_umap_project_refine_cuda_devices_cpp, 12},
     {"_fastEmbedR_knn_structure_score_cuda_cpp", (DL_FUNC) &_fastEmbedR_knn_structure_score_cuda_cpp, 6},
     {"_fastEmbedR_silhouette_score_cuda_cpp", (DL_FUNC) &_fastEmbedR_silhouette_score_cuda_cpp, 3},
-    {"_fastEmbedR_pca_tsvd_cuda_cpp", (DL_FUNC) &_fastEmbedR_pca_tsvd_cuda_cpp, 8},
+    {"_fastEmbedR_pca_tsvd_cuda_cpp", (DL_FUNC) &_fastEmbedR_pca_tsvd_cuda_cpp, 9},
     {"_fastEmbedR_embedding_metal_available_cpp", (DL_FUNC) &_fastEmbedR_embedding_metal_available_cpp, 0},
     {"_fastEmbedR_spectral_knn_init_metal_cpp", (DL_FUNC) &_fastEmbedR_spectral_knn_init_metal_cpp, 5},
     {"_fastEmbedR_umap_csr_spectral_metal_cpp", (DL_FUNC) &_fastEmbedR_umap_csr_spectral_metal_cpp, 9},
@@ -3723,7 +3751,9 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_massive_pca_project_cpp", (DL_FUNC) &_fastEmbedR_massive_pca_project_cpp, 10},
     {"_fastEmbedR_massive_pca_project_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_pca_project_cuda_cpp, 9},
     {"_fastEmbedR_massive_landmark_sample_cpp", (DL_FUNC) &_fastEmbedR_massive_landmark_sample_cpp, 6},
-    {"_fastEmbedR_knn_tsne_opentsne_cuda_multigpu_cpp", (DL_FUNC) &_fastEmbedR_knn_tsne_opentsne_cuda_multigpu_cpp, 18},
+    {"_fastEmbedR_tsne_scale_pca_cpp", (DL_FUNC) &_fastEmbedR_tsne_scale_pca_cpp, 2},
+    {"_fastEmbedR_tsne_with_cuda_team_cpp", (DL_FUNC) &_fastEmbedR_tsne_with_cuda_team_cpp, 2},
+    {"_fastEmbedR_knn_tsne_opentsne_cuda_multigpu_cpp", (DL_FUNC) &_fastEmbedR_knn_tsne_opentsne_cuda_multigpu_cpp, 20},
     {"_fastEmbedR_opentsne_kl_diagnostic_cpp", (DL_FUNC) &_fastEmbedR_opentsne_kl_diagnostic_cpp, 5},
     {"_fastEmbedR_opentsne_force_diagnostic_cpp", (DL_FUNC) &_fastEmbedR_opentsne_force_diagnostic_cpp, 7},
     {"_fastEmbedR_tsne_fft_3d_force_diagnostic_cpp", (DL_FUNC) &_fastEmbedR_tsne_fft_3d_force_diagnostic_cpp, 7},

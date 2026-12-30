@@ -41,12 +41,12 @@ umap_cuda_optimize_csr_multigpu_cpp <- function(offsets, neighbors, weights, ini
     .Call(`_fastEmbedR_umap_cuda_optimize_csr_multigpu_cpp`, offsets, neighbors, weights, initial, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, devices, diffusion_iterations, diffusion_scale, device_limit, knn_col_start, knn_width, host_limit, neighbor_corrections, connectivity)
 }
 
-knn_tsne_opentsne_cuda_cpp <- function(indices, distances, y_init, init, n_components, perplexity, early_exaggeration_iter, n_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, negative_gradient_method, seed, record_costs) {
-    .Call(`_fastEmbedR_knn_tsne_opentsne_cuda_cpp`, indices, distances, y_init, init, n_components, perplexity, early_exaggeration_iter, n_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, negative_gradient_method, seed, record_costs)
+knn_tsne_opentsne_cuda_cpp <- function(indices, distances, y_init, init, n_components, perplexity, early_exaggeration_iter, n_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, negative_gradient_method, seed, record_costs, n_threads = 1L) {
+    .Call(`_fastEmbedR_knn_tsne_opentsne_cuda_cpp`, indices, distances, y_init, init, n_components, perplexity, early_exaggeration_iter, n_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, negative_gradient_method, seed, record_costs, n_threads)
 }
 
-knn_tsne_opentsne_cuda_float_cpp <- function(indices, distances, y_init, init, n_components, perplexity, early_exaggeration_iter, n_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, negative_gradient_method, seed, record_costs) {
-    .Call(`_fastEmbedR_knn_tsne_opentsne_cuda_float_cpp`, indices, distances, y_init, init, n_components, perplexity, early_exaggeration_iter, n_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, negative_gradient_method, seed, record_costs)
+knn_tsne_opentsne_cuda_float_cpp <- function(indices, distances, y_init, init, n_components, perplexity, early_exaggeration_iter, n_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, negative_gradient_method, seed, record_costs, n_threads = 1L, neighbor_corrections = NULL) {
+    .Call(`_fastEmbedR_knn_tsne_opentsne_cuda_float_cpp`, indices, distances, y_init, init, n_components, perplexity, early_exaggeration_iter, n_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, negative_gradient_method, seed, record_costs, n_threads, neighbor_corrections)
 }
 
 knn_tsne_opentsne_cuda_gpu_cpp <- function(gpu_knn, requested_k, y_init, init, pca_init_data, n_components, perplexity, early_exaggeration_iter, n_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, negative_gradient_method, seed, record_costs) {
@@ -105,8 +105,8 @@ silhouette_score_cuda_cpp <- function(layout, labels, n_label_levels) {
     .Call(`_fastEmbedR_silhouette_score_cuda_cpp`, layout, labels, n_label_levels)
 }
 
-pca_tsvd_cuda_cpp <- function(data, n_components, center, scale, seed, requested_method, oversample, power) {
-    .Call(`_fastEmbedR_pca_tsvd_cuda_cpp`, data, n_components, center, scale, seed, requested_method, oversample, power)
+pca_tsvd_cuda_cpp <- function(data, n_components, center, scale, seed, requested_method, oversample, power, anchors = NULL) {
+    .Call(`_fastEmbedR_pca_tsvd_cuda_cpp`, data, n_components, center, scale, seed, requested_method, oversample, power, anchors)
 }
 
 embedding_metal_available_cpp <- function() {
@@ -769,8 +769,16 @@ massive_landmark_sample_cpp <- function(spec, landmarks, seed, chunk_rows, outpu
     .Call(`_fastEmbedR_massive_landmark_sample_cpp`, spec, landmarks, seed, chunk_rows, output, method)
 }
 
-knn_tsne_opentsne_cuda_multigpu_cpp <- function(indices, distances, y_init, n_components, perplexity, early_iter, normal_iter, early_exag, exag, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, n_threads, devices, supplied_float = FALSE) {
-    .Call(`_fastEmbedR_knn_tsne_opentsne_cuda_multigpu_cpp`, indices, distances, y_init, n_components, perplexity, early_iter, normal_iter, early_exag, exag, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, n_threads, devices, supplied_float)
+tsne_scale_pca_cpp <- function(data, components) {
+    .Call(`_fastEmbedR_tsne_scale_pca_cpp`, data, components)
+}
+
+tsne_with_cuda_team_cpp <- function(devices, fit) {
+    .Call(`_fastEmbedR_tsne_with_cuda_team_cpp`, devices, fit)
+}
+
+knn_tsne_opentsne_cuda_multigpu_cpp <- function(indices, distances, y_init, n_components, perplexity, early_iter, normal_iter, early_exag, exag, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, n_threads, devices, supplied_float = FALSE, neighbor_corrections = NULL, cuda_team = NULL) {
+    .Call(`_fastEmbedR_knn_tsne_opentsne_cuda_multigpu_cpp`, indices, distances, y_init, n_components, perplexity, early_iter, normal_iter, early_exag, exag, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, n_threads, devices, supplied_float, neighbor_corrections, cuda_team)
 }
 
 opentsne_kl_diagnostic_cpp <- function(indices, distances, layout, perplexity, n_threads) {

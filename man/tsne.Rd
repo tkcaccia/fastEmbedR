@@ -221,15 +221,48 @@ Use \code{list(ram = "16GB", vram = "8GB")} for separate CUDA budgets.}
 \item{devices}{Optional CUDA device indices, starting at zero.
 Resident fits run CUDA PCA on the first selected GPU and restore
 the previous device on return. For resident matrix fits
-without a supplied graph, faissR selects the KNN strategy. With two
-devices and a supplied graph of 30 non-self neighbors per row,
-integer IDs and float32 distances, 2D fits at perplexity 30 can
-assign rows to each GPU. Each device sums contributions from both
+without a supplied graph, faissR selects the KNN strategy. A 2D fit at
+perplexity 30 can divide rows among two, four or eight devices.
+Supply 30 non-self neighbors per row as integer IDs and float32
+distances. Each device sums contributions from both
 incoming and outgoing neighbors and interpolates the same global
 FFT field. This requires at least 64 iterations and space for the
 incoming lists and row order. When space is insufficient the GPUs
 use direct edge updates. Check \code{fit$parameters$attraction_storage}
 for \code{"ordered_gather_shards"} to confirm row ownership.
+The GPUs group related rows before the first update. The order of
+neighbors within each row is unchanged. In the fit parameters,
+\code{order_setup$vote_rounds} counts the grouping passes. The fields
+\code{owner_row_sort_workspace} and \code{helper_row_sort_workspace} report
+bytes reused for the local and delegated rows on each GPU.
+\code{grid_broadcast_bytes_per_iteration} is the payload per receiver.
+Two GPUs exchange full coordinates directly. With four or eight
+GPUs, large resident layouts can exchange lossless differences
+from the previous coordinates. The GPUs send full coordinates when
+the differences would save too little space. \code{layout_transport}
+reports the counts of each type of exchange and the bytes contributed
+by each GPU, with padding, alongside the full-coordinate equivalent.
+With overlapped setup, \code{cuda_stage_seconds$peer_contexts} measures
+startup on the other GPUs while the first processes the PCA input.
+For shared PCA input, \code{pca_stage_seconds} reports the input allocation
+and upload, preprocessing, solver setup and decomposition wall times.
+These intervals exclude neighbor screening and overlap other GPU work.
+For tall matrices, two to eight GPUs can split the rows of each
+randomized PCA sketch across devices. A second QR factorization of
+the stacked triangular factors gives one common basis for all rows.
+The eight logical blocks have fixed boundaries across GPU counts.
+\code{pca_distribution} identifies this route as \code{cuda_row_sharded_rsvd}
+and \code{pca_device_rows} gives the number of rows assigned to each GPU.
+In resident multi-GPU fits, \code{initial_layout_upload} identifies a single
+upload and broadcast of 2D coordinates or batched uploads in 3D.
+With delegated rows, \code{gradient_return_stream} reports where each
+helper sends its completed gradients. The \code{peer_grid} stream lets
+the helper compute its own rows during the transfer. The \code{owner}
+stream sends after both sets of rows have been computed.
+With a shared grid, \code{cuda_stage_seconds$owner_interpolation_update}
+times interpolation and the coordinate update together on each GPU.
+The FFT timer excludes this combined step. Operations on different
+devices can overlap, so their times should not be added.
 The experimental file-backed full-graph route
 also accepts multiple CUDA devices.
 Resident landmark fits coordinate the reference optimizer across

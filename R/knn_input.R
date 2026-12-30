@@ -82,7 +82,8 @@ normalize_knn_input_matrices <- function(indices, distances) {
 }
 
 coerce_knn_input <- function(
-    indices, distances = NULL, arg_name = "indices", n_threads = 1L
+    indices, distances = NULL, arg_name = "indices", n_threads = 1L,
+    pending = NULL
 ) {
     source <- knn_input_source(indices, distances, arg_name)
     matrices <- normalize_knn_input_matrices(
@@ -96,6 +97,9 @@ coerce_knn_input <- function(
     } else {
         strip_self_neighbors_cpp(matrices$indices, matrices$distances)
     }
+    # Partial self IDs need host repair before distance-based attraction.
+    if (!is.null(pending) && isTRUE(stripped$partial_self))
+        pending$materialize <- TRUE
     if (stripped$n_neighbors < 1L) {
         stop("KNN input must contain at least one non-self neighbor.",
             call. = FALSE

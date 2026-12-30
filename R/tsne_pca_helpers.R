@@ -25,7 +25,8 @@ make_metal_opentsne_pca_init <- function(x, n_components, seed) {
     annotate_opentsne_pca_init(pca, n_components)
 }
 
-make_cuda_opentsne_pca_init <- function(x, n_components, seed) {
+make_cuda_opentsne_pca_init <- function(x, n_components, seed,
+        anchors = NULL) {
     if (!exists("pca_tsvd_cuda_cpp", mode = "function")) {
         stop(
             "CUDA PCA initialization requires a native CUDA PCA backend, ",
@@ -35,7 +36,8 @@ make_cuda_opentsne_pca_init <- function(x, n_components, seed) {
     }
     result <- capture_error(fastembedr_cuda_pca(
         x,
-        ncomp = n_components, center = TRUE, scale = FALSE, seed = seed
+        ncomp = n_components, center = TRUE, scale = FALSE, seed = seed,
+        anchors = anchors
     ))
     if (is.null(result$value)) {
         stop(

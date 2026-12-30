@@ -5,8 +5,7 @@ normalize_nn_threads <- function(n_threads) {
 # faissR also implements exact search in native CUDA. GPU Faiss is
 # required for its persistent index and IVF paths.
 fastembedr_cuda_knn_available <- function(require_faiss = TRUE) {
-    requireNamespace("faissR", quietly = TRUE) &&
-        isTRUE(faissR::cuda_available()) &&
+    isTRUE(cuda_available()) &&
         (!require_faiss || isTRUE(faissR::faiss_gpu_available()))
 }
 

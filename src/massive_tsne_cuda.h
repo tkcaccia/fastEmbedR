@@ -2,6 +2,7 @@
 #define FASTEMBEDR_MASSIVE_TSNE_CUDA_H
 
 #include <cstdint>
+#include "tsne_cuda_input.h"
 
 extern "C" void* fastembedr_massive_tsne_cuda_create(
     int vertices, int dimensions, int edge_capacity);
@@ -46,7 +47,7 @@ extern "C" int fastembedr_cuda_opentsne_fft_grid_size(int vertices);
 extern "C" void* fastembedr_massive_tsne_multigpu_create(
     int vertices, int dimensions, int edge_capacity,
     const int* devices,
-    int device_count);
+    int device_count, struct TsneTeamSetup* setup = nullptr);
 extern "C" void fastembedr_massive_tsne_multigpu_destroy(
     void* context);
 extern "C" int fastembedr_massive_tsne_multigpu_upload(
@@ -55,17 +56,24 @@ extern "C" int fastembedr_massive_tsne_multigpu_upload(
 extern "C" int fastembedr_massive_tsne_multigpu_knn_upload(
     void* context, int rank, int k, int offset,
     const int* indices, const void* distances,
-    int distance_bytes, float perplexity, bool uniform);
+    int distance_bytes, float perplexity, bool uniform,
+    TsneCudaCorrections corrections);
+// Five columns per rank: delegated rows, edges, allocation, then reused
+// scratch bytes for owner and helper graph ordering (zero if unchanged).
 extern "C" int fastembedr_massive_tsne_multigpu_knn_ready(
     void* context, bool gather, bool* enabled, double* incoming,
-    std::uint64_t* grid_bytes);
+    std::uint64_t* grid_bytes, double* assists, std::uint64_t* deposit_bytes);
 extern "C" int fastembedr_massive_tsne_multigpu_knn_attract(
     void* context, int rank, float exaggeration);
 extern "C" int fastembedr_massive_tsne_multigpu_begin(
     void* context);
 extern "C" int fastembedr_massive_tsne_multigpu_repulsion_ms(
     void* context, float* elapsed_ms);
-// grid_times holds pack, broadcast, then three vectors of length count.
+// grid_times has 8 + 5 * count entries. Pack and broadcast precede
+// interpolation with update, gather, join, advance bounds and bin vectors,
+// then slice returns, FFT wait, deposition, lookahead count and the
+// count of normalizations that read the packed tail directly. The last
+// entry counts sums scheduled on grid streams alongside attraction.
 extern "C" int fastembedr_massive_tsne_multigpu_attraction_seconds(
     void* context, int count, double* seconds, double* grid_times);
 extern "C" int fastembedr_massive_tsne_multigpu_cache_begin(
@@ -77,7 +85,7 @@ extern "C" int fastembedr_massive_tsne_multigpu_attract(
     const float* weights, int edges, float exaggeration);
 extern "C" int fastembedr_massive_tsne_multigpu_finish(
     void* context, float learning_rate, float momentum,
-    float min_gain, float max_step_norm);
+    float min_gain, float max_step_norm, bool another_step = false);
 extern "C" int fastembedr_massive_tsne_multigpu_gather_state(
     void* context);
 extern "C" int fastembedr_massive_tsne_multigpu_download(

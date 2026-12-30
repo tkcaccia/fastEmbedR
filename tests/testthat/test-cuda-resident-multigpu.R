@@ -1,3 +1,25 @@
+test_that("resident t-SNE verifies native CUDA UUIDs without a survey", {
+    devices <- c(3L, 0L)
+    ids <- c("GPU-00112233-4455-6677-8899-AABBCCDDEEFF",
+        "GPU-FFEEDDCC-BBAA-9988-7766-554433221100")
+    fit <- function(value, selected = devices) {
+        with_mocked_bindings({
+            out <- fastEmbedR:::run_opentsne_cuda_host_optimizer(
+                list(devices = devices), list())
+            out$gpu_identity
+        }, massive_cuda_device_uuids = function(...) stop("survey"),
+        knn_tsne_opentsne_cuda_multigpu_cpp = function(...)
+            list(gpu_devices = selected, gpu_identity = value),
+        .package = "fastEmbedR")
+    }
+    expect_identical(fit(ids), ids)
+    expect_error(fit(ids, rev(devices)), "device order")
+    expect_error(fit(ids[1L]), "identities")
+    expect_error(fit(rep(ids[1L], 2L)), "identities")
+    expect_error(fit(tolower(ids)), "identities")
+    expect_error(fit(NULL), "survey")
+})
+
 test_that("resident t-SNE selects the coordinated CUDA optimizer", {
     n <- 8L
     indices <- cbind(c(2:n, 1L), c(3:n, 1L, 2L))

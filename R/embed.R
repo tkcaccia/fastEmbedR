@@ -345,7 +345,8 @@ fastembedr_cuda_pca <- function(data,
                                 center = TRUE,
                                 scale = FALSE,
                                 seed = 4L,
-                                method = c("auto", "rsvd", "tsvd")) {
+                                method = c("auto", "rsvd", "tsvd"),
+                                anchors = NULL) {
     method <- match.arg(method)
     dimensions <- fastembedr_matrix_dimensions(data)
     if (method == "auto" && is_float32_matrix(data) &&
@@ -357,14 +358,11 @@ fastembedr_cuda_pca <- function(data,
     )
     method_code <- match(method, c("auto", "rsvd", "tsvd")) - 1L
     fit <- pca_tsvd_cuda_cpp(
-        data,
-        as.integer(ncomp),
-        isTRUE(center),
-        isTRUE(scale),
+        data, as.integer(ncomp), isTRUE(center), isTRUE(scale),
         as.integer(seed),
         as.integer(method_code),
         tuning$oversample,
-        tuning$power
+        tuning$power, anchors
     )
     colnames(fit$scores) <- paste0("PC", seq_len(ncol(fit$scores)))
     colnames(fit$loadings) <- paste0("PC", seq_len(ncol(fit$loadings)))
@@ -992,9 +990,10 @@ trim_supplied_knn <- function(knn, n_neighbors) {
 
 normalize_supplied_knn <- function(
     nn, n, n_neighbors = NULL,
-    keep_self = FALSE, n_threads = 1L
+    keep_self = FALSE, n_threads = 1L, pending = NULL
 ) {
-    knn <- coerce_knn_input(nn, arg_name = "nn", n_threads = n_threads)
+    knn <- coerce_knn_input(nn, arg_name = "nn", n_threads = n_threads,
+        pending = pending)
     if (nrow(knn$indices) != n) {
         stop("KNN matrix row count must match `nrow(data)`.", call. = FALSE)
     }

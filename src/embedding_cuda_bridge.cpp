@@ -102,7 +102,8 @@ List knn_tsne_opentsne_cuda_impl(IntegerMatrix indices,
                                  double max_step_norm,
                                  std::string negative_gradient_method,
                                  int seed,
-                                 bool record_costs);
+                                 bool record_costs,
+                                 int n_threads);
 List knn_tsne_opentsne_cuda_float_impl(IntegerMatrix indices,
                                        SEXP distances,
                                        NumericMatrix y_init,
@@ -121,7 +122,9 @@ List knn_tsne_opentsne_cuda_float_impl(IntegerMatrix indices,
                                        double max_step_norm,
                                        std::string negative_gradient_method,
                                        int seed,
-                                       bool record_costs);
+                                       bool record_costs,
+                                       int n_threads,
+                                       SEXP neighbor_corrections);
 List knn_tsne_opentsne_cuda_gpu_impl(SEXP gpu_knn,
                                      int requested_k,
                                      NumericMatrix y_init,
@@ -242,7 +245,8 @@ List pca_tsvd_cuda_impl(SEXP data,
                         int seed,
                         int requested_method,
                         int oversample,
-                        int power);
+                        int power,
+                        SEXP anchors);
 
 // [[Rcpp::export]]
 List fastembedr_build_config_cpp() {
@@ -443,12 +447,10 @@ NumericMatrix umap_cuda_optimize_csr_cpp(IntegerVector offsets,
 }
 
 #if defined(FASTEMBEDR_HAS_CUDA) && defined(FASTEMBEDR_HAS_NCCL)
-namespace {
-
-#if CUDART_VERSION >= 12050
 // Resolve the same process-visible ordinals and MIG-aware UUIDs as gpuinfo.
 // Query only the requested devices and keep the caller's CUDA device current.
-Rcpp::CharacterVector resident_cuda_uuids(IntegerVector devices) {
+void record_resident_cuda_uuids(List& out, IntegerVector devices) {
+#if CUDART_VERSION >= 12050
   auto driver = [](const char* name) {
     void* entry = nullptr;
     if (cudaGetDriverEntryPointByVersion(name, &entry, 11040,
@@ -477,9 +479,11 @@ Rcpp::CharacterVector resident_cuda_uuids(IntegerVector devices) {
     }
     ids[rank] = id;
   }
-  return ids;
-}
+  out["gpu_identity"] = ids;
 #endif
+}
+
+namespace {
 
 void resident_umap_check(int status) {
   if (status != 0) Rcpp::stop(std::string(
@@ -1026,9 +1030,7 @@ List umap_cuda_optimize_csr_multigpu_cpp(
     Rcpp::Named("synchronization_seconds") =
       fastembedr_massive_umap_multigpu_collective_seconds(
         context.get()));
-#if CUDART_VERSION >= 12050
-  out["gpu_identity"] = resident_cuda_uuids(devices);
-#endif
+  record_resident_cuda_uuids(out, devices);
   return out;
 #else
   Rcpp::stop("Resident multi-GPU UMAP requires CUDA and NCCL.");
@@ -1054,7 +1056,8 @@ List knn_tsne_opentsne_cuda_cpp(IntegerMatrix indices,
                                 double max_step_norm,
                                 std::string negative_gradient_method,
                                 int seed,
-                                bool record_costs) {
+                                bool record_costs,
+                                int n_threads = 1) {
   return knn_tsne_opentsne_cuda_impl(
     indices,
     distances,
@@ -1074,7 +1077,8 @@ List knn_tsne_opentsne_cuda_cpp(IntegerMatrix indices,
     max_step_norm,
     negative_gradient_method,
     seed,
-    record_costs
+    record_costs,
+    n_threads
   );
 }
 
@@ -1097,7 +1101,9 @@ List knn_tsne_opentsne_cuda_float_cpp(IntegerMatrix indices,
                                       double max_step_norm,
                                       std::string negative_gradient_method,
                                       int seed,
-                                      bool record_costs) {
+                                      bool record_costs,
+                                      int n_threads = 1,
+    SEXP neighbor_corrections = R_NilValue) {
   return knn_tsne_opentsne_cuda_float_impl(
     indices,
     distances,
@@ -1117,7 +1123,8 @@ List knn_tsne_opentsne_cuda_float_cpp(IntegerMatrix indices,
     max_step_norm,
     negative_gradient_method,
     seed,
-    record_costs
+    record_costs,
+    n_threads, neighbor_corrections
   );
 }
 
@@ -1354,9 +1361,10 @@ List pca_tsvd_cuda_cpp(SEXP data,
                        int seed,
                        int requested_method,
                        int oversample,
-                       int power) {
+                       int power,
+                       SEXP anchors = R_NilValue) {
   return pca_tsvd_cuda_impl(
     data, n_components, center, scale, seed,
-    requested_method, oversample, power
+    requested_method, oversample, power, anchors
   );
 }

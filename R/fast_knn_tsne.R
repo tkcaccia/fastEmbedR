@@ -210,7 +210,8 @@ resolve_host_tsne_knn <- function(
     )
 }
 
-run_host_tsne_knn <- function(resolved, init_data, settings, extra) {
+run_host_tsne_knn <- function(resolved, init_data, settings, extra,
+        corrections = NULL) {
     knn <- resolved$knn
     validate_tsne_support_width(knn$n_neighbors, resolved$perplexity)
     Y_init <- resolve_opentsne_y_init(
@@ -235,6 +236,7 @@ run_host_tsne_knn <- function(resolved, init_data, settings, extra) {
         backend = settings$backend, n_threads = settings$n_threads,
         devices = settings$devices,
         supplied_float = isTRUE(resolved$supplied_float),
+        neighbor_corrections = corrections, cuda_team = settings$cuda_team,
         input_had_self = knn$has_self, input_backend = knn$input_backend
     ), settings$optimizer, extra)
     layout <- do.call(fast_knn_opentsne_materialized, args)
@@ -478,7 +480,7 @@ summarize_tsne_gpu_knn <- function(knn, n, n_neighbors) {
 compute_tsne_matrix_knn <- function(
     x, nn, n, n_neighbors, backend, metric, n_threads, keep_knn,
     retain_cuda_data, devices = NULL, target_recall = NULL,
-    repair_neighbors = FALSE
+    repair_neighbors = FALSE, pending = NULL
 ) {
     engine <- "supplied"
     if (is.null(nn)) {
@@ -516,14 +518,15 @@ compute_tsne_matrix_knn <- function(
         return(list(result = result, input = nn, engine = engine))
     }
     host_tsne_matrix_knn(x, nn, n, n_neighbors, keep_knn, engine,
-        n_threads, repair_neighbors)
+        n_threads, repair_neighbors, pending)
 }
 
 host_tsne_matrix_knn <- function(x, nn, n, n_neighbors, keep_knn, engine,
-        n_threads, repair_neighbors) {
+        n_threads, repair_neighbors, pending = NULL) {
     nn <- canonical_knn_list(nn)
     result <- normalize_supplied_knn(nn, n, n_neighbors,
-        keep_self = keep_knn, n_threads = resolve_n_cores(n_threads))
+        keep_self = keep_knn, n_threads = resolve_n_cores(n_threads),
+        pending = pending)
     result$nn_backend <- nn$backend_used %||% attr(nn, "backend") %||%
         "supplied"
     nn$neighbor_repair <- selected_neighbor_repair(nn, n, n_neighbors,
@@ -540,7 +543,8 @@ host_tsne_matrix_knn <- function(x, nn, n, n_neighbors, keep_knn, engine,
         candidate[fields] <- result[fields]
         candidate$k <- n_neighbors
         fixed <- repair_embedding_neighbors_if_available(x, candidate, 2L,
-            memory_limit = fastembedr_memory_option(), n.cores = n_threads)
+            memory_limit = fastembedr_memory_option(), n.cores = n_threads,
+            pending = pending)
         if (isTRUE(fixed$neighbor_repair$changed_rows > 0L)) {
             result[fields] <- fixed[fields]
             nn <- fixed
@@ -563,7 +567,7 @@ tsne_matrix_fit_input <- function(state, settings) {
         attr(raw, "fastEmbedR_same_pca_data") <- TRUE
     if (!identical(state$engine, "supplied") || is.null(graph$indices) ||
         !identical(settings$backend, "cuda") || settings$n_components != 2L ||
-        !length(settings$devices) %in% c(2L, 4L, 8L) || k != 30L ||
+        !tsne_repair_devices(settings$devices) || k != 30L ||
         settings$perplexity != k || graph$has_self ||
         !is.matrix(raw$indices) || !is.integer(raw$indices) ||
         ncol(raw$indices) != k || !is_float32_matrix(graph$distances)) {
@@ -580,7 +584,8 @@ tsne_matrix_fit_input <- function(state, settings) {
         class = c("fastEmbedR_tsne_prepared", "list"))
 }
 
-prepare_tsne_matrix_init <- function(x, knn_input, settings, n) {
+prepare_tsne_matrix_init <- function(x, knn_input, settings, n,
+        anchors = NULL) {
     Y_init <- resolve_opentsne_y_init(
         settings$Y_init, n, settings$n_components
     )
@@ -604,10 +609,15 @@ prepare_tsne_matrix_init <- function(x, knn_input, settings, n) {
     } else {
         "cpu"
     }
-    Y_init <- make_opentsne_pca_init_from_data(
-        source, n, settings$n_components, settings$seed,
-        init_backend, settings$n_threads
-    )
+    Y_init <- if (is.null(anchors)) {
+        make_opentsne_pca_init_from_data(
+            source, n, settings$n_components, settings$seed,
+            init_backend, settings$n_threads
+        )
+    } else {
+        make_cuda_opentsne_pca_init(x, settings$n_components, settings$seed,
+            anchors)
+    }
     info$method <- attr(Y_init, "fastEmbedR_init_method") %||% "pca"
     info$backend <- attr(Y_init, "fastEmbedR_init_backend") %||% init_backend
     list(Y_init = Y_init, info = info, cuda_data = cuda_data)
@@ -721,6 +731,7 @@ assemble_matrix_tsne <- function(
     } else {
         NULL
     }
+    params$cuda_neighbor_search <- knn_state$cuda_neighbor_search
     repair <- knn_state$input$neighbor_repair
     if (!is.null(repair)) {
         params$neighbor_repair <- repair
@@ -736,6 +747,94 @@ assemble_matrix_tsne <- function(
         if (settings$keep_knn) knn$knn_with_self else NULL,
         prepared$preprocess, diagnostics
     )
+}
+
+tsne_repair_devices <- function(devices) {
+    length(devices) %in% c(0L, 1L, 2L, 4L, 8L)
+}
+
+# Only the current matrix call can defer a fresh two-slot repair.
+# Prepared graphs and user-supplied fields cannot carry pending patches.
+tsne_pending_repair <- function(nn, settings, policy, x) {
+    if (is.null(nn) || fastembedr_is_gpu_knn(nn) ||
+        settings$backend != "cuda" || settings$n_components != 2L ||
+        policy$n_neighbors != 30L || policy$perplexity != 30 ||
+        !is.matrix(nn$indices) || !is.integer(nn$indices) ||
+        ncol(nn$indices) != 30L || !is_float32_matrix(nn$distances))
+        return(NULL)
+    pending <- new.env(parent = emptyenv())
+    pending$materialize <- settings$keep_knn ||
+        !tsne_repair_devices(settings$devices)
+    if (is.null(settings$init_data) && is.null(settings$Y_init) &&
+        is_float32_matrix(x) && !fastembedr_narrow_covariance_route(dim(x))) {
+        provider <- asNamespace("faissR")
+        pending$prepare <- get0("faissr_prepare_cuda_anchors", provider,
+            inherits = FALSE)
+        pending$finish <- get0("faissr_finish_cuda_anchors", provider,
+            inherits = FALSE)
+        pending$share_pca <- is.function(pending$prepare) &&
+            is.function(pending$finish)
+    }
+    if (pending$materialize && !isTRUE(pending$share_pca)) return(NULL)
+    pending
+}
+
+tsne_complete_repair <- function(knn, x, pending) {
+    begin <- proc.time()
+    nn <- pending$graph
+    patch <- tryCatch(pending$finish(pending$handle),
+        faissr_duplicate_repair_insufficient_anchors = function(e) e$search)
+    pending$handle <- NULL
+    pending$graph <- NULL
+    if (isTRUE(patch[["insufficient_anchors"]])) {
+        knn$value$input <- insufficient_anchors(nn, 2L, patch)
+    } else {
+        input <- embedding_neighbor_repair_matrix_input(x, nn)
+        fixed <- apply_neighbor_repairs(x, nn, input, patch, 2L,
+            pending$limit, if (!pending$materialize) pending, borrowed = TRUE)
+        fields <- c("indices", "distances")
+        knn$value$result[fields] <- fixed[fields]
+        knn$value$input <- fixed
+    }
+    knn$value$cuda_neighbor_search <- patch$cuda
+    knn$time <- knn$time + (proc.time() - begin)
+    knn
+}
+
+tsne_matrix_layout <- function(state, settings, overrides, extra, pending) {
+    input <- tsne_matrix_fit_input(state, settings)
+    patch <- pending$patch
+    if (is.null(patch) && is.null(settings$cuda_team))
+        return(timed_do_call(tsne_knn,
+            tsne_knn_call_args(input, settings, overrides, extra)))
+    if (!inherits(input, "fastEmbedR_tsne_prepared") ||
+        !isTRUE(input$supplied_float) || is.null(overrides$Y_init))
+        stop("Expected a prepared CUDA t-SNE graph.", call. = FALSE)
+    corrections <- if (!is.null(patch)) list(rows = as.integer(patch$rows),
+        ids = matrix(as.integer(patch$idx), ncol = 2L),
+        distances = patch$dist)
+    settings$Y_init <- overrides$Y_init
+    timed_do_call(run_host_tsne_knn, list(input, NULL, settings, extra,
+        corrections))
+}
+
+tsne_fit_times <- function(preprocess, knn, init, embedding) {
+    timings <- rbind(
+        preprocess = preprocess$time, knn = knn$time,
+        initialization = init$time, embedding = embedding$time
+    )
+    # The native search runs during PCA. Attribute its wall time once.
+    search <- knn$value$cuda_neighbor_search
+    if (!is.null(search)) {
+        if (!is.numeric(search$seconds) || length(search$seconds) != 1L ||
+            !is.finite(search$seconds) || search$seconds < 0)
+            stop("Invalid CUDA PCA repair time.", call. = FALSE)
+        elapsed <- min(search$seconds, timings["initialization", "elapsed"])
+        timings["initialization", "elapsed"] <-
+            timings["initialization", "elapsed"] - elapsed
+        timings["knn", "elapsed"] <- timings["knn", "elapsed"] + elapsed
+    }
+    timings
 }
 
 run_matrix_input_tsne <- function(data, nn, settings, extra, input_float) {
@@ -756,31 +855,53 @@ run_matrix_input_tsne <- function(data, nn, settings, extra, input_float) {
         policy$perplexity == policy$n_neighbors &&
         (is.null(nn) || (!isTRUE(settings$standardize) &&
             is.null(settings$pca_dims)))
+    pending <- if (repair_neighbors)
+        tsne_pending_repair(nn, settings, policy, x)
     knn <- timed_do_call(compute_tsne_matrix_knn, list(
         x, nn, nrow(x), policy$n_neighbors, settings$backend, metric,
         settings$n_threads, settings$keep_knn, retain_cuda_data,
-        settings$devices, settings$target_recall, repair_neighbors
+        settings$devices, settings$target_recall, repair_neighbors, pending
     ))
+    fit <- function(team = NULL) {
+        settings$cuda_team <- team
+        finish_tsne_matrix(x, preprocess, knn, pending, settings, extra,
+            input_float, metric)
+    }
+    if (tsne_overlap_setup(pending, settings, knn$value, x))
+        return(tsne_with_cuda_team_cpp(settings$devices, fit))
+    fit()
+}
+
+tsne_overlap_setup <- function(pending, settings, state, x) {
+    if (!isTRUE(pending$share_pca) || pending$materialize ||
+        length(settings$devices) < 2L || isTRUE(state$result$has_self) ||
+        !identical(state$engine, "supplied")) return(FALSE)
+    # Leave half the free space for the PCA sketch, anchors, CUDA libraries
+    # and communicator buffers. Tight fits retain sequential allocation.
+    input <- 4 * as.double(nrow(x)) * ncol(x)
+    input <= 0.5 * massive_cuda_memory_cpp()$free_bytes
+}
+
+finish_tsne_matrix <- function(x, preprocess, knn, pending, settings, extra,
+        input_float, metric) {
     init <- timed_do_call(prepare_tsne_matrix_init, list(
-        x, knn$value$input, settings, nrow(x)
+        x, knn$value$input, settings, nrow(x), pending$handle
     ))
+    if (!is.null(pending$handle))
+        knn <- tsne_complete_repair(knn, x, pending)
     overrides <- list(
         n_neighbors = knn$value$result$n_neighbors,
-        perplexity = policy$perplexity,
+        perplexity = settings$perplexity,
         init_data = init$value$cuda_data %||% settings$init_data,
         Y_init = init$value$Y_init
     )
-    embedding <- timed_do_call(tsne_knn, tsne_knn_call_args(
-        tsne_matrix_fit_input(knn$value, settings), settings, overrides, extra
-    ))
+    embedding <- tsne_matrix_layout(knn$value, settings, overrides, extra,
+        pending)
     layout <- finalize_embedding_layout(
         embedding$value, "TSNE",
         return_float32 = input_float && is_float32_matrix(x)
     )
-    timings <- rbind(
-        preprocess = preprocess$time, knn = knn$time,
-        initialization = init$time, embedding = embedding$time
-    )
+    timings <- tsne_fit_times(preprocess, knn, init, embedding)
     assemble_matrix_tsne(
         layout, preprocess$value, knn$value, init$value, settings,
         timings, metric
@@ -1021,15 +1142,48 @@ tsne_input_storage <- function(data, landmarks, massive, automatic,
 #' @param devices Optional CUDA device indices, starting at zero.
 #'   Resident fits run CUDA PCA on the first selected GPU and restore
 #'   the previous device on return. For resident matrix fits
-#'   without a supplied graph, faissR selects the KNN strategy. With two
-#'   devices and a supplied graph of 30 non-self neighbors per row,
-#'   integer IDs and float32 distances, 2D fits at perplexity 30 can
-#'   assign rows to each GPU. Each device sums contributions from both
+#'   without a supplied graph, faissR selects the KNN strategy. A 2D fit at
+#'   perplexity 30 can divide rows among two, four or eight devices.
+#'   Supply 30 non-self neighbors per row as integer IDs and float32
+#'   distances. Each device sums contributions from both
 #'   incoming and outgoing neighbors and interpolates the same global
 #'   FFT field. This requires at least 64 iterations and space for the
 #'   incoming lists and row order. When space is insufficient the GPUs
 #'   use direct edge updates. Check `fit$parameters$attraction_storage`
 #'   for `"ordered_gather_shards"` to confirm row ownership.
+#'   The GPUs group related rows before the first update. The order of
+#'   neighbors within each row is unchanged. In the fit parameters,
+#'   `order_setup$vote_rounds` counts the grouping passes. The fields
+#'   `owner_row_sort_workspace` and `helper_row_sort_workspace` report
+#'   bytes reused for the local and delegated rows on each GPU.
+#'   `grid_broadcast_bytes_per_iteration` is the payload per receiver.
+#'   Two GPUs exchange full coordinates directly. With four or eight
+#'   GPUs, large resident layouts can exchange lossless differences
+#'   from the previous coordinates. The GPUs send full coordinates when
+#'   the differences would save too little space. `layout_transport`
+#'   reports the counts of each type of exchange and the bytes contributed
+#'   by each GPU, with padding, alongside the full-coordinate equivalent.
+#'   With overlapped setup, `cuda_stage_seconds$peer_contexts` measures
+#'   startup on the other GPUs while the first processes the PCA input.
+#'   For shared PCA input, `pca_stage_seconds` reports the input allocation
+#'   and upload, preprocessing, solver setup and decomposition wall times.
+#'   These intervals exclude neighbor screening and overlap other GPU work.
+#'   For tall matrices, two to eight GPUs can split the rows of each
+#'   randomized PCA sketch across devices. A second QR factorization of
+#'   the stacked triangular factors gives one common basis for all rows.
+#'   The eight logical blocks have fixed boundaries across GPU counts.
+#'   `pca_distribution` identifies this route as `cuda_row_sharded_rsvd`
+#'   and `pca_device_rows` gives the number of rows assigned to each GPU.
+#'   In resident multi-GPU fits, `initial_layout_upload` identifies a single
+#'   upload and broadcast of 2D coordinates or batched uploads in 3D.
+#'   With delegated rows, `gradient_return_stream` reports where each
+#'   helper sends its completed gradients. The `peer_grid` stream lets
+#'   the helper compute its own rows during the transfer. The `owner`
+#'   stream sends after both sets of rows have been computed.
+#'   With a shared grid, `cuda_stage_seconds$owner_interpolation_update`
+#'   times interpolation and the coordinate update together on each GPU.
+#'   The FFT timer excludes this combined step. Operations on different
+#'   devices can overlap, so their times should not be added.
 #'   The experimental file-backed full-graph route
 #'   also accepts multiple CUDA devices.
 #'   Resident landmark fits coordinate the reference optimizer across

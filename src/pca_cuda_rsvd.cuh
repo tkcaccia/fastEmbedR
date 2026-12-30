@@ -124,7 +124,8 @@ class RsvdHandleCache {
 class RsvdWorkspace {
  public:
   RsvdWorkspace(int rows, int columns, int rank, int oversample,
-                int power, cudaStream_t stream)
+                int power, cudaStream_t stream,
+                RsvdHandleCache* handles = nullptr)
       : rows_(rows), columns_(columns), rank_(rank),
         sketch_(rank + std::min(
           oversample, std::min(rows, columns) - rank
@@ -134,7 +135,7 @@ class RsvdWorkspace {
       throw std::invalid_argument("invalid CUDA rSVD dimensions or controls");
     }
     try {
-      create_handles();
+      create_handles(handles);
       allocate_buffers();
       configure_workspace();
     } catch (...) {
@@ -150,25 +151,7 @@ class RsvdWorkspace {
 
   void solve(const float* matrix, unsigned long long seed,
              float* scores, float* right, float* singular) {
-    require_cuda(
-      cudaMemsetAsync(invalid_, 0, sizeof(int), stream_),
-      "cudaMemsetAsync(rSVD status)"
-    );
-    require_random(
-      curandSetPseudoRandomGeneratorSeed(random_, seed),
-      "curandSetPseudoRandomGeneratorSeed"
-    );
-    require_random(
-      curandSetGeneratorOffset(random_, 0),
-      "curandSetGeneratorOffset"
-    );
-    const std::size_t random_count =
-      (static_cast<std::size_t>(columns_) * sketch_ + 1u) / 2u * 2u;
-    require_random(
-      curandGenerateNormal(random_, omega_, random_count, 0.0f, 1.0f),
-      "curandGenerateNormal(rSVD sketch)"
-    );
-
+    initialize_sketch(seed);
     multiply(
       CUBLAS_OP_N, CUBLAS_OP_N, rows_, sketch_, columns_,
       matrix, rows_, omega_, columns_, basis_, rows_
@@ -191,37 +174,10 @@ class RsvdWorkspace {
       CUBLAS_OP_T, CUBLAS_OP_N, columns_, sketch_, rows_,
       matrix, rows_, basis_, rows_, small_, columns_
     );
-    require_solver(
-      cusolverDnSgesvd(
-        solver_, 'S', 'N', columns_, sketch_, small_, columns_,
-        singular_all_, small_u_, columns_, nullptr, 1, work_,
-        work_size_, rwork_, info_
-      ),
-      "cusolverDnSgesvd(rSVD reduced matrix)"
-    );
-    collect_solver_status<<<1, 1, 0, stream_>>>(info_, invalid_);
-    require_cuda(
-      cudaGetLastError(), "collect_solver_status(rSVD SVD)"
-    );
+    decompose(right, singular);
     // Project the original standardized data onto the returned loadings.
     multiply(CUBLAS_OP_N, CUBLAS_OP_N, rows_, rank_, columns_,
       matrix, rows_, small_u_, columns_, scores, rows_);
-    require_cuda(
-      cudaMemcpyAsync(
-        right, small_u_,
-        static_cast<std::size_t>(columns_) * rank_ * sizeof(float),
-        cudaMemcpyDeviceToDevice, stream_
-      ),
-      "cudaMemcpyAsync(rSVD right vectors)"
-    );
-    require_cuda(
-      cudaMemcpyAsync(
-        singular, singular_all_,
-        static_cast<std::size_t>(rank_) * sizeof(float),
-        cudaMemcpyDeviceToDevice, stream_
-      ),
-      "cudaMemcpyAsync(rSVD singular values)"
-    );
     require_cuda(cudaGetLastError(), "CUDA rSVD solve");
   }
 
@@ -242,12 +198,67 @@ class RsvdWorkspace {
   }
 
  private:
-  void create_handles() {
-    auto& cache = fastembedr_cuda::device_cache<RsvdHandleCache>();
+  friend class ShardedRsvd;
+
+  void create_handles(RsvdHandleCache* handles) {
+    auto& cache = handles ? *handles :
+      fastembedr_cuda::device_cache<RsvdHandleCache>();
     cache.bind(stream_);
     blas_ = cache.blas();
     solver_ = cache.solver();
     random_ = cache.random();
+  }
+
+  void initialize_sketch(unsigned long long seed) {
+    require_cuda(
+      cudaMemsetAsync(invalid_, 0, sizeof(int), stream_),
+      "cudaMemsetAsync(rSVD status)"
+    );
+    require_random(
+      curandSetPseudoRandomGeneratorSeed(random_, seed),
+      "curandSetPseudoRandomGeneratorSeed"
+    );
+    require_random(
+      curandSetGeneratorOffset(random_, 0),
+      "curandSetGeneratorOffset"
+    );
+    const std::size_t random_count =
+      (static_cast<std::size_t>(columns_) * sketch_ + 1u) / 2u * 2u;
+    require_random(
+      curandGenerateNormal(random_, omega_, random_count, 0.0f, 1.0f),
+      "curandGenerateNormal(rSVD sketch)"
+    );
+  }
+
+  void decompose(float* right, float* singular) {
+    require_solver(
+      cusolverDnSgesvd(
+        solver_, 'S', 'N', columns_, sketch_, small_, columns_,
+        singular_all_, small_u_, columns_, nullptr, 1, work_,
+        work_size_, rwork_, info_
+      ),
+      "cusolverDnSgesvd(rSVD reduced matrix)"
+    );
+    collect_solver_status<<<1, 1, 0, stream_>>>(info_, invalid_);
+    require_cuda(
+      cudaGetLastError(), "collect_solver_status(rSVD SVD)"
+    );
+    require_cuda(
+      cudaMemcpyAsync(
+        right, small_u_,
+        static_cast<std::size_t>(columns_) * rank_ * sizeof(float),
+        cudaMemcpyDeviceToDevice, stream_
+      ),
+      "cudaMemcpyAsync(rSVD right vectors)"
+    );
+    require_cuda(
+      cudaMemcpyAsync(
+        singular, singular_all_,
+        static_cast<std::size_t>(rank_) * sizeof(float),
+        cudaMemcpyDeviceToDevice, stream_
+      ),
+      "cudaMemcpyAsync(rSVD singular values)"
+    );
   }
 
   void allocate(float*& pointer, std::size_t count) {
@@ -355,7 +366,7 @@ class RsvdWorkspace {
     );
   }
 
-  void orthonormalize(float* matrix, int rows) {
+  void factor(float* matrix, int rows) {
     require_solver(
       cusolverDnSgeqrf(
         solver_, rows, sketch_, matrix, rows, tau_, work_, work_size_, info_
@@ -363,6 +374,9 @@ class RsvdWorkspace {
       "cusolverDnSgeqrf(rSVD)"
     );
     collect_solver_status<<<1, 1, 0, stream_>>>(info_, invalid_);
+  }
+
+  void expand(float* matrix, int rows) {
     require_solver(
       cusolverDnSorgqr(
         solver_, rows, sketch_, sketch_, matrix, rows, tau_, work_,
@@ -374,6 +388,11 @@ class RsvdWorkspace {
     require_cuda(
       cudaGetLastError(), "collect_solver_status(rSVD QR)"
     );
+  }
+
+  void orthonormalize(float* matrix, int rows) {
+    factor(matrix, rows);
+    expand(matrix, rows);
   }
 
   void release() noexcept {

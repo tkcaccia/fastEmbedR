@@ -966,11 +966,13 @@ struct KnnSelfScan {
   bool first;
   bool elsewhere;
   bool rebase;
+  bool any_self;
 };
 
 struct KnnSelfPart {
   bool zero = false, retained_zero = false, last = false;
   bool first[2] = {true, true}, elsewhere[2] = {false, false};
+  bool any_self[2] = {};
   const char* error = nullptr;
 };
 
@@ -1002,6 +1004,8 @@ KnnSelfScan scan_knn_self(const IntegerMatrix& indices, double tolerance,
           part.retained_zero |= row != 0;
         }
         part.last |= id == n;
+        part.any_self[0] |= id == row;
+        part.any_self[1] |= id == row + 1;
         const auto d = distance(base + row);
         if (!std::isfinite(d) || d < 0) {
           part.error = "KNN distances must be finite and non-negative";
@@ -1024,13 +1028,17 @@ KnnSelfScan scan_knn_self(const IntegerMatrix& indices, double tolerance,
     all.zero |= part.zero;
     all.retained_zero |= part.retained_zero;
     all.last |= part.last;
-    for (int b = 0; b < 2; ++b) all.elsewhere[b] |= part.elsewhere[b];
+    for (int b = 0; b < 2; ++b) {
+      all.elsewhere[b] |= part.elsewhere[b];
+      all.any_self[b] |= part.any_self[b];
+    }
   }
   if (all.zero && all.last)
     Rcpp::stop("KNN indices mix zero-based and one-based row bounds");
   const int offset = all.zero ? 0 : 1;
   return {offset, k > 0 && parts.front().first[offset],
-    all.elsewhere[offset], all.zero && !all.retained_zero};
+    all.elsewhere[offset], all.zero && !all.retained_zero,
+    all.any_self[offset]};
 }
 
 NumericMatrix self_distances(NumericMatrix distances) {
@@ -1061,6 +1069,7 @@ List strip_knn_self(IntegerMatrix ids, Matrix data, SEXP original,
       Rcpp::Named("indices") = ids,
       Rcpp::Named("distances") = original,
       Rcpp::Named("has_self") = first,
+      Rcpp::Named("partial_self") = !first && scan.any_self,
       Rcpp::Named("col_start") = static_cast<int>(first),
       Rcpp::Named("n_neighbors") = k - first,
       Rcpp::Named("materialized") = first && scan.rebase);

@@ -24,3 +24,21 @@ static void tsne_abort_pending(MassiveTsneMultiCudaContext& ctx) {
   for (auto& comm : ctx.comms)
     if (comm) ncclCommAbort(std::exchange(comm, nullptr));
 }
+
+// Publish exactly the live coordinates, never the padded shard tail.
+// Every stream must finish before reporting a complete initial upload.
+static int tsne_initial_broadcast(MassiveTsneMultiCudaContext& ctx,
+    std::size_t count) {
+  if (tsne_nccl_group(ctx, "broadcast initial t-SNE layout", [&](int r) {
+    auto& w = *ctx.workers[r];
+    return ncclBroadcast(w.current, w.current, count, ncclFloat,
+      0, ctx.comms[r], w.stream);
+  })) return 1;
+  for (std::size_t r = 0; r < ctx.devices.size(); ++r) {
+    if (check_cuda(cudaSetDevice(ctx.devices[r]), "t-SNE receiver") ||
+        check_cuda(cudaStreamSynchronize(ctx.workers[r]->stream),
+          "receive initial t-SNE layout")) return 1;
+  }
+  ctx.collectives_pending = false;
+  return 0;
+}

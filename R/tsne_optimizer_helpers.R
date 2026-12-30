@@ -217,7 +217,6 @@ run_opentsne_cuda_host_optimizer <- function(state, controls) {
     lr <- controls$learning_rate
     ex <- controls$exaggeration
     if (length(state$devices) > 1L) {
-        identity <- massive_cuda_device_uuids(state$devices)
         out <- knn_tsne_opentsne_cuda_multigpu_cpp(
             state$indices, state$distances, args$Y_init,
             args$n_components, args$perplexity, state$early_iter,
@@ -225,23 +224,43 @@ run_opentsne_cuda_host_optimizer <- function(state, controls) {
             lr$auto, args$momentum, args$final_momentum,
             controls$min_gain, controls$max_step_norm,
             as.integer(state$n_threads), state$devices,
-            isTRUE(controls$supplied_float))
-        out$gpu_identity <- identity
+            isTRUE(controls$supplied_float),
+            neighbor_corrections = controls$neighbor_corrections,
+            cuda_team = controls$cuda_team)
+        check_tsne_correction_count(out, controls$neighbor_corrections)
+        if (!identical(out$gpu_devices, state$devices))
+            stop("CUDA t-SNE device order changed.", call. = FALSE)
+        out$gpu_identity <- resident_cuda_identity(state$devices,
+            out$gpu_identity)
         return(out)
     }
-    optimizer <- if (is_float32_matrix(state$distances)) {
-        knn_tsne_opentsne_cuda_float_cpp
-    } else {
-        knn_tsne_opentsne_cuda_cpp
-    }
-    optimizer(
+    run_cuda_single_tsne(controls$neighbor_corrections,
         state$indices, state$distances, args$Y_init, args$init,
         args$n_components, args$perplexity, state$early_iter,
         state$normal_iter, ex$early, ex$normal, lr$value, lr$auto,
         args$momentum, args$final_momentum, controls$min_gain,
         controls$max_step_norm, state$gradient_method,
-        as.integer(state$seed), controls$record_costs
+        as.integer(state$seed), controls$record_costs,
+        as.integer(state$n_threads)
     )
+}
+
+run_cuda_single_tsne <- function(patch, indices, distances, ...) {
+    if (!is_float32_matrix(distances)) {
+        if (!is.null(patch)) stop("Expected float32 t-SNE distances.")
+        return(knn_tsne_opentsne_cuda_cpp(indices, distances, ...))
+    }
+    out <- knn_tsne_opentsne_cuda_float_cpp(indices, distances, ...,
+        neighbor_corrections = patch)
+    check_tsne_correction_count(out, patch)
+    out
+}
+
+check_tsne_correction_count <- function(out, patch) {
+    rows <- length(patch$rows)
+    if (rows && !isTRUE(out$repair_upload_rows == rows))
+        stop("CUDA t-SNE did not apply all corrected rows.", call. = FALSE)
+    invisible(NULL)
 }
 
 run_opentsne_cpu_optimizer <- function(state, controls, auto_params) {
@@ -369,10 +388,12 @@ opentsne_result_runtime <- function(
         output_precision = if (return_float32) "float32" else "double",
         probabilities = out$probabilities %||% "symmetric_sparse_knn_cpu",
         attraction_storage = out$attraction_storage %||% NA_character_,
+        attraction_order = out$attraction_order %||% NA_character_,
         n_negatives = out$n_negatives %||% NA_integer_,
         n.cores = out$n_threads_requested %||% out$n_threads,
         n.cores_requested = out$n_threads_requested %||% out$n_threads,
         n.cores_effective = out$n_threads,
+        affinity_scan_threads = out$affinity_scan_threads %||% NA_integer_,
         affinity_elapsed_sec = out$affinity_elapsed_sec %||% NA_real_,
         optimization_elapsed_sec =
             out$optimization_elapsed_sec %||% NA_real_,
@@ -395,9 +416,12 @@ opentsne_result_runtime <- function(
 }
 
 opentsne_result_cuda_coordination <- function(out) {
-    if (is.null(out$gpu_devices)) return(list())
-    if (length(out$gpu_devices) == 1L)
-        return(list(gpu_devices = out$gpu_devices))
+    if (length(out$gpu_devices) < 2L) {
+        fields <- c("gpu_devices", "repair_upload_rows")
+        fields <- fields[!vapply(out[fields], is.null, logical(1L))]
+        if (!length(fields)) return(list())
+        return(out[fields])
+    }
     info <- list(gpu_devices = out$gpu_devices,
         gpu_identity = out$gpu_identity,
         per_device_attraction_edges = out$per_device_attraction_edges,
@@ -405,12 +429,36 @@ opentsne_result_cuda_coordination <- function(out) {
         per_device_repulsion_rows = out$per_device_repulsion_rows,
         affinity_upload_mode = out$affinity_upload_mode %||% NA_character_,
         cuda_stage_seconds = out$cuda_stage_seconds,
+        repair_upload_rows = out$repair_upload_rows,
         graph_cache = if (!is.null(out$graph_cache_mode))
             out[c("graph_cache_mode", "graph_cache_bytes")] else NULL,
         input_storage = "resident_knn",
         layout_storage = "resident")
+    for (field in c("pca_stage_seconds", "pca_distribution",
+            "pca_device_rows", "initial_layout_upload"))
+        if (!is.null(out[[field]])) info[[field]] <- out[[field]]
     if (!identical(out$repulsion_distribution, "owner_interpolation"))
         return(info)
+    if (!is.null(out$order_setup)) info$order_setup <- out$order_setup
+    if (!is.null(out$layout_exchange)) {
+        info <- c(info, out[c("layout_exchange", "layout_canonical_rows")])
+        info$layout_transport <- out$layout_transport
+    }
+    if (!is.null(out$per_device_deposition_rows)) {
+        info <- c(info, out[c("per_device_deposition_rows",
+            "grid_reduce_input_bytes_per_device", "grid_lookahead_steps")])
+        info$mapped_normalization_steps <- out$mapped_normalization_steps
+        info$grid_async_reduction_steps <- out$grid_async_reduction_steps
+    }
+    if (!is.null(out$owner_row_sort_workspace)) {
+        info <- c(info, out[c("owner_row_sort_workspace",
+            "helper_row_sort_workspace")])
+    }
+    if (!is.null(out$fft_owner_attraction_rows)) {
+        info <- c(info, out[c("fft_owner_attraction_rows",
+            "attraction_helper_bytes", "gradient_return_bytes_per_iteration",
+            "gradient_return_stream")])
+    }
     c(info, out[c("per_device_incoming_edges", "schedule_bytes_per_device",
         "repulsion_distribution", "grid_broadcast_bytes_per_iteration")])
 }

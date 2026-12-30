@@ -32,6 +32,30 @@ test_that("CUDA PCA preprocesses numeric and float32 input on CUDA", {
     )
 })
 
+test_that("unscaled CUDA PCA matches exactly precentered float32 input", {
+    skip_if_not_installed("float")
+    skip_if_not(fastEmbedR:::embedding_cuda_available_cpp())
+    set.seed(946)
+    half <- matrix(sample(-127:127, 256L * 23L, replace = TRUE), 256L)
+    centered <- rbind(half, -half, 0)
+    means <- as.double(seq_len(ncol(centered)))
+    shifted <- sweep(centered, 2L, means, "+")
+    run <- function(x, center) fastEmbedR:::fastembedr_cuda_pca(
+        float::fl(x), ncomp = 2L, center = center, scale = FALSE,
+        seed = 946L, method = "rsvd")
+    fit <- run(shifted, TRUE)
+    ref <- run(centered, FALSE)
+    expect_identical(fit$backend, "cuda_native_rsvd")
+    expect_identical(fit$center, means)
+    expect_identical(ref$center, rep(0, ncol(centered)))
+    expect_identical(fit$scale, rep(1, ncol(centered)))
+    expect_identical(fit$scores, ref$scores)
+    expect_identical(fit$loadings, ref$loadings)
+    shifted[nrow(shifted), ncol(shifted)] <- Inf
+    for (center in c(TRUE, FALSE))
+        expect_error(run(shifted, center), "finite")
+})
+
 test_that("CUDA randomized PCA scores project onto the fitted loadings", {
     skip_if_not_installed("float")
     skip_if_not(isTRUE(fastEmbedR:::embedding_cuda_available_cpp()))
@@ -172,5 +196,48 @@ test_that("CUDA t-SNE honors the seed for host-supplied PCA data", {
             expect_gt(sum((a - b)^2), sum(a^2) / 10)
             expect_lt(sum((a - again)^2), sum(a^2) * 1e-6)
         }
+    }
+})
+
+test_that("CUDA PCA handles follow device switches on one thread", {
+    skip_if_not(fastEmbedR:::embedding_cuda_available_cpp())
+    skip_if_not(fastEmbedR:::massive_cuda_device_count_cpp() >= 2L)
+    old <- fastEmbedR:::massive_cuda_memory_cpp()$device
+    on.exit(fastEmbedR:::massive_cuda_select_cpp(old), add = TRUE)
+    set.seed(448)
+    x <- matrix(rnorm(257L * 36L), 257L)
+    for (device in c(0L, 1L, 0L)) {
+        fastEmbedR:::massive_cuda_select_cpp(device)
+        for (method in c("rsvd", "auto")) {
+            fit <- fastEmbedR:::fastembedr_cuda_pca(
+                x, ncomp = 2L, method = method, seed = 42L)
+            expect_match(fit$backend, "^cuda_")
+            projected <- scale(x, fit$center, FALSE) %*% fit$loadings
+            expect_lt(max(abs(fit$scores - projected)), 1e-4)
+            expect_equal(fastEmbedR:::massive_cuda_memory_cpp()$device,
+                device)
+        }
+    }
+})
+
+test_that("CUDA t-SNE reuses streams and FFT plans only on their GPU", {
+    skip_if_not(fastEmbedR:::embedding_cuda_available_cpp())
+    skip_if_not(fastEmbedR:::massive_cuda_device_count_cpp() >= 2L)
+    old <- fastEmbedR:::massive_cuda_memory_cpp()$device
+    on.exit(fastEmbedR:::massive_cuda_select_cpp(old), add = TRUE)
+    i <- 1:97
+    ids <- outer(i - 1L, 1:3, "+") %% length(i) + 1L
+    distances <- matrix(rep(1:3, each = length(i)), nrow = length(i))
+    start <- cbind(cos(i), sin(i))
+    for (device in c(0L, 1L, 0L)) {
+        fastEmbedR:::massive_cuda_select_cpp(device)
+        y <- fastEmbedR::tsne_knn(ids, distances, Y_init = start,
+            n_neighbors = 3L, perplexity = 3, backend = "cuda",
+            devices = device, early_exaggeration_iter = 0L,
+            n_iter = 1L, learning_rate = 1, auto_config = FALSE)
+        cfg <- attr(y, "fastEmbedR_config")
+        expect_identical(cfg$repulsion, "fft_grid_cuda_cufft")
+        expect_true(all(is.finite(y)))
+        expect_equal(fastEmbedR:::massive_cuda_memory_cpp()$device, device)
     }
 })

@@ -418,8 +418,7 @@ opentsne_pca_input_matrix <- function(x) {
 }
 
 normalize_opentsne_pca_scores <- function(scores, n_components) {
-    init <- scores[, seq_len(n_components), drop = FALSE]
-    if (is_float32_matrix(init)) {
+    if (is_float32_matrix(scores)) {
         if (!requireNamespace("float", quietly = TRUE)) {
             stop(
                 "The float package is required to normalize float32 ",
@@ -427,20 +426,11 @@ normalize_opentsne_pca_scores <- function(scores, n_components) {
                 call. = FALSE
             )
         }
-        init <- float::sweep(init, 2L, float::colMeans(init),
-            check.margin = FALSE
-        )
-        mean_squares <- float::dbl(float::colMeans(init * init))
-        variance <- mean_squares
-        if (nrow(init) > 1L) {
-            variance <- variance * nrow(init) / (nrow(init) - 1L)
-        }
-        init_scale <- sqrt(max(variance))
-        if (is.finite(init_scale) && init_scale > 0) {
-            init <- init * float::fl(1e-4 / init_scale)
-        }
-        return(init)
+        return(float::float32(tsne_scale_pca_cpp(
+            methods::slot(scores, "Data"), n_components
+        )))
     }
+    init <- scores[, seq_len(n_components), drop = FALSE]
     init <- as.matrix(init)
     init <- sweep(init, 2L, colMeans(init), check.margin = FALSE)
     init_scale <- max(apply(init, 2L, stats::sd))

@@ -242,3 +242,62 @@ test_that("matrix t-SNE selects the same non-self prefix as graph input", {
         expect_error(fastEmbedR:::normalize_supplied_knn(nn, n, 6L), "larger")
     }
 })
+
+test_that("supplied graph widths exclude a leading self column", {
+    skip_if_not_installed("float")
+    normal <- fastEmbedR:::normalize_supplied_knn
+    n <- 7L
+    rows <- seq_len(n)
+    ids <- cbind(rows, rows %% n + 1L, (rows + 1L) %% n + 1L)
+    d <- matrix(rep(c(0, 0.1, 0.2), each = n), n)
+    for (convert in list(identity, float::fl)) {
+        for (base in 0:1) {
+            nn <- list(indices = ids - base, distances = convert(d))
+            full <- normal(nn, n, keep_self = TRUE)
+            expect_identical(full$knn_with_self, nn)
+            expect_true(full$has_self)
+            expect_identical(full$n_neighbors, 2L)
+            expect_identical(full$indices, nn$indices[, 2:3])
+            expect_identical(full$distances, nn$distances[, 2:3])
+            one <- normal(nn, n, 1L)
+            expect_identical(one$indices, nn$indices[, 2L, drop = FALSE])
+            expect_null(one$knn_with_self)
+            expect_error(normal(nn, n, 3L), "larger")
+        }
+        nn <- list(indices = cbind(rows - 1L, c(1L, 2:6, 1L)),
+            distances = convert(d[, 1:2]))
+        expect_identical(normal(nn, n)$indices,
+            nn$indices[, 2L, drop = FALSE] + 1L)
+        nn <- list(indices = matrix(rows), distances = convert(matrix(0, n)))
+        expect_error(normal(nn, n), "non-self")
+    }
+})
+
+test_that("partial self IDs disable sparse repair in either ID base", {
+    skip_if_not_installed("float")
+    n <- 32769L
+    ids <- outer(0:(n - 1L), 1:8, function(i, j) (i + j) %% n)
+    check <- function(id, d, mixed) {
+        plan <- new.env(parent = emptyenv())
+        plan$materialize <- FALSE
+        nn <- list(indices = id, distances = float::fl(d))
+        graph <- normalize_supplied_knn(nn, n, n_threads = 4L, pending = plan)
+        expect_identical(plan$materialize, mixed)
+        expect_null(graph$partial_self)
+        expect_false(graph$has_self)
+        expect_identical(graph$indices, id)
+    }
+    for (base in 0:1) {
+        raw <- ids + base
+        d <- matrix(1, n, 8L)
+        check(raw, d, FALSE)
+        for (j in c(1L, 8L)) {
+            mixed <- raw
+            mixed[99L, j] <- 98L + base
+            check(mixed, d, TRUE)
+            zero <- d
+            zero[99L, j] <- 0
+            check(mixed, zero, TRUE)
+        }
+    }
+})
