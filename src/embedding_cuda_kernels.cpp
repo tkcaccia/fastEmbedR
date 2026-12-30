@@ -6363,6 +6363,7 @@ static int spectral_cuda_failure(const char* message) {
 // Keep the basis on the GPU. Stream complete CSR rows or reciprocal pairs.
 struct MassiveSpectralCudaContext {
   SpectralPairPlan pairs;
+  bool pair_prefix_ready = false;
   std::uint32_t* sources[2]{};
   std::uint64_t* arcs[2]{};
   std::uint64_t* records = nullptr;
@@ -6573,7 +6574,8 @@ extern "C" void* fastembedr_massive_spectral_cuda_create(
   }
   const auto edges = cached_edges + 2 * tile_edges;
   if (!edges) return nullptr;
-  if (pairs && (!pairs->batch || !pairs->words || !pairs->starts ||
+  if (pairs && (!pairs->batch || !pairs->starts ||
+      (!pairs->words && !pairs->refill) || pairs->cached > pairs->total ||
       (block != 8 && block != 9) || cached_rows || cached_edges ||
       tile_edges != static_cast<std::uint64_t>(pairs->batch))) {
     set_embedding_error("invalid spectral pair plan");

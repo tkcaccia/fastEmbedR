@@ -11307,6 +11307,15 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
   const auto seconds_since = [](Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
   };
+#ifdef FASTEMBEDR_HAS_CUDA
+  const auto pair_identity = [&] {
+    return std::array<std::string, 3>{graph_file_identity(offsets_path, true),
+      graph_file_identity(indices_path, true),
+      graph_file_identity(weights_path, true)};
+  };
+  const auto original = use_cuda && paired ? pair_identity() :
+    std::array<std::string, 3>{};
+#endif
   const auto degree_started = Clock::now();
   // Each additional reader keeps its own bounded offsets and edge tiles.
   const std::size_t encoded_index_bytes = [&]() {
@@ -11482,22 +11491,28 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
       (readers.size() - 1) * reader_bytes -
       8.0 * (tile_rows + 1.0);
     // Keep the complete CSR on the GPU whenever it fits. Otherwise
-    // consider direct replay of the immutable, host-resident pair file.
+    // replay each pair once from RAM or two bounded file transfer slots.
     const auto fixed = spectral_cuda_fixed(n, block);
     if constexpr (!Ordered && !resident && !Wide) {
       if (paired && stream_cuda && block >= 8 &&
           available < fixed + 8. * graph.edges()) {
         const double room = umap_pairs::Reader::cache_room(host, memory_limit);
         const double packed_bytes = 4. * graph.edges();
-        if (room > packed_bytes) {
+        const auto plan = [&](double bytes) {
           massive_umap_cuda_check(fastembedr_spectral_pair_plan(
             &replay, static_cast<int>(n), graph.edges() / 2,
-            available - fixed + 8. * n, room - packed_bytes));
-          if (replay.batch) {
-            graph.pair_reader()->retain_spectral_pairs(replay);
-            cpu_cache = packed_bytes;
-            estimated += packed_bytes;
-          }
+            available - fixed + 8. * n, bytes));
+        };
+        if (room > packed_bytes) plan(room - packed_bytes);
+        // As in the CSR stream, two transfer slots may use up to 16 MiB
+        // even if no optional host cache fits. Never spend that allowance
+        // on a cache, and never exceed the remaining stage budget.
+        if (!replay.batch)
+          plan(std::max(room, std::min(host, 16. * (1 << 20))));
+        if (replay.batch) {
+          cpu_cache = graph.pair_reader()->retain_spectral_pairs(
+            replay, std::max(room, 16. * replay.batch));
+          estimated += cpu_cache;
         }
       }
     }
@@ -11550,7 +11565,7 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
         estimated += graph.retain_tail(cached_edges, cache_budget);
       }
     } else if (paired || resident) {
-      // The pair constructor already uploaded its directory and prefix.
+      // The pair path manages its own directory and device prefix.
       if (!replay.batch) {
         spectral_ordered::upload_prefix(graph, cache.edges,
           [&](int field, std::uint64_t offset, std::uint64_t bytes,
@@ -11693,6 +11708,8 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
       }
       massive_umap_cuda_check(timing::measure(ledger, timing::Step::drain,
         [&] { return fastembedr_massive_spectral_cuda_end(cuda.get()); }));
+      if (replay.refill && pair_identity() != original)
+        Rcpp::stop("Reciprocal graph changed during spectral replay.");
       multiply_seconds += seconds_since(started);
       Rcpp::checkUserInterrupt();
       return;
@@ -11864,9 +11881,19 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
     if constexpr (!Ordered && !resident) {
       if (!streamed_edges) graph.pair_stats(result);
     }
-    // The degree scan and a single fill of the immutable pair buffer.
-    result["cpu_graph_passes"] = 2;
-    result["graph_access"] = "cuda_reciprocal_single_pass";
+    // The first product fills the device prefix. Subsequent products
+    // read only the uncached tail. Logical reads exclude the degree scan.
+    const auto file_bytes = replay.refill ?
+      4. * streamed_edges - cpu_cache : 0.;
+    result["cpu_graph_passes"] = file_bytes ? graph_passes : 2;
+    result["graph_access"] = replay.refill ? "cuda_reciprocal_stream" :
+      "cuda_reciprocal_single_pass";
+    result["pair_packed_bytes"] = cpu_cache;
+    result["cuda_pair_file_bytes_per_multiply"] = file_bytes;
+    result["cuda_pair_upload_bytes"] = 4. * graph.edges() +
+      (graph_passes - 2) * 4. * streamed_edges;
+    result["cuda_pair_file_bytes"] =
+      4. * graph.edges() + (graph_passes - 2) * file_bytes;
     result["cuda_pair_batch"] = replay.batch;
     result["cuda_pair_sort_bytes"] = static_cast<double>(replay.scratch);
     result["cuda_pair_bytes_per_multiply"] = 4. * streamed_edges;

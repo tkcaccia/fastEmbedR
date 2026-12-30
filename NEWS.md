@@ -1,5 +1,9 @@
 # fastEmbedR 0.2
 
+* File-backed CUDA UMAP can stream compressed graph blocks directly into
+  spectral initialization when the full graph exceeds the RAM budget.
+  It reuses separate GPU and RAM caches and reports bytes streamed.
+
 * Resident KNN readers now honor `index_base = 0L` when the first row
   never occurs as a neighbor. This prevents a shift in every neighbor ID
   in t-SNE, UMAP, graph construction and neighborhood evaluation.

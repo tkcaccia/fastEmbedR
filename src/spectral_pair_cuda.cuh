@@ -43,6 +43,8 @@ extern "C" int fastembedr_spectral_pair_plan(
 static int spectral_pair_init(MassiveSpectralCudaContext& ctx,
                               const SpectralPairPlan& p) {
   ctx.pairs = p;
+  // Stream the device prefix into its final location on the first product.
+  ctx.pair_prefix_ready = !p.refill;
   auto& w = ctx.workspace;
   const auto dir = p.cells + 1;
   ctx.offsets = w.alloc<std::uint64_t>(dir, "spectral pair directory");
@@ -59,9 +61,9 @@ static int spectral_pair_init(MassiveSpectralCudaContext& ctx,
     return 1;
   return check_cuda(cudaMemcpyAsync(ctx.offsets, p.starts, 8ull * dir,
       cudaMemcpyHostToDevice, ctx.compute), "spectral pair directory") ||
-    (p.cached && check_cuda(cudaMemcpyAsync(ctx.records, p.words,
-        8 * p.cached, cudaMemcpyHostToDevice, ctx.compute),
-        "spectral pair cache"));
+    (p.cached && ctx.pair_prefix_ready &&
+      check_cuda(cudaMemcpyAsync(ctx.records, p.words, 8 * p.cached,
+        cudaMemcpyHostToDevice, ctx.compute), "spectral pair cache"));
 }
 
 __device__ int spectral_pair_cell(const std::uint64_t* starts,
@@ -152,9 +154,10 @@ extern "C" int fastembedr_spectral_pair_step(void* raw, std::uint64_t pos) {
   if (!p.batch || pos != ctx.next_edge || pos >= p.total)
     return spectral_cuda_failure("invalid spectral pair frame");
   const int count = std::min<std::uint64_t>(p.batch, p.total - pos);
-  const bool upload = pos >= p.cached;
+  const bool tail = pos >= p.cached;
+  const bool upload = tail || !ctx.pair_prefix_ready;
   auto& tile = ctx.tiles[ctx.slot];
-  auto* input = ctx.records + (upload ? p.cached + ctx.slot * p.batch : pos);
+  auto* input = ctx.records + (tail ? p.cached + ctx.slot * p.batch : pos);
   if (upload) {
     // Host reuse waits only for DMA. Device reuse waits for expansion,
     // leaving the radix sort and accumulation overlapped with the upload.
@@ -162,7 +165,8 @@ extern "C" int fastembedr_spectral_pair_step(void* raw, std::uint64_t pos) {
           "spectral pair host reuse") ||
         check_cuda(cudaStreamWaitEvent(ctx.transfer, tile.done, 0),
           "spectral pair device reuse"))) return 1;
-    std::memcpy(tile.neighbors, p.words + pos, 8ull * count);
+    if (p.refill) p.refill(pos, count, tile.neighbors);
+    else std::memcpy(tile.neighbors, p.words + pos, 8ull * count);
     if (check_cuda(cudaMemcpyAsync(input, tile.neighbors, 8ull * count,
           cudaMemcpyHostToDevice, ctx.transfer), "spectral pair upload") ||
         check_cuda(cudaEventRecord(tile.copied, ctx.transfer),
@@ -198,7 +202,10 @@ extern "C" int fastembedr_spectral_pair_step(void* raw, std::uint64_t pos) {
     spectral_pair_sum<9><<<blocks, 256, 0, ctx.compute>>>(keys.Current(),
       arcs.Current(), size, ctx.inv_degree, ctx.input, ctx.output);
   ctx.next_edge += count;
-  if (ctx.next_edge == p.total) ctx.next_row = ctx.vertices;
+  if (ctx.next_edge == p.total) {
+    ctx.next_row = ctx.vertices;
+    ctx.pair_prefix_ready = true;
+  }
   return check_cuda(cudaGetLastError(), "spectral pair sum");
 }
 

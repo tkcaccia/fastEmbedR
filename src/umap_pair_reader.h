@@ -356,12 +356,41 @@ class Reader {
 #ifdef FASTEMBEDR_HAS_CUDA
   const std::vector<Count>& pair_offsets() const { return index->starts; }
 
-  // The complete, validated reciprocal file is immutable during replay.
-  void retain_spectral_pairs(SpectralPairPlan& plan) {
-    check(plan.total == arcs / 2 && !packed && !packed_end);
-    load_pairs(plan.total);
+  // Keep immutable records in file order. Under pressure each record
+  // lives on the GPU, in a host interval, or in the remaining file tail.
+  Count retain_spectral_pairs(SpectralPairPlan& plan, double room) {
+    check(plan.total == arcs / 2 && !packed && !packed_end && !staged);
+    const Count batch = plan.batch, begin = plan.cached;
+    check(batch && begin <= plan.total && room >= 16. * batch);
     plan.starts = index->starts.data();
-    plan.words = packed.get();
+    room -= 16. * batch;
+    if (room >= 8. * plan.total) {
+      load_pairs(plan.total);
+      plan.words = packed.get();
+      return 8 * plan.total;
+    }
+    // Round down to a frame boundary except for the final short frame.
+    const auto tail = plan.total - begin;
+    const Count hold = 8. * tail <= room ? tail :
+      static_cast<Count>(room / 8) / batch * batch;
+    if (hold) staged.reset(new Count[hold]);
+    for (Count i = 0; i < hold;) {
+      const auto take = std::min(batch, hold - i);
+      payload.read_into(8 * (begin + i), 8 * take, staged.get() + i);
+      i += take;
+      Rcpp::checkUserInterrupt();
+    }
+    plan.refill = [this, begin, end = begin + hold](
+        Count pos, Count count, void* dst) {
+      check(pos < arcs / 2 && count <= arcs / 2 - pos);
+      if (pos >= begin && pos < end) {
+        check(count <= end - pos);
+        std::memcpy(dst, staged.get() + (pos - begin), 8 * count);
+      } else {
+        payload.read_into(8 * pos, 8 * count, dst);
+      }
+    };
+    return 8 * hold;
   }
 
   // Size the cache from the triangle. Each pair represents two arcs.

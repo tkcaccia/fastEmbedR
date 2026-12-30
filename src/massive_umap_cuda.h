@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <functional>
 #include <chrono>
 #include <vector>
 
@@ -25,6 +26,9 @@ struct SpectralPairPlan {
   std::uint64_t cached = 0, total = 0;
   const std::uint64_t* starts = nullptr;
   const std::uint64_t* words = nullptr;
+  // A bounded reader fills an idle pinned slot directly from the file
+  // or from a non-overlapping host interval after the device prefix.
+  std::function<void(std::uint64_t, std::uint64_t, void*)> refill;
 };
 
 extern "C" int fastembedr_spectral_pair_plan(
