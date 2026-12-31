@@ -12,17 +12,21 @@ test_that("one reciprocal weight describes two directed fuzzy edges", {
     dir.create(root)
     on.exit(unlink(root, recursive = TRUE))
     prefix <- file.path(root, "pairs")
-    x <- umap_pair_fixture(file.path(root, "source"), 31L)
+    # Exercise the radix pass and both bytes of each endpoint.
+    n <- 1025L
+    x <- umap_pair_fixture(file.path(root, "source"), n)
     graph <- umap_pair_graph(x, prefix, "256MB", 2L)
     raw <- massive_umap_fuzzy_graph(x, file.path(root, "control"),
         sort_method = "bucketed", memory_limit = "256MB", n.cores = 1L)
     expect_equal(graph$n_edges, raw$n_edges)
-    expect_identical(readBin(graph$offsets_path, "raw", 256L),
-        readBin(raw$offsets_path, "raw", 256L))
+    expect_identical(readBin(graph$offsets_path, "raw", 8 * (n + 1)),
+        readBin(raw$offsets_path, "raw", 8 * (n + 1)))
     expect_equal(file.size(graph$indices_path), 4 * raw$n_edges)
     bytes <- matrix(readBin(graph$indices_path, "raw", 4 * raw$n_edges), 8)
-    a <- as.integer(bytes[1L, ]) + 1L
-    b <- as.integer(bytes[3L, ]) + 1L
+    endpoint <- function(i)
+        as.integer(bytes[i, ]) + 256L * as.integer(bytes[i + 1L, ]) + 1L
+    a <- endpoint(1L)
+    b <- endpoint(3L)
     w <- readBin(as.vector(bytes[5:8, ]), "numeric", length(a),
         size = 4L, endian = "little")
     idx <- order(c(a, b), c(b, a))

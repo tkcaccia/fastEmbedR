@@ -19,13 +19,14 @@ umap_pair_graph <- function(x, prefix, memory_limit, workers) {
     if (any(full_backed_artifact_exists(occupied))) stop(
         "Compressed UMAP graph output already exists.", call. = FALSE)
     budget <- massive_auto_memory_limit(memory_limit)
-    disk <- umap_pair_disk(x$n_vertices, x$k, budget)
+    workers <- resolve_n_cores(workers)
+    disk <- umap_pair_disk(x$n_vertices, x$k, budget, workers)
     if (disk > 0.9 * massive_disk_available_cpp(prefix)) stop(
         "Insufficient free disk for UMAP pairs and working files.",
         call. = FALSE)
     edges <- massive_umap_pair_build_cpp(x$indices_path, x$values_path,
         x$n_vertices, x$k, prefix, budget,
-        resolve_n_cores(workers), x$neighbor_corrections)
+        workers, x$neighbor_corrections)
     if (!identical(before, umap_pair_input(x))) stop(
         "KNN input changed during graph construction.", call. = FALSE)
     id <- massive_checkpoint_input_files_identity(files)
@@ -192,11 +193,12 @@ umap_pair_matrix_stage <- function(x, paths, workers, memory, keep, state,
 # Two 65,536-row blocks can contribute at most 2 * 65,536 * k records.
 # A record takes eight bytes. Allow one packet header per target block
 # per input chunk, and a second payload during bucket retirement.
-umap_pair_disk <- function(n, k, budget) {
+umap_pair_disk <- function(n, k, budget, workers) {
     tiles <- ceiling(n / 65536)
     groups <- tiles * (tiles + 1) / 2
     metadata <- 8 * (groups + 1)
-    fixed <- 8 * (n + 1) + 16 * (ceiling(groups / 128) + tiles + 2) +
+    stripe <- min(groups, max(workers, ceiling(groups / 128)))
+    fixed <- 8 * (n + 1) + 16 * (stripe + tiles + 2) +
         16 * 1024^2
     spare <- budget - fixed - metadata
     chunk <- min(n, 65536, floor(spare / (64 * k)))

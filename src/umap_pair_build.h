@@ -156,10 +156,36 @@ inline Bits unite(Bits first, Bits second) {
   return first;
 }
 
+// Only the endpoint key participates in the sort. Stable scatter keeps
+// the two memberships of a reciprocal pair in input order. A tile has
+// no more than two records per key, and fuzzy union is symmetric.
+inline void sort_keys(Size* words, Size count, Size* scratch) {
+  if (!scratch || count < 1024) {
+    std::sort(words, words + count);
+    return;
+  }
+  for (int shift = 32; shift < 64; shift += 8) {
+    Size bins[256] = {};
+    for (Size i = 0; i < count; ++i)
+      ++bins[(words[i] >> shift) & 255];
+    Size sum = 0;
+    for (auto& slot : bins) {
+      const auto n = slot;
+      slot = sum;
+      sum += n;
+    }
+    for (Size i = 0; i < count; ++i)
+      scratch[bins[(words[i] >> shift) & 255]++] = words[i];
+    std::swap(words, scratch);
+  }
+}
+
 // Each sorted key occurs once or twice. The two orientations use precisely
 // the ordinary fuzzy union, without quantizing the resulting weight.
-inline Size collapse(std::vector<Size>& words, Size begin, Size end) {
-  std::sort(words.begin() + begin, words.begin() + end);
+inline Size collapse(std::vector<Size>& words, Size begin, Size end,
+                     Size* scratch) {
+  if (begin == end) return 0;
+  sort_keys(words.data() + begin, end - begin, scratch);
   Size dest = begin;
   for (Size j = begin; j < end;) {
     const Size item = words[j++], key = item >> 32;
@@ -203,9 +229,13 @@ inline Size assemble(const Staging& stage, Size n, Size tiles, Size stripe,
     gather(path, first, last, starts, words);
     if (last == end && !fs::remove(path))
       Rcpp::stop("Failed to retire UMAP pair bucket.");
+    std::unique_ptr<Size[]> scratch;
+    if (words.size() >= 1024 && words.size() <= capacity / 2)
+      scratch.reset(new Size[words.size()]);
     parallel_rows(last - first, workers, [&](Size from, Size to, int) {
       for (Size i = from; i < to; ++i)
-        counts[first + i] = collapse(words, starts[i], starts[i + 1]);
+        counts[first + i] = collapse(words, starts[i], starts[i + 1],
+          scratch ? scratch.get() + starts[i] : nullptr);
     });
     for (Size g = first; g < last; ++g) {
       while (g >= groups - triangle(tiles - low - 1)) ++low;
@@ -244,7 +274,8 @@ std::uint64_t build(Knn& graph, const std::string& prefix,
       checked_product(n, k) > (Size(1) << 52) - 1)
     Rcpp::stop("Invalid UMAP pair dimensions.");
   const Size tiles = 1 + (n - 1) / span, groups = triangle(tiles);
-  const Size stripe = 1 + (groups - 1) / 128;
+  const Size stripe = std::min(groups, std::max<Size>(
+    workers, 1 + (groups - 1) / 128));
   const Size metadata = checked_product(8, groups + 1);
   const Size fixed = checked_product(8, n + 1) + 16 * (stripe + tiles + 2) +
     (16ull << 20);
