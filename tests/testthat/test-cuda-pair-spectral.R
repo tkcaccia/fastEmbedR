@@ -16,11 +16,11 @@ test_that("single-pass CUDA pair products preserve ordered CSR sums", {
         size = 4L, endian = "little")
     x <- massive_knn_graph(prefix, n, k)
     g <- umap_pair_graph(x, file.path(root, "pair"), "1GB", 2L)
-    fit <- function(d, limit, ram = 8 * 1024^3) {
+    fit <- function(d, limit, ram = 8 * 1024^3, workers = 2L) {
         massive_spectral_init_stream_cpp(
             g$offsets_path, g$indices_path, g$weights_path, n,
             tempfile(tmpdir = root), d, 3L, 101L, 8192L, ram,
-            use_cuda = TRUE, stream_cuda = TRUE, cpu_workers = 2L,
+            use_cuda = TRUE, stream_cuda = TRUE, cpu_workers = workers,
             reciprocal = TRUE, device_memory_limit = limit)
     }
     for (d in 2:3) {
@@ -29,6 +29,19 @@ test_that("single-pass CUDA pair products preserve ordered CSR sums", {
         bounded <- fit(d, 48 * 1024^2)
         expect_identical(bounded$graph_access, "cuda_reciprocal_single_pass")
         expect_equal(bounded$cpu_graph_passes, 2L)
+        expect_identical(bounded$cuda_pair_degree_scan,
+            "direct_weighted_tiles")
+        expect_equal(bounded$cuda_pair_sort_key_bytes, 8)
+        expect_true(bounded$cuda_pair_preloaded)
+        expect_true(bounded$cuda_basis_preload_overlap)
+        one <- fit(d, 48 * 1024^2, workers = 1L)
+        expect_false(one$cuda_basis_preload_overlap)
+        expect_equal(bounded$cuda_pair_batch, one$cuda_pair_batch)
+        expect_gt(bounded$memory_bytes_estimate, one$memory_bytes_estimate)
+        expect_equal(unname(tools::md5sum(one$output)),
+            unname(tools::md5sum(bounded$output)))
+        expect_equal(bounded$cuda_pair_degree_requested_bytes, 0)
+        expect_equal(bounded$cuda_pair_total_requested_bytes, 4 * g$n_edges)
         expect_lt(bounded$cuda_pair_batch, g$n_edges / 2)
         expect_equal(bounded$cuda_cached_edges +
             bounded$cuda_streamed_edges_per_multiply, g$n_edges)
@@ -39,6 +52,12 @@ test_that("single-pass CUDA pair products preserve ordered CSR sums", {
         streamed <- fit(d, 48 * 1024^2, 128 * 1024^2)
         expect_identical(streamed$graph_access, "cuda_reciprocal_stream")
         expect_equal(streamed$cpu_graph_passes, 5L)
+        expect_false(streamed$cuda_pair_preloaded)
+        expect_false(streamed$cuda_basis_preload_overlap)
+        expect_gt(streamed$cuda_pair_degree_requested_bytes, 0)
+        expect_equal(streamed$cuda_pair_total_requested_bytes,
+            streamed$cuda_pair_degree_requested_bytes +
+                streamed$cuda_pair_file_bytes)
         expect_equal(streamed$cpu_graph_cache_bytes, 0)
         expect_equal(streamed$cuda_streaming_slots, 2L)
         expect_lte(streamed$cuda_workspace_estimate_bytes, 24 * 1024^2)

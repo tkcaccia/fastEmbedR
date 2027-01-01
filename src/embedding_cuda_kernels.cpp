@@ -6364,7 +6364,6 @@ static int spectral_cuda_failure(const char* message) {
 struct MassiveSpectralCudaContext {
   SpectralPairPlan pairs;
   bool pair_prefix_ready = false;
-  std::uint32_t* sources[2]{};
   std::uint64_t* arcs[2]{};
   std::uint64_t* records = nullptr;
   char* sort = nullptr;
@@ -6562,13 +6561,13 @@ static int spectral_cuda_copy_to(MassiveSpectralCudaContext& ctx,
 
 extern "C" void* fastembedr_massive_spectral_cuda_create(
     int vertices, int block, int cached_rows, std::uint64_t cached_edges,
-    std::uint64_t tile_edges, const double* inv_degree, double inv_sqrt_volume,
-    unsigned int seed, const SpectralPairPlan* pairs) {
+    std::uint64_t tile_edges, unsigned int seed,
+    const SpectralPairPlan* pairs) {
   embedding_last_error.clear();
   if (vertices < 2 || block < 2 || block > 9 || cached_rows < 0 ||
       cached_rows > vertices || (cached_rows < vertices && tile_edges == 0) ||
       cached_edges > SIZE_MAX / 8 || tile_edges > SIZE_MAX / 16 ||
-      cached_edges + 2 * tile_edges > SIZE_MAX / 16 || inv_degree == nullptr) {
+      cached_edges + 2 * tile_edges > SIZE_MAX / 16) {
     set_embedding_error("invalid file-backed CUDA spectral dimensions");
     return nullptr;
   }
@@ -6640,14 +6639,28 @@ extern "C" void* fastembedr_massive_spectral_cuda_create(
     }
   }
   ctx->staging.resize(std::min(values, kSpectralTransferValues));
-  if (spectral_cuda_copy_to(*ctx, ctx->inv_degree, inv_degree, rows))
-    return nullptr;
+  return ctx.release();
+}
+
+extern "C" int fastembedr_spectral_cuda_degrees(
+    void* raw, const double* inv_degree, double inv_sqrt_volume) {
+  if (!raw || !inv_degree)
+    return spectral_cuda_failure("missing CUDA spectral degrees");
+  auto* ctx = static_cast<MassiveSpectralCudaContext*>(raw);
+  const auto vertices = ctx->vertices;
+  const auto& p = ctx->pairs;
+  // Only now has the optional pair preload joined. No GPU or CPU
+  // consumer may dereference p.words while the reader fills the cache.
+  if (p.cached && ctx->pair_prefix_ready &&
+      check_cuda(cudaMemcpyAsync(ctx->records, p.words, 8 * p.cached,
+        cudaMemcpyHostToDevice, ctx->compute), "spectral pair cache"))
+    return 1;
+  if (spectral_cuda_copy_to(*ctx, ctx->inv_degree, inv_degree, vertices))
+    return 1;
   spectral_cuda_trivial<<<(vertices - 1) / 256 + 1, 256, 0, ctx->compute>>>(
     ctx->trivial, ctx->inv_degree, vertices,
     static_cast<float>(inv_sqrt_volume));
-  if (check_cuda(cudaGetLastError(), "CUDA spectral trivial vector"))
-    return nullptr;
-  return ctx.release();
+  return check_cuda(cudaGetLastError(), "CUDA spectral trivial vector");
 }
 
 extern "C" int fastembedr_massive_spectral_cuda_upload(

@@ -39,8 +39,9 @@ extern "C" int fastembedr_spectral_pair_step(void* context,
 extern "C" void fastembedr_massive_spectral_cuda_destroy(void* context);
 extern "C" void* fastembedr_massive_spectral_cuda_create(
     int vertices, int block, int cached_rows, std::uint64_t cached_edges,
-    std::uint64_t tile_edges, const double* inv_degree, double inv_sqrt_volume,
-    unsigned int seed, const SpectralPairPlan* pairs);
+    std::uint64_t tile_edges, unsigned int seed, const SpectralPairPlan* pairs);
+extern "C" int fastembedr_spectral_cuda_degrees(
+    void* raw, const double* inv_degree, double inv_sqrt_volume);
 extern "C" int fastembedr_massive_spectral_cuda_upload(
     void* context, int field, std::size_t offset, std::size_t bytes,
     const void* values);

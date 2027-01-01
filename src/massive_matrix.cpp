@@ -1045,14 +1045,12 @@ class GraphFile {
     return buffer_.data();
   }
 
-#ifdef FASTEMBEDR_HAS_CUDA
   void read_into(std::uint64_t offset, std::uint64_t bytes, void* target) {
     check_range(offset, bytes);
     if (!bytes) return;
     if (mapped_) std::memcpy(target, mapped_ + offset, bytes);
     else read_stream(offset, bytes, target);
   }
-#endif
 
  private:
   void check_range(std::uint64_t offset, std::uint64_t bytes) const {
@@ -10651,18 +10649,12 @@ std::uint64_t spectral_stream_scan(Graph& graph, int chunk_rows,
   return max_degree;
 }
 
-template <typename Graph, typename Function>
-std::uint64_t spectral_scan_rows(const std::vector<Graph*>& readers,
-    int chunk_rows, Function consume) {
-  const auto vertices = readers[0]->vertices();
-  const auto workers = readers.size();
-  if (workers == 1) {
-    return spectral_stream_scan(
-      *readers[0], chunk_rows, consume, 1, vertices + 1);
-  }
+template <typename Scan>
+std::uint64_t spectral_partitions(std::uint64_t count, std::size_t workers,
+                                  Scan scan) {
+  if (workers == 1) return scan(0, 0, count, nullptr);
   const auto boundary = [&](std::size_t rank) {
-    return 1 + vertices / workers * rank +
-      vertices % workers * rank / workers;
+    return count / workers * rank + count % workers * rank / workers;
   };
   std::atomic<bool> stop{false};
   std::vector<std::future<std::uint64_t>> tasks;
@@ -10674,8 +10666,7 @@ std::uint64_t spectral_scan_rows(const std::vector<Graph*>& readers,
         try {
           const auto first = boundary(rank);
           const auto last = boundary(rank + 1);
-          return spectral_stream_scan(*readers[rank], chunk_rows, consume,
-                                      first, last, &stop);
+          return scan(rank, first, last, &stop);
         } catch (...) {
           stop.store(true);
           throw;
@@ -10694,6 +10685,16 @@ std::uint64_t spectral_scan_rows(const std::vector<Graph*>& readers,
     throw;
   }
   return max_degree;
+}
+
+template <typename Graph, typename Function>
+std::uint64_t spectral_scan_rows(const std::vector<Graph*>& readers,
+    int chunk_rows, Function consume) {
+  return spectral_partitions(readers[0]->vertices(), readers.size(),
+    [&](auto rank, auto first, auto last, const std::atomic<bool>* stop) {
+      return spectral_stream_scan(*readers[rank], chunk_rows, consume,
+                                  first + 1, last + 1, stop);
+    });
 }
 
 #ifdef FASTEMBEDR_HAS_CUDA
@@ -11324,7 +11325,7 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
   }();
   const double reader_bytes = (static_cast<double>(chunk_rows) + 1) * 8 +
     65536.0 * (encoded_index_bytes + sizeof(float)) + 128 * 1024 +
-    (paired ? source_bytes : 0.);
+    (paired ? source_bytes - umap_pairs::directory_bytes(n) : 0.);
   const auto rows_per_scan = (n - 1) / chunk_rows + 1;
   const int workers = use_metal && !paired ? 1 :
     static_cast<int>(std::min({static_cast<double>(cpu_workers),
@@ -11353,11 +11354,108 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
     }
   }
   std::vector<double> inv_degree(n, 0.0);
-  const auto max_degree = spectral_scan_rows(readers, chunk_rows,
-    [&](std::uint64_t source, std::uint64_t, double weight,
-        std::uint64_t) {
-      inv_degree[source - 1] += weight;
-    });
+  std::mt19937 rng(static_cast<std::uint32_t>(seed));
+  std::normal_distribution<double> normal(0.0, 1.0);
+  std::vector<double> basis_buffer(use_cuda ? basis_tile : 0);
+  double preload_seconds = 0, scan_transfer_bytes = 0;
+#ifdef FASTEMBEDR_HAS_CUDA
+  std::unique_ptr<void, decltype(&fastembedr_massive_spectral_cuda_destroy)>
+    cuda(nullptr, fastembedr_massive_spectral_cuda_destroy);
+  SpectralPairPlan replay;
+  bool overlapped = false;
+  const auto seed_basis = [&] {
+    for (std::uint64_t first = 0; first < values;) {
+      const auto count = std::min<std::uint64_t>(basis_buffer.size(),
+        values - first);
+      for (std::uint64_t i = 0; i < count; ++i) basis_buffer[i] = normal(rng);
+      massive_umap_cuda_check(fastembedr_massive_spectral_cuda_basis(
+        cuda.get(), first, count, basis_buffer.data(), true));
+      first += count;
+      Rcpp::checkUserInterrupt();
+    }
+  };
+  const int tile_rows = std::max(chunk_rows, 65536);
+  const auto fixed = spectral_cuda_fixed(n, block);
+  constexpr double context_bytes = 256.0 * 1024 * 1024;
+  const auto context_reserve = std::min(context_bytes, device_limit / 2);
+  const auto available = !use_cuda ? 0. :
+    std::min(device_limit - context_reserve,
+      Rcpp::as<double>(massive_cuda_memory_cpp()["free_bytes"]) -
+      context_bytes);
+  const auto host_room = [&]() {
+    return memory_limit - estimated - (readers.size() - 1) * reader_bytes -
+      8.0 * (tile_rows + 1.0);
+  };
+  // Keep the original GPU-resident CSR when it fits. Otherwise reserve
+  // every live reader and both transfer slots before preloading pairs.
+  // If a full cache needs the scan workers' space, plan again after they
+  // have been released. Partial caches always scan in file order.
+  const auto cache_pairs = [&](bool before_scan) {
+    if constexpr (!Ordered && !resident && !Wide) {
+      if (!paired || !stream_cuda || block < 8 ||
+          available >= fixed + 8. * graph.edges()) return;
+      const auto host = host_room();
+      const double room = umap_pairs::Reader::cache_room(host, memory_limit);
+      const double packed_bytes = 4. * graph.edges();
+      const auto plan = [&](double bytes) {
+        massive_umap_cuda_check(fastembedr_spectral_pair_plan(
+          &replay, static_cast<int>(n), graph.edges() / 2,
+          available - fixed + 8. * n, bytes));
+      };
+      if (room > packed_bytes) plan(room - packed_bytes);
+      // Up to 16 MiB for transfer slots, never for an optional cache.
+      if (!before_scan && !replay.batch)
+        plan(std::max(room, std::min(host, 16. * (1 << 20))));
+      if (!replay.batch) return;
+      auto* owner = graph.pair_reader();
+      std::function<void(const std::uint64_t*)> prepare;
+      if (before_scan && !has_checkpoint && workers > 1) {
+        prepare = [&](const std::uint64_t* words) {
+          replay.words = words;
+          cuda.reset(fastembedr_massive_spectral_cuda_create(
+            static_cast<int>(n), block, 0, 0, replay.batch,
+            static_cast<unsigned int>(seed), &replay));
+          massive_umap_cuda_check(cuda ? 0 : 1);
+          seed_basis();
+          // Both pinned slots are live while the degree workers run.
+          scan_transfer_bytes = 16. * replay.batch;
+          overlapped = true;
+        };
+      }
+      cpu_cache = owner->retain_spectral_pairs(
+        replay, std::max(room, 16. * replay.batch), prepare);
+      estimated += cpu_cache;
+      for (std::size_t i = 1; i < readers.size(); ++i)
+        readers[i]->pair_reader()->share_spectral_pairs(*owner);
+    }
+  };
+  double degree_requests = 0;
+  if (use_cuda && paired) {
+    const auto start = Clock::now();
+    cache_pairs(true);
+    if (replay.batch) preload_seconds = seconds_since(start);
+  }
+  const bool preloaded = replay.batch != 0;
+#endif
+  const auto max_degree = [&] {
+#ifdef FASTEMBEDR_HAS_CUDA
+    if constexpr (!Ordered && !resident && !Wide) {
+      if (use_cuda && paired) {
+        const auto tiles = 1 + (n - 1) / umap_pairs::width;
+        return spectral_partitions(tiles, readers.size(),
+          [&](auto rank, auto first, auto last, const std::atomic<bool>* stop) {
+            return readers[rank]->pair_reader()->spectral_degrees(
+              first, last, inv_degree.data(), stop);
+          });
+      }
+    }
+#endif
+    return spectral_scan_rows(readers, chunk_rows,
+      [&](std::uint64_t source, std::uint64_t, double weight,
+          std::uint64_t) {
+        inv_degree[source - 1] += weight;
+      });
+  }();
   const double volume = std::accumulate(inv_degree.begin(),
                                         inv_degree.end(), 0.0);
   if (!std::isfinite(volume) || volume <= 0.0) {
@@ -11366,7 +11464,8 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
   for (double& degree : inv_degree) {
     degree = degree > 0.0 ? 1.0 / std::sqrt(degree) : 0.0;
   }
-  const double scan_peak = estimated + (workers - 1) * reader_bytes;
+  const double scan_peak = estimated + scan_transfer_bytes +
+    (workers - 1) * reader_bytes;
   if (paired && use_metal) {
     // A full shared decode takes priority over extra workers. For a
     // streaming window keep only the primary reader after the degree scan.
@@ -11379,17 +11478,20 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
     readers.resize(1 + extra);
   }
   if (paired && use_cuda) {
+#ifdef FASTEMBEDR_HAS_CUDA
+    if constexpr (!Ordered && !resident && !Wide) {
+      for (auto* reader : readers)
+        degree_requests += reader->pair_reader()->payload_requested();
+    }
+#endif
     additional.clear();
     readers.resize(1);
   }
-  const double degree_seconds = seconds_since(degree_started);
-  std::mt19937 rng(static_cast<std::uint32_t>(seed));
-  std::normal_distribution<double> normal(0.0, 1.0);
+  const double degree_seconds = seconds_since(degree_started) - preload_seconds;
   // Metal reads q into its shared input before returning a product.
   // Overwrite q after synchronization and borrow the final float product
   // directly for the Ritz matrix. Only the CPU needs a second double basis.
   std::vector<double> q(use_cuda ? 0 : values), z(use_metal ? 0 : q.size());
-  std::vector<double> basis_buffer(use_cuda ? basis_tile : 0);
   for (double& value : q) value = normal(rng);
   int resumed = 0;
   double checkpoint_seconds = 0.0;
@@ -11470,52 +11572,14 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
   std::uint64_t cached_edges = 0, streamed_edges = 0;
 #ifdef FASTEMBEDR_HAS_CUDA
   SpectralCudaCache cache{n, graph.edges(), 0};
-  SpectralPairPlan replay;
 #ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
   fer_a2_cuda::FeedTiming packed_stats;
 #endif
   std::unique_ptr<GraphFile> tail_ids, tail_weights;
-  const int tile_rows = std::max(chunk_rows, 65536);
-  std::unique_ptr<void, decltype(&fastembedr_massive_spectral_cuda_destroy)>
-    cuda(nullptr, fastembedr_massive_spectral_cuda_destroy);
   if (use_cuda) {
     const auto started = Clock::now();
-    const auto free = Rcpp::as<double>(
-      massive_cuda_memory_cpp()["free_bytes"]);
-    // The working arrays share the caller's cap with the CUDA runtime.
-    constexpr double context_bytes = 256.0 * 1024 * 1024;
-    const auto context_reserve = std::min(context_bytes, device_limit / 2);
-    const auto available = std::min(device_limit - context_reserve,
-      free - context_bytes);
-    const auto host = memory_limit - estimated -
-      (readers.size() - 1) * reader_bytes -
-      8.0 * (tile_rows + 1.0);
-    // Keep the complete CSR on the GPU whenever it fits. Otherwise
-    // replay each pair once from RAM or two bounded file transfer slots.
-    const auto fixed = spectral_cuda_fixed(n, block);
-    if constexpr (!Ordered && !resident && !Wide) {
-      if (paired && stream_cuda && block >= 8 &&
-          available < fixed + 8. * graph.edges()) {
-        const double room = umap_pairs::Reader::cache_room(host, memory_limit);
-        const double packed_bytes = 4. * graph.edges();
-        const auto plan = [&](double bytes) {
-          massive_umap_cuda_check(fastembedr_spectral_pair_plan(
-            &replay, static_cast<int>(n), graph.edges() / 2,
-            available - fixed + 8. * n, bytes));
-        };
-        if (room > packed_bytes) plan(room - packed_bytes);
-        // As in the CSR stream, two transfer slots may use up to 16 MiB
-        // even if no optional host cache fits. Never spend that allowance
-        // on a cache, and never exceed the remaining stage budget.
-        if (!replay.batch)
-          plan(std::max(room, std::min(host, 16. * (1 << 20))));
-        if (replay.batch) {
-          cpu_cache = graph.pair_reader()->retain_spectral_pairs(
-            replay, std::max(room, 16. * replay.batch));
-          estimated += cpu_cache;
-        }
-      }
-    }
+    if (!replay.batch) cache_pairs(false);
+    const auto host = host_room();
     if constexpr (!Wide) {
       if (replay.batch)
         cache = {0, 0, static_cast<std::uint64_t>(replay.batch)};
@@ -11540,11 +11604,17 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
     cuda_device_bytes = replay.batch ? fixed - 8. * n + replay.bytes :
       fixed + (Ordered && cache.tile ? spectral_packed_device_bytes : 0.0) +
       8.0 * (cache.edges + 2 * cache.tile);
-    cuda.reset(fastembedr_massive_spectral_cuda_create(
-      static_cast<int>(n), block, static_cast<int>(cache.rows),
-      cache.edges, cache.tile, inv_degree.data(), inv_sqrt_volume,
-      static_cast<unsigned int>(seed), replay.batch ? &replay : nullptr));
-    massive_umap_cuda_check(cuda ? 0 : 1);
+    if (paired && pair_identity() != original)
+      Rcpp::stop("Reciprocal graph changed during spectral preparation.");
+    if (!overlapped) {
+      cuda.reset(fastembedr_massive_spectral_cuda_create(
+        static_cast<int>(n), block, static_cast<int>(cache.rows),
+        cache.edges, cache.tile, static_cast<unsigned int>(seed),
+        replay.batch ? &replay : nullptr));
+      massive_umap_cuda_check(cuda ? 0 : 1);
+    }
+    massive_umap_cuda_check(fastembedr_spectral_cuda_degrees(
+      cuda.get(), inv_degree.data(), inv_sqrt_volume));
     if constexpr (Ordered) {
 #ifdef FASTEMBEDR_HAS_ORDERED_SPECTRAL
       if (cache.tile)
@@ -11609,15 +11679,7 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
         std::filesystem::remove(output + ".part");
       }
     } else {
-      for (std::uint64_t first = 0; first < values;) {
-        const auto count = std::min<std::uint64_t>(basis_buffer.size(),
-          values - first);
-        for (std::uint64_t i = 0; i < count; ++i) basis_buffer[i] = normal(rng);
-        massive_umap_cuda_check(fastembedr_massive_spectral_cuda_basis(
-          cuda.get(), first, count, basis_buffer.data(), true));
-        first += count;
-        Rcpp::checkUserInterrupt();
-      }
+      if (!overlapped) seed_basis();
       const auto normalize = Clock::now();
       massive_umap_cuda_check(fastembedr_massive_spectral_cuda_orthogonalize(
         cuda.get(), false));
@@ -11634,7 +11696,8 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
         cpu_cache = held - graph.pair_decode_workspace();
       }
     }
-    cuda_prepare_seconds = seconds_since(started);
+    cuda_prepare_seconds = seconds_since(started) + preload_seconds -
+      project_seconds;
   }
 #else
   (void)max_degree;
@@ -11894,9 +11957,20 @@ List massive_spectral_stream(Graph& graph, std::bool_constant<Wide>,
       (graph_passes - 2) * 4. * streamed_edges;
     result["cuda_pair_file_bytes"] =
       4. * graph.edges() + (graph_passes - 2) * file_bytes;
+    result["cuda_pair_sort_key_bytes"] = 8;
     result["cuda_pair_batch"] = replay.batch;
     result["cuda_pair_sort_bytes"] = static_cast<double>(replay.scratch);
     result["cuda_pair_bytes_per_multiply"] = 4. * streamed_edges;
+    // The two host passes are cache population and degree calculation.
+    // A preloaded degree scan reads RAM only. Stream byte requests are
+    // distinct from physical SSD reads, which the runner measures.
+    result["cuda_pair_degree_scan"] = "direct_weighted_tiles";
+    result["cuda_pair_preloaded"] = preloaded;
+    result["cuda_basis_preload_overlap"] = overlapped;
+    result["cuda_pair_degree_requested_bytes"] = degree_requests;
+    result["cuda_pair_total_requested_bytes"] = degree_requests +
+      4. * graph.edges() + (graph_passes - 2) * file_bytes;
+    result["cuda_pair_preload_seconds"] = preload_seconds;
     result["cuda_pair_directory_bytes"] = 8. * (replay.cells + 1);
   }
 #endif

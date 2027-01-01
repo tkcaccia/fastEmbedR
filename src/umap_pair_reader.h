@@ -94,7 +94,7 @@ class Reader {
   Count origin = 0, limit = 0, tail = 0, saved = 0, cache_stop = 0;
   std::unique_ptr<Word[], IntervalRelease> cache;
   std::shared_ptr<Count[]> packed;
-  Count packed_end = 0;
+  Count packed_end = 0, block_requests = 0;
 #ifdef FASTEMBEDR_HAS_CUDA
   std::vector<int> gpu_ends;
   std::unique_ptr<PositionedGraphFile> positioned;
@@ -119,13 +119,16 @@ class Reader {
   }
 
   const unsigned char* block(Count lo, Count p, Count size) {
-    if (!lines || size >= ahead)
+    if (!lines || size >= ahead) {
+      block_requests += 8 * size;
       return payload.read(8 * p, 8 * size);
+    }
     Count* line = lines.get() + lo * ahead;
     if (p < first[lo] || p + size > last[lo]) {
       const auto end = index->starts[(lo + 1) * (2 * tiles - lo) / 2];
       const auto take = std::min(end - p, ahead);
       check(take >= size);
+      block_requests += 8 * take;
       std::memcpy(line, payload.read(8 * p, 8 * take), 8 * take);
       first[lo] = p;
       last[lo] = p + take;
@@ -163,8 +166,9 @@ class Reader {
 
   // Each lane writes only its own row range, even for malformed input.
   // Workers read immutable memory. Only the caller touches streams or R.
+  template <bool Degree = false>
   void decode(Count tile, const unsigned char* raw, Count* cursor,
-              bool batch) {
+              bool batch, double* sums = nullptr, Word* previous = nullptr) {
     const auto& starts = index->starts;
     const auto& base = index->base;
     const Count count = std::min(width, n - tile * width);
@@ -178,7 +182,13 @@ class Reader {
       check(local < count && target < n);
       const Count p = cursor[local]++;
       check(p < base[tile + 1]);
-      if (p >= origin && p < limit) {
+      if constexpr (Degree) {
+        check(target + 1 > previous[local]);
+        previous[local] = target + 1;
+        float weight;
+        std::memcpy(&weight, &bits, sizeof(weight));
+        sums[local] += weight;
+      } else if (p >= origin && p < limit) {
         ordered[p - origin] = (Count(bits) << 32) | (target + 1);
       }
     };
@@ -239,13 +249,34 @@ class Reader {
     decoded += limit - origin;
   }
 
-  void load_pairs(Count count) {
+  // The caller owns CUDA, the random stream and R interrupts. The
+  // optional I/O worker owns only the file cursor and the new buffer.
+  void load_pairs(Count count,
+      const std::function<void(const Count*)>& prepare = {}) {
     packed.reset(new Count[count]);
-    for (Count i = 0; i < count;) {
-      const Count k = std::min(width, count - i);
-      std::memcpy(packed.get() + i, payload.read(i * 8, k * 8), k * 8);
-      i += k;
-      Rcpp::checkUserInterrupt();
+    std::atomic<bool> stop{false};
+    const auto read = [&] {
+      for (Count i = 0; i < count && !stop.load();) {
+        const Count k = std::min(width, count - i);
+        payload.read_into(i * 8, k * 8, packed.get() + i);
+        i += k;
+        if (!prepare) Rcpp::checkUserInterrupt();
+      }
+    };
+    if (prepare) {
+      auto task = std::async(std::launch::async, read);
+      try {
+        prepare(packed.get());
+        while (task.wait_for(std::chrono::milliseconds(50)) !=
+               std::future_status::ready)
+          Rcpp::checkUserInterrupt();
+        task.get();
+      } catch (...) {
+        stop.store(true);
+        throw;
+      }
+    } else {
+      read();
     }
     packed_end = count;
   }
@@ -356,16 +387,45 @@ class Reader {
 #ifdef FASTEMBEDR_HAS_CUDA
   const std::vector<Count>& pair_offsets() const { return index->starts; }
 
+  Count payload_requested() const { return block_requests; }
+
+  // A worker owns complete row tiles, including both endpoints of
+  // diagonal pairs. This keeps every row's original summation order.
+  Count spectral_degrees(Count begin, Count end, double* sums,
+                         const std::atomic<bool>* stop) {
+    Count largest = 0;
+    std::vector<Word> previous(std::min(n, width));
+    for (Count t = begin; t < end && (!stop || !stop->load()); ++t) {
+      const auto first_row = t * width;
+      const auto rows = std::min(width, n - first_row);
+      const auto* raw = offsets.read(8 * first_row, 8 * (rows + 1));
+      std::fill_n(previous.data(), rows, 0u);
+      decode<true>(t, raw, cursors.data(), false, sums + first_row,
+                   previous.data());
+      for (Count j = 0; j < rows; ++j)
+        largest = std::max(largest, cursors[j] - read_u64(raw + 8 * j));
+      if (!stop) Rcpp::checkUserInterrupt();
+    }
+    return largest;
+  }
+
+  void share_spectral_pairs(const Reader& owner) {
+    check(index == owner.index && owner.packed_end == arcs / 2);
+    packed = owner.packed;
+    packed_end = owner.packed_end;
+  }
+
   // Keep immutable records in file order. Under pressure each record
   // lives on the GPU, in a host interval, or in the remaining file tail.
-  Count retain_spectral_pairs(SpectralPairPlan& plan, double room) {
+  Count retain_spectral_pairs(SpectralPairPlan& plan, double room,
+      const std::function<void(const Count*)>& prepare) {
     check(plan.total == arcs / 2 && !packed && !packed_end && !staged);
     const Count batch = plan.batch, begin = plan.cached;
     check(batch && begin <= plan.total && room >= 16. * batch);
     plan.starts = index->starts.data();
     room -= 16. * batch;
     if (room >= 8. * plan.total) {
-      load_pairs(plan.total);
+      load_pairs(plan.total, prepare);
       plan.words = packed.get();
       return 8 * plan.total;
     }
