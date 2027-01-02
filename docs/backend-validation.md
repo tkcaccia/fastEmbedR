@@ -55,14 +55,16 @@ Each hardware run records:
 From the GitHub Actions page, select **Real hardware validation**, choose
 `all`, and dispatch the workflow. Each successful job uploads a commit-named
 artifact such as `fastEmbedR-hardware-cuda-<commit>`. The same validation can
-be run directly on a prepared hardware runner:
+be run directly on a prepared hardware runner. Use a new output directory
+for each attempt. The runner builds the committed Git archive in a temporary
+directory and checks the resulting source package before installing it.
 
 ```sh
-bash .github/scripts/run-hardware-validation.sh metal validation-artifacts/metal
+bash .github/scripts/run-hardware-validation.sh metal "../metal-$(date +%s)"
 ```
 
 ```sh
-bash .github/scripts/run-hardware-validation.sh cuda validation-artifacts/cuda
+bash .github/scripts/run-hardware-validation.sh cuda "../cuda-$(date +%s)"
 ```
 
 The command fails if the requested accelerator is unavailable, if a result
@@ -75,8 +77,9 @@ The workflow artifact and the corresponding long-term copy in the benchmark
 archive must refer to the same clean Git commit. Evidence from a dirty working
 tree, a different package version, or a run that skipped the requested backend
 is not release evidence. GitHub artifact retention is finite, so accepted
-release artifacts are copied without modification to the benchmark archive;
-the included `SHA256SUMS` file makes that copy verifiable.
+original evidence belongs in a private archive. Verify the copy with
+`SHA256SUMS` and review it for machine-specific details before sharing
+any results.
 
 See [the validation evidence schema](validation/README.md) for the required
 files and release checklist.

@@ -39,13 +39,13 @@ jobs:
             any::float
           needs: check
       - name: Validate CPU implementation
-        run: bash .github/scripts/run-hardware-validation.sh cpu validation-artifacts/cpu
+        run: bash .github/scripts/run-hardware-validation.sh cpu "$RUNNER_TEMP/validation-cpu-${{ github.run_attempt }}"
       - name: Archive CPU evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@v6
         with:
           name: fastEmbedR-hardware-cpu-${{ github.sha }}
-          path: validation-artifacts/cpu
+          path: ${{ runner.temp }}/validation-cpu-${{ github.run_attempt }}
           if-no-files-found: error
           retention-days: 90
 
@@ -60,13 +60,13 @@ jobs:
           xcrun --find metal
           Rscript -e 'stopifnot(requireNamespace("Rcpp"), requireNamespace("testthat"), requireNamespace("knitr"), requireNamespace("rmarkdown"))'
       - name: Validate native Metal implementation
-        run: bash .github/scripts/run-hardware-validation.sh metal validation-artifacts/metal
+        run: bash .github/scripts/run-hardware-validation.sh metal "$RUNNER_TEMP/validation-metal-${{ github.run_attempt }}"
       - name: Archive Metal evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@v6
         with:
           name: fastEmbedR-hardware-metal-${{ github.sha }}
-          path: validation-artifacts/metal
+          path: ${{ runner.temp }}/validation-metal-${{ github.run_attempt }}
           if-no-files-found: error
           retention-days: 90
 
@@ -78,7 +78,7 @@ jobs:
       - uses: actions/checkout@v5
       - name: Check runner prerequisites
         run: |
-          nvidia-smi
+          nvidia-smi --query-gpu=name,driver_version --format=csv
           "${NVCC:-${CUDA_HOME:-/usr/local/cuda}/bin/nvcc}" --version
           Rscript -e 'stopifnot(requireNamespace("Rcpp"), requireNamespace("testthat"), requireNamespace("knitr"), requireNamespace("rmarkdown"))'
       - name: Validate native CUDA implementation
@@ -88,12 +88,12 @@ jobs:
           FASTEMBEDR_USE_RAFT: "1"
           FASTEMBEDR_REQUIRE_CUDA: "1"
           PACKAGE_REQUIRE_CUDA: "1"
-        run: bash .github/scripts/run-hardware-validation.sh cuda validation-artifacts/cuda
+        run: bash .github/scripts/run-hardware-validation.sh cuda "$RUNNER_TEMP/validation-cuda-${{ github.run_attempt }}"
       - name: Archive CUDA evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@v6
         with:
           name: fastEmbedR-hardware-cuda-${{ github.sha }}
-          path: validation-artifacts/cuda
+          path: ${{ runner.temp }}/validation-cuda-${{ github.run_attempt }}
           if-no-files-found: error
           retention-days: 90

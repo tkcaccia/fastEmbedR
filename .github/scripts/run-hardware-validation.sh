@@ -10,9 +10,9 @@ case "$backend" in
 esac
 
 root="$(git rev-parse --show-toplevel)"
-out_dir="$(mkdir -p "$out_dir" && cd "$out_dir" && pwd)"
-lib_dir="$out_dir/R-library"
-mkdir -p "$lib_dir"
+mkdir -p "$(dirname "$out_dir")"
+mkdir "$out_dir"
+out_dir="$(cd "$out_dir" && pwd)"
 
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -25,28 +25,26 @@ sha256_file() {
 cd "$root"
 
 git rev-parse HEAD > "$out_dir/git-commit.txt"
-git status --porcelain=v1 > "$out_dir/git-status.txt"
-if [[ -s "$out_dir/git-status.txt" &&
-      "${FASTEMBEDR_ALLOW_DIRTY_VALIDATION:-0}" != "1" ]]; then
+if [[ -n "$(git status --porcelain=v1)" ]]; then
   echo "Hardware validation requires a clean checkout." >&2
-  cat "$out_dir/git-status.txt" >&2
   exit 3
 fi
+: > "$out_dir/git-status.txt"
 
 {
   echo "backend=$backend"
   echo "timestamp_utc=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-  echo "runner_name=${RUNNER_NAME:-manual}"
   echo "runner_os=${RUNNER_OS:-$(uname -s)}"
   echo "runner_arch=${RUNNER_ARCH:-$(uname -m)}"
-  uname -a
+  uname -sr
   R --version | head -n 1
   if [[ "$backend" == "metal" ]]; then
     xcrun --find metal
     xcrun metal --version
-    system_profiler SPHardwareDataType SPDisplaysDataType
+    system_profiler SPDisplaysDataType |
+      awk '/Chipset Model:|Total Number of Cores:|Metal Support:/'
   elif [[ "$backend" == "cuda" ]]; then
-    nvidia-smi
+    nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv
     "${NVCC:-${CUDA_HOME:-/usr/local/cuda}/bin/nvcc}" --version
   else
     command -v lscpu >/dev/null 2>&1 && lscpu || true
@@ -54,7 +52,13 @@ fi
 } > "$out_dir/hardware.txt" 2>&1
 
 build_dir="$(mktemp -d "${TMPDIR:-/tmp}/fastembedr-hardware.XXXXXX")"
-trap 'rm -rf "$build_dir" "$lib_dir"' EXIT
+trap 'rm -rf "$build_dir"' EXIT
+lib_dir="$build_dir/R-library"
+mkdir "$lib_dir" "$build_dir/fastEmbedR"
+commit="$(cat "$out_dir/git-commit.txt")"
+git archive --format=tar "$commit" > "$build_dir/source.tar"
+source_sha256="$(sha256_file "$build_dir/source.tar")"
+tar -xf "$build_dir/source.tar" -C "$build_dir/fastEmbedR"
 
 if [[ -n "${FASTEMBEDR_VALIDATION_LOCALE:-}" ]]; then
   build_locale="$FASTEMBEDR_VALIDATION_LOCALE"
@@ -78,12 +82,11 @@ fi
 (
   cd "$build_dir"
   LC_ALL="$build_locale" LANG="$build_locale" \
-    R CMD build "$root" --compact-vignettes=gs+qpdf
+    R CMD build fastEmbedR --compact-vignettes=gs+qpdf
 ) > "$out_dir/build.log" 2>&1
 package_tar="$(find "$build_dir" -maxdepth 1 -name 'fastEmbedR_*.tar.gz' -print -quit)"
 test -n "$package_tar"
-package_sha256="$(sha256_file "$package_tar")"
-source_sha256="$package_sha256"
+Rscript --vanilla tools/check_source_archive.R "$package_tar"
 cp "$package_tar" "$out_dir/"
 
 R CMD INSTALL --preclean --library="$lib_dir" "$package_tar" \
@@ -92,14 +95,9 @@ R CMD INSTALL --preclean --library="$lib_dir" "$package_tar" \
 export R_LIBS="$lib_dir${R_LIBS:+:$R_LIBS}"
 export FASTEMBEDR_VALIDATION_BACKEND="$backend"
 
-dll_path="$(Rscript -e 'library(fastEmbedR); cat(getLoadedDLLs()[["fastEmbedR"]][["path"]])' \
-  2> "$out_dir/dll-load.log")"
-dll_sha256="$(sha256_file "$dll_path")"
-
-cat > "$out_dir/identity.csv" <<EOF
-"backend","git_commit","source_sha256","package_tar_sha256","installed_dll_sha256","installed_dll"
-"$backend","$(cat "$out_dir/git-commit.txt")","$source_sha256","$package_sha256","$dll_sha256","$dll_path"
-EOF
+Rscript --vanilla .github/scripts/validation-identity.R \
+  "$backend" "$commit" "$source_sha256" "$package_tar" "$lib_dir" \
+  > "$out_dir/identity.csv"
 
 cat > "$out_dir/evidence-scope.csv" <<EOF
 "evidence_class","backend","performance_claim","description"
@@ -138,15 +136,12 @@ if grep -Eq '^Status:.*(ERROR|WARNING)' \
   exit 5
 fi
 
-git status --porcelain=v1 > "$out_dir/git-status-after.txt"
-if ! cmp -s "$out_dir/git-status.txt" "$out_dir/git-status-after.txt"; then
+if [[ -n "$(git status --porcelain=v1)" || "$(git rev-parse HEAD)" != "$commit" ]]; then
   echo "Validation modified the checkout." >&2
-  diff -u "$out_dir/git-status.txt" \
-    "$out_dir/git-status-after.txt" >&2 || true
   exit 4
 fi
 
-find "$out_dir" -type f ! -name SHA256SUMS ! -path '*/R-library/*' -print | LC_ALL=C sort | \
+find "$out_dir" -type f ! -name SHA256SUMS -print | LC_ALL=C sort | \
   while IFS= read -r file; do
     printf '%s  %s\n' "$(sha256_file "$file")" "${file#$out_dir/}"
   done > "$out_dir/SHA256SUMS"

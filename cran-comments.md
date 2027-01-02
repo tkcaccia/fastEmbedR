@@ -13,7 +13,9 @@ when the published dependency is too old.
 Before submitting, check the [published version][cran]. Once it meets
 the version requirement, remove the development `Remotes` field from
 `DESCRIPTION` and install faissR from CRAN in a clean library.
-Keep both minimum version requirements. Repeat the [source checks][checks]
+Keep both minimum version requirements. Before submission, check the built
+archive with `Rscript tools/check_source_archive.R fastEmbedR_0.2.0.tar.gz --cran`.
+This rejects a remaining development dependency. Repeat the [source checks][checks]
 without any GitHub dependency overrides. Verify the Linux, macOS and
 Windows results for the exact revision to be submitted.
 Replace these preparation notes with the final submission record.

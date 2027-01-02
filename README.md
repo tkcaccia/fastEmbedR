@@ -11,9 +11,10 @@ also measures how well a layout preserves neighborhoods and distances.
 ## Install from GitHub
 
 fastEmbedR 0.2.0 requires R 4.6 or later, a C++17 compiler and faissR
-0.1.3 or later. The CRAN release of faissR 0.1 lacks required native
-routines. The commands below install the tested GitHub revision specified
-in [`DESCRIPTION`][dependency]. Building the bundled FAISS requires C++20.
+0.1.3 or later. The GitHub installer uses the revision in the development
+[`DESCRIPTION`][dependency] when the package specifies one. For a local
+source archive, install faissR 0.1.3 or later first. Building the bundled
+FAISS requires C++20.
 
 ```r
 install.packages("remotes")

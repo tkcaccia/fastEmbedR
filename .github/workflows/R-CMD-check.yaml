@@ -13,6 +13,8 @@ permissions:
 jobs:
   source-package:
     name: Build canonical source package
+    outputs:
+      sha256: ${{ steps.archive.outputs.sha256 }}
     runs-on: ubuntu-latest
     env:
       _R_CHECK_CRAN_INCOMING_REMOTE_: false
@@ -33,12 +35,18 @@ jobs:
       - name: Build source package
         run: R CMD build . --compact-vignettes=gs+qpdf
       - name: Check source archive contents
-        run: Rscript --vanilla tools/check_source_archive.R fastEmbedR_*.tar.gz
+        id: archive
+        run: |
+          Rscript --vanilla tools/check_source_archive.R fastEmbedR_*.tar.gz
+          sha256sum fastEmbedR_*.tar.gz | tee source.sha256
+          echo "sha256=$(cut -d ' ' -f1 source.sha256)" >> "$GITHUB_OUTPUT"
       - name: Archive source package
         uses: actions/upload-artifact@v7
         with:
           name: fastEmbedR-source-${{ github.sha }}
-          path: fastEmbedR_*.tar.gz
+          path: |
+            fastEmbedR_*.tar.gz
+            source.sha256
           if-no-files-found: error
           retention-days: 14
 
@@ -77,6 +85,15 @@ jobs:
         with:
           name: fastEmbedR-source-${{ github.sha }}
           path: source-package
+      - name: Verify the archive before installing or checking it
+        shell: Rscript {0}
+        env:
+          ARCHIVE_SHA256: ${{ needs.source-package.outputs.sha256 }}
+        run: |
+          f <- Sys.glob("source-package/fastEmbedR_*.tar.gz")
+          expected <- Sys.getenv("ARCHIVE_SHA256")
+          stopifnot(length(f) == 1L, nzchar(expected))
+          stopifnot(identical(unname(tools::sha256sum(f)), expected))
       - name: Validate hardware-test drivers
         run: |
           bash -n .github/scripts/run-hardware-validation.sh
@@ -94,7 +111,8 @@ jobs:
           test -f "${tarballs[0]}"
           R CMD INSTALL --library="$probe_lib" "${tarballs[0]}"
           export FASTEMBEDR_PROBE_LIB="$probe_lib"
-          system_profiler SPDisplaysDataType
+          system_profiler SPDisplaysDataType |
+            awk '/Chipset Model:|Total Number of Cores:|Metal Support:/'
           failed=0
           for operation in knn umap tsne2 tsne3; do
             Rscript .github/scripts/probe-metal.R "$operation" || failed=1

@@ -16,9 +16,12 @@ Every accepted artifact contains:
 
 - `git-commit.txt` and an empty `git-status.txt`;
 - `identity.csv` with SHA-256 hashes of the Git archive, source package, and
-  installed `fastEmbedR` shared library;
+  installed `fastEmbedR` shared library. The same record identifies the
+  `faissR` version, loaded library and native interface header by digest.
+  Its Git revision is recorded when the installer supplies one. A missing
+  revision is reported as `NA` and cannot establish a source match.
 - `SHA256SUMS` covering every retained evidence file;
-- `hardware.txt`, `sessionInfo.txt`, and `capabilities.csv`;
+- `hardware.txt`, `sessionInfo.txt`, and `validation-request.csv`;
 - `evidence-scope.csv`, which labels the artifact as strict hardware
   smoke/correctness evidence rather than a performance benchmark;
 - build and installation logs;
@@ -31,14 +34,9 @@ backend and the complete test suite succeeds. An unavailable accelerator,
 silent CPU fallback, dirty checkout, test failure, or backend identity mismatch
 fails the job.
 
-GitHub artifacts are not permanent. For each release, copy the three artifacts
-unchanged into the `fastEmbed-extra` repository under:
-
-```text
-hardware-validation/<git-commit>/{cpu,metal,cuda}/
-```
-
-Verify each copy with `sha256sum -c SHA256SUMS` on Linux or
-`shasum -a 256 -c SHA256SUMS` on macOS. The scientific benchmark archive and
-these release correctness artifacts serve different purposes and must retain
-separate labels.
+GitHub retains hardware artifacts for 90 days. Keep original logs in a
+private archive indexed by commit and backend. Verify each evidence folder
+with `sha256sum -c SHA256SUMS` on Linux or `shasum -a 256 -c SHA256SUMS`
+on macOS. Publish only the reviewed aggregate results and the commands
+needed to reproduce them in `fastEmbed-extra`. Installation logs can contain
+machine-specific paths.
