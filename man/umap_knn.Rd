@@ -40,7 +40,8 @@ dimensions. Metal and CUDA support two- and three-dimensional embeddings.}
 \item{n.cores}{Requested CPU core count. CPU UMAP accepts up to 40 workers
 and records requested and configured counts. Individual stages may use
 fewer workers when their inputs are small. \code{NULL} selects a size-aware
-default from one to four workers. Native GPU backends ignore this argument.}
+default from one to four workers. This setting limits CPU work
+during GPU fits and does not control GPU parallelism.}
 
 \item{graph_mode}{Graph weighting mode. \code{"fuzzy"} (the default) uses
 standard UMAP fuzzy graph weights. \code{"binary"} uses a symmetric

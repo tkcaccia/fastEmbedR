@@ -570,56 +570,6 @@ List umap_setup_seconds(const UmapSetupTimes& setup) {
 #endif
 
 // [[Rcpp::export]]
-SEXP umap_cuda_init_csr_wide_cpp(
-    NumericVector offsets, IntegerVector neighbors, SEXP weights,
-    int iterations, int seed, IntegerVector devices, double device_limit) {
-#if defined(FASTEMBEDR_HAS_CUDA) && defined(FASTEMBEDR_HAS_NCCL)
-  if (offsets.size() < 3 || offsets.size() > INT_MAX - 255 ||
-      devices.size() < 1 || devices.size() >= offsets.size() ||
-      iterations < 1 || seed < 0 || !(device_limit > 0)) {
-    Rcpp::stop("Invalid resident CUDA wide UMAP initialization request.");
-  }
-  std::vector<int> ids(devices.begin(), devices.end());
-  std::sort(ids.begin(), ids.end());
-  if (ids.front() < 0 || std::adjacent_find(ids.begin(), ids.end()) !=
-      ids.end()) Rcpp::stop("Expected distinct CUDA initialization devices.");
-  const int n = static_cast<int>(offsets.size() - 1);
-  const auto graph = resident_csr_view(offsets, neighbors, weights, n);
-  if (!graph.float_weights) Rcpp::stop("Expected float32 CSR weights.");
-  resident_csr_max_weight(graph);
-  std::vector<float> layout(static_cast<std::size_t>(n) * 2);
-  IntegerVector rows(devices.size());
-  NumericVector edges(devices.size());
-  NumericVector clocks = NumericVector::create(
-    Rcpp::Named("setup_upload") = 0.0,
-    Rcpp::Named("diffusion") = 0.0,
-    Rcpp::Named("download") = 0.0,
-    Rcpp::Named("max_device_workspace_bytes") = 0.0);
-  UmapSetupTimes setup;
-  const int status = fastembedr_cuda_umap_wide_init(n, graph.wide_offsets,
-    graph.neighbors, graph.float_weights, iterations,
-    static_cast<unsigned int>(seed), devices.begin(), devices.size(),
-    device_limit, layout.data(), rows.begin(), edges.begin(), clocks.begin(),
-    &setup);
-  if (status == 2) return R_NilValue;
-  resident_umap_check(status);
-  NumericMatrix result(n, 2);
-  for (int row = 0; row < n; ++row) {
-    const auto start = static_cast<std::size_t>(row) * 2;
-    result(row, 0) = layout[start];
-    result(row, 1) = layout[start + 1];
-  }
-  return List::create(Rcpp::Named("layout") = result,
-    Rcpp::Named("device_rows") = rows, Rcpp::Named("device_edges") = edges,
-    Rcpp::Named("resources") = clocks,
-    Rcpp::Named("setup_seconds") = umap_setup_seconds(setup),
-    Rcpp::Named("csr_uploaded") = true);
-#else
-  Rcpp::stop("Resident CUDA wide UMAP initialization requires CUDA and NCCL.");
-#endif
-}
-
-// [[Rcpp::export]]
 List umap_cuda_optimize_csr_multigpu_cpp(
     SEXP offsets, IntegerVector neighbors,
     SEXP weights, SEXP initial,
@@ -802,7 +752,7 @@ List umap_cuda_optimize_csr_multigpu_cpp(
     const auto start = std::chrono::steady_clock::now();
     const int status = fastembedr_cuda_umap_wide_init(n, graph.wide_offsets,
       graph.neighbors, graph.float_weights, diffusion_iterations, seed,
-      devices.begin(), devices.size(), device_limit, nullptr,
+      devices.begin(), devices.size(), device_limit,
       init_rows.begin(), init_edges.begin(), times.begin(), &setup, &raw_graph,
       diffusion_scale, team.owner.get());
     if (status == 2) Rcpp::stop("Retained CUDA CSR exceeds the device budget.");

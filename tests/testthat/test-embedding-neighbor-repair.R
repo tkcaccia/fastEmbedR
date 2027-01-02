@@ -429,7 +429,7 @@ test_that("CUDA UMAP defers only fresh corrections for a private host KNN", {
     skip_if_not_installed("float")
     skip_if_not(is.function(get0("faissr_duplicate_graph_repairs",
         envir = asNamespace("faissR"), inherits = FALSE)))
-    previous <- options(fastEmbedR.cuda_wide_csr_build = TRUE)
+    previous <- options(memory_limit = "available")
     on.exit(options(previous))
     fixture <- neighbor_repair_fixture()
     nn <- fixture$nn
@@ -446,7 +446,12 @@ test_that("CUDA UMAP defers only fresh corrections for a private host KNN", {
     omit <- FALSE
     local_mocked_bindings(
         massive_nccl_available_cpp = function() TRUE,
-        massive_cuda_device_cpp = function() 0L,
+        massive_auto_cuda_free = function(...) 2^30,
+        run_umap_gpu_host_knn = function(indices, distances, ...) {
+            expect_identical(indices, fixed$indices)
+            expect_identical(distances, fixed$distances)
+            stop("checked ordinary CUDA")
+        },
         massive_validate_devices = function(devices, ...) devices,
         massive_cuda_device_uuids = function(devices) as.character(devices),
         umap_cuda_optimize_csr_multigpu_cpp = function(...) {
@@ -471,10 +476,8 @@ test_that("CUDA UMAP defers only fresh corrections for a private host KNN", {
     one <- run(devices = 0L)
     expect_identical(one$parameters$graph_build$repair_upload_rows, 34L)
     check_umap_upload(calls[[3L]], nn, fixed)
-    run(devices = NULL)
-    expect_identical(calls[[4L]][[2L]], fixed$indices)
-    expect_identical(calls[[4L]][[3L]], fixed$distances)
-    expect_null(calls[[4L]]$neighbor_corrections)
+    expect_error(run(devices = NULL), "checked ordinary CUDA")
+    expect_length(calls, 3L)
     expect_error(fast_knn_umap_core(nn, backend = "cuda",
         neighbor_corrections = calls[[3L]]$neighbor_corrections),
         "require explicit CUDA devices")
@@ -487,7 +490,7 @@ test_that("CUDA UMAP defers only fresh corrections for a private host KNN", {
     nn$index_base <- 1L
     nn$neighbor_corrections <- list(rows = 42)
     run(devices = 0L)
-    expect_null(calls[[6L]]$neighbor_corrections)
+    expect_null(calls[[5L]]$neighbor_corrections)
 })
 
 test_that("a CUDA host CSR build receives the repaired host matrices", {
@@ -501,7 +504,7 @@ test_that("a CUDA host CSR build receives the repaired host matrices", {
     fixed <- repair_embedding_neighbors(fixture$data, nn, n.cores = 1L)
     local_mocked_bindings(
         massive_nccl_available_cpp = function() TRUE,
-        resident_umap_build_cuda = function(...) FALSE,
+        massive_auto_cuda_free = function(...) 32 * 2^20,
         resident_umap_prepared = function(indices, ...) {
             expect_identical(indices$indices, fixed$indices)
             expect_identical(indices$distances, fixed$distances)

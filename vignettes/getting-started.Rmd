@@ -87,17 +87,14 @@ fit_metal <- fastEmbedR::umap(x, backend = "metal", seed = 4)
 fit_cuda <- fastEmbedR::umap(x, backend = "cuda", seed = 4)
 ```
 
-`n.cores` is a positive integer controlling CPU parallel work, including the
-native nearest-neighbor search and the CPU graph, affinity, and optimization
-stages that support parallel execution. For resident UMAP, an explicit request
-can select up to 32 optimizer workers; the result records both requested and
-effective values. When `n.cores` is omitted, `options(n.cores = ...)` is used
-when set. Otherwise KNN and PCA use one worker, UMAP selects a size-aware
-default from one to four workers, and t-SNE uses four workers. Effective
-parallelism varies by stage and input size, so requesting more workers does
-not guarantee a faster fit. Metal and CUDA execute on their respective
-accelerators and ignore `n.cores`; the argument does not control GPU
-concurrency.
+Set `n.cores` to limit CPU work such as neighbor search and graph
+construction. Resident CPU UMAP accepts up to 40 optimizer workers and
+records the requested and effective counts. Small inputs may use fewer
+workers. If you omit `n.cores`, the package uses `options(n.cores = ...)`
+when set. Otherwise KNN and PCA use one worker, UMAP chooses one to four
+according to input size, and t-SNE uses four. On GPU fits, `n.cores` can
+limit host tasks such as reading graph blocks. It does not set the number
+of GPU threads.
 
 For an interactive session, set defaults once and omit `backend` and
 `n.cores` from later calls:
@@ -263,10 +260,14 @@ between attractive and repulsive updates. Fixing them keeps one tested policy
 aligned across CPU, Metal, and CUDA; it does not imply that the selected values
 are universally optimal. Analyses requiring `min_dist`, spread, epoch,
 learning-rate, repulsion, negative-sample, or optimizer-mode sweeps should use
-a general-purpose implementation such as `uwot` or `umap-learn`. Float32
-input, reusable KNN, prepared graphs, compact t-SNE support, and
-landmarking remain explicit memory/speed controls; compact support and
-landmarking must be described as approximations.
+a general-purpose implementation such as `uwot` or `umap-learn`.
+
+By default, t-SNE gives all 30 selected neighbors equal conditional weight.
+This is the exact solution on that support when perplexity equals the
+neighbor count. A wider support at the same perplexity gives a different,
+distance-weighted model. Both fit every observation. Landmarking is a
+separate approximation that fits a subset and places the remaining points
+afterwards.
 
 # Choosing between UMAP and t-SNE
 
@@ -375,29 +376,20 @@ The KNN-input API is useful when comparing embeddings, graph modes, or seeds.
 the one-call embedding functions, without exposing a second algorithm menu.
 
 ```{r precompute-knn}
-knn <- precompute_knn(
-    x,
-    k = 30,
-    metric = "euclidean",
-    backend = "cpu",
-    n.cores = 2
-)
+knn <- precompute_knn(x)
 knn
 ```
 
-`prepare_umap_knn()` builds graph state and `epochs_per_sample` once.
-`prepare_tsne_knn()` validates, strips self-neighbors when needed, and
-stores the compact affinity support. It uses one candidate neighbor per unit
-of perplexity and trims wider KNN inputs. Prepared objects are useful for
-repeated runs.
+The two embedding functions can use this graph directly. For repeated fits,
+`prepare_umap_knn()` computes the fuzzy graph and sampling intervals once.
+`prepare_tsne_knn()` checks the neighbor lists and removes self-neighbors
+when necessary. By default it retains as many neighbors as the perplexity,
+so a perplexity of 10 would keep only 10. Here we explicitly keep all 30
+neighbors to illustrate distance weighting at perplexity 10.
 
 ```{r prepared-knn}
-prepared_umap <- prepare_umap_knn(
-    knn,
-    graph_mode = "fuzzy",
-    n.cores = 2
-)
-prepared_tsne <- prepare_tsne_knn(knn, perplexity = 10)
+prepared_umap <- prepare_umap_knn(knn)
+prepared_tsne <- prepare_tsne_knn(knn, perplexity = 10, n_neighbors = 30L)
 
 layout_umap_reused <- umap_knn(
     prepared_umap,

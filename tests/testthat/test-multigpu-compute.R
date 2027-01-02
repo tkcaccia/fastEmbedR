@@ -74,7 +74,7 @@ test_that("multi-GPU fuzzy membership covers all tile tails once", {
         function(i, j) (i + j - 1L) %% n + 1L)
     d <- float::fl(outer(seq_len(n) %% 31L, seq_len(k),
         function(i, j) j + i * j * 0.001))
-    old <- options(fastEmbedR.cuda_wide_csr_build = TRUE)
+    old <- options(memory_limit = "available")
     on.exit(options(old))
     run <- function(devices) {
         fastEmbedR:::fast_knn_umap_core(ids, d, backend = "cuda",

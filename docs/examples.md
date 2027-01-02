@@ -8,12 +8,9 @@ reserve the species labels for plotting and evaluation.
 ```r
 library(fastEmbedR)
 x <- scale(as.matrix(iris[, 1:4]))
-knn <- precompute_knn(x, k = 30L, backend = "cpu", n.cores = 1L)
-u <- umap(knn, backend = "cpu", n.cores = 1L, seed = 4L)
-t <- tsne(
-    knn, perplexity = 30, init_data = x,
-    backend = "cpu", n.cores = 1L, seed = 4L
-)
+knn <- precompute_knn(x)
+u <- umap(knn)
+t <- tsne(knn, init_data = x)
 plot(u, labels = iris$Species)
 plot(t, labels = iris$Species)
 ```
@@ -28,7 +25,7 @@ The supplied data matrix lets t-SNE compute its PCA initialization.
 score <- function(fit) {
     evaluate_embedding(
         x, fit$layout, labels = iris$Species,
-        k = 15L, seed = 4L, backend = "cpu", n.cores = 1L
+        k = 15L
     )
 }
 quality <- rbind(UMAP = score(u), tSNE = score(t))

@@ -1,5 +1,9 @@
 # fastEmbedR 0.2.0
 
+* Resident CUDA UMAP now relies on its memory check for graph construction.
+  Eligible 2D fits reuse the graph and starting layout on the GPU. The two
+  private overrides and the separate download step have been removed.
+
 * Metal UMAP chooses its spectral initializer from the graph format
   and input precision. Three internal overrides have been removed.
   The default choices are unchanged.
@@ -273,11 +277,9 @@
   losslessly packed rank-30 graph. The optimizer keeps the FP32 layout on
   the GPU and groups gradient tiles within the RAM and VRAM limits.
 
-* Stream saved rank-30 t-SNE graph IDs ahead of the single CUDA device
-  with `fastEmbedR.experimental_cuda_tsne_id_prefetch`. The optional
-  `fastEmbedR.experimental_cuda_tsne_id_prefetch_workers` sets one to
-  three readers within the caller's `n.cores` allowance. Fit metadata
-  reports streamed bytes, read requests, and wait times.
+* Introduced read-ahead for saved rank-30 t-SNE neighbor IDs on a single
+  CUDA device. Fit metadata reports streamed bytes, read requests and wait
+  times. Version 0.2.0 selects read-ahead automatically.
 
 * Eligible automatic file-backed GPU KNN calls now use faissR's
   direct-file CUDA CAGRA routing or Metal tiled NN-descent. Results
@@ -315,10 +317,9 @@
   Report stage timings and completed shard rows for coordinated resident
   PCA and score projection for file-backed CUDA PCA.
 
-* Add opt-in CUDA fuzzy graph construction and retained wide CSR for
-  coordinated resident 2D UMAP through `fastEmbedR.cuda_wide_csr_build`
-  and `fastEmbedR.cuda_wide_csr_reuse`. Report allocated cache bytes and
-  enforce the configured device budget for optimizer arrays and caching.
+* Introduced CUDA fuzzy graph construction and graph reuse for coordinated
+  resident 2D UMAP. Version 0.2.0 selects these features automatically and
+  includes optimizer arrays and caching in the device budget.
 
 * Use faissR's automatic CUDA CAGRA planning in t-SNE, UMAP, and
   `precompute_knn()`, including file-backed `.fbin` references. Report an

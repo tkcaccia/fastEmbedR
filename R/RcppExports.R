@@ -33,10 +33,6 @@ umap_cuda_optimize_csr_cpp <- function(offsets, neighbors, weights, epochs_per_s
     .Call(`_fastEmbedR_umap_cuda_optimize_csr_cpp`, offsets, neighbors, weights, epochs_per_sample, init, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, optimizer_mode)
 }
 
-umap_cuda_init_csr_wide_cpp <- function(offsets, neighbors, weights, iterations, seed, devices, device_limit) {
-    .Call(`_fastEmbedR_umap_cuda_init_csr_wide_cpp`, offsets, neighbors, weights, iterations, seed, devices, device_limit)
-}
-
 umap_cuda_optimize_csr_multigpu_cpp <- function(offsets, neighbors, weights, initial, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, devices, diffusion_iterations = 0L, diffusion_scale = 0.0, device_limit = 0.0, knn_col_start = -1L, knn_width = 0L, host_limit = 0.0, neighbor_corrections = NULL, connectivity = NULL) {
     .Call(`_fastEmbedR_umap_cuda_optimize_csr_multigpu_cpp`, offsets, neighbors, weights, initial, n_epochs, negative_sample_rate, learning_rate, min_dist, repulsion_strength, seed, devices, diffusion_iterations, diffusion_scale, device_limit, knn_col_start, knn_width, host_limit, neighbor_corrections, connectivity)
 }

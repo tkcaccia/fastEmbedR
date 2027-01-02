@@ -166,25 +166,20 @@ int wide_graph_upload(WideDiffusionShard& shard, const double* offsets,
 }
 
 int allocate_wide_diffusion(WideDiffusionShard& shard, int block,
-    int stat_blocks, std::size_t items, int iterations, bool retain_layout) {
+    int stat_blocks, std::size_t items, int iterations) {
   const auto stats = static_cast<std::size_t>(stat_blocks) * 5;
-  const auto retained_bytes = retain_layout ?
-    align_bytes(items * sizeof(float)) : 0;
+  const auto retained_bytes = align_bytes(items * sizeof(float));
   if (shard.scratch.init(shard.scratch_bytes - retained_bytes,
         "wide CSR diffusion")) return 1;
   const auto count = static_cast<std::size_t>(block) * 2;
   shard.next = shard.scratch.alloc<float>(count, "local layout");
-  if (retain_layout) {
-    if (check_cuda(cudaMalloc(reinterpret_cast<void**>(&shard.retained_layout),
-          items * sizeof(float)), "wide UMAP retained layout")) return 1;
-    shard.layout_items = items;
-    shard.current = shard.retained_layout;
-    // A single device swaps once for the seed and once per iteration.
-    if (count == items && iterations % 2 == 0)
-      std::swap(shard.current, shard.next);
-  } else {
-    shard.current = shard.scratch.alloc<float>(items, "current layout");
-  }
+  if (check_cuda(cudaMalloc(reinterpret_cast<void**>(&shard.retained_layout),
+        items * sizeof(float)), "wide UMAP retained layout")) return 1;
+  shard.layout_items = items;
+  shard.current = shard.retained_layout;
+  // A single device swaps once for the seed and once per iteration.
+  if (count == items && iterations % 2 == 0)
+    std::swap(shard.current, shard.next);
   shard.partial = shard.scratch.alloc<double>(stats, "partial layout norms");
   shard.stats = shard.scratch.alloc<double>(5, "layout norms");
   if (!shard.current || !shard.next || !shard.partial || !shard.stats) return 1;
@@ -458,15 +453,14 @@ UmapEarlyTeam umap_start_team(const int* devices, int cards,
 extern "C" int fastembedr_cuda_umap_wide_init(
     int n, const double* offsets, const int* neighbors, const int* weight_bits,
     int iterations, unsigned int seed, const int* devices, int cards,
-    double device_limit, float* output, int* shard_rows,
+    double device_limit, int* shard_rows,
     double* edges, double* clocks, UmapSetupTimes* setup, void** retained,
     double layout_scale, void* early_team) try {
-  const bool retain_layout = !output && retained;
   auto* existing = retained ? static_cast<WideDeviceGraph*>(*retained) : nullptr;
   embedding_last_error.clear();
   if (n <= 1 || n > INT_MAX - 256 || cards < 1 || cards > n ||
       iterations < 1 || !(device_limit > 0) || !devices ||
-      (!output && !retained) ||
+      !retained ||
       !shard_rows || !edges || !clocks || !setup ||
       (existing && existing->size() != static_cast<std::size_t>(cards)) ||
       (!existing && (!offsets || !neighbors || !weight_bits))) {
@@ -482,15 +476,14 @@ extern "C" int fastembedr_cuda_umap_wide_init(
   const auto send_count = static_cast<std::size_t>(block) * 2;
   const auto items = send_count * cards;
   const int stat_blocks = std::min((block - 1) / threads + 1, 1024);
-  const bool rescale = retain_layout && std::isfinite(layout_scale) &&
-    layout_scale > 0;
+  const bool rescale = std::isfinite(layout_scale) && layout_scale > 0;
   const auto started = DiffusionClock::now();
   WideDiffusionDevice restore;
   if (check_cuda(cudaGetDevice(&restore.previous),
       "cudaGetDevice(wide CSR)")) return 1;
   auto* prepared = static_cast<WideDiffusionComms*>(early_team);
   const bool seeded = prepared && !prepared->basis.empty();
-  if (seeded && (!existing || !retain_layout ||
+  if (seeded && (!existing ||
       prepared->basis.size() != static_cast<std::size_t>(cards))) {
     set_embedding_error("incomplete early CUDA UMAP basis");
     return 1;
@@ -522,8 +515,7 @@ extern "C" int fastembedr_cuda_umap_wide_init(
     const auto update_bytes = shard.reciprocal_weights ?
       send_count * sizeof(float) : 2 * layout_bytes;
     const auto fit_scratch = align_bytes(layout_bytes) + update_bytes + 3 * 16;
-    const auto scratch = retained ?
-      std::max(shard.scratch_bytes, fit_scratch) : shard.scratch_bytes;
+    const auto scratch = std::max(shard.scratch_bytes, fit_scratch);
     std::size_t free = 0, total = 0;
     if (check_cuda(cudaMemGetInfo(&free, &total),
         "wide CSR workspace preflight")) return 1;
@@ -565,7 +557,7 @@ extern "C" int fastembedr_cuda_umap_wide_init(
         (seeded ? join_wide_basis(*shard, *comms.basis[rank], block,
                     items) :
           allocate_wide_diffusion(*shard, block, stat_blocks, items,
-            iterations, retain_layout))) return 1;
+            iterations))) return 1;
   }
   clocks[0] = diffusion_seconds(started);
   setup->allocation_and_upload = clocks[0] - ready;
@@ -593,39 +585,29 @@ extern "C" int fastembedr_cuda_umap_wide_init(
   }
   clocks[1] = diffusion_seconds(iteration_start);
   const auto export_start = DiffusionClock::now();
-  if (retain_layout) {
-    if (rescale) {
-      if (normalize_wide_owned(shards, comms, n, stat_blocks, threads,
-            send_count, layout_scale)) return 1;
-      for (const auto& shard : shards) {
-        if (check_cuda(cudaSetDevice(shard->device),
-            "wide UMAP scale device") ||
-            check_cuda(cudaDeviceSynchronize(), "wide UMAP scale sync")) {
-          return 1;
-        }
+  if (rescale) {
+    if (normalize_wide_owned(shards, comms, n, stat_blocks, threads,
+          send_count, layout_scale)) return 1;
+    for (const auto& shard : shards) {
+      if (check_cuda(cudaSetDevice(shard->device),
+          "wide UMAP scale device") ||
+          check_cuda(cudaDeviceSynchronize(), "wide UMAP scale sync")) {
+        return 1;
       }
     }
-  } else if (check_cuda(cudaSetDevice(devices[0]),
-             "wide CSR download device") ||
-             check_cuda(cudaMemcpy(output, shards[0]->current,
-               static_cast<std::size_t>(n) * 2 * sizeof(float),
-               cudaMemcpyDeviceToHost), "wide CSR layout download")) {
-    return 1;
   }
   clocks[2] = diffusion_seconds(export_start);
   comms.complete = true;
-  if (retained) {
-    for (const auto& shard : shards) {
-      if (check_cuda(cudaSetDevice(shard->device),
-          "wide CSR release diffusion device") ||
-          shard->scratch.init(0, "release diffusion workspace")) return 1;
-    }
-    if (retain_layout && cards > 1) {
-      for (int rank = 0; rank < cards; ++rank)
-        std::swap(shards[rank]->retained_comm, comms.values[rank]);
-    }
-    if (!existing) *retained = new WideDeviceGraph(std::move(uploaded));
+  for (const auto& shard : shards) {
+    if (check_cuda(cudaSetDevice(shard->device),
+        "wide CSR release diffusion device") ||
+        shard->scratch.init(0, "release diffusion workspace")) return 1;
   }
+  if (cards > 1) {
+    for (int rank = 0; rank < cards; ++rank)
+      std::swap(shards[rank]->retained_comm, comms.values[rank]);
+  }
+  if (!existing) *retained = new WideDeviceGraph(std::move(uploaded));
   return 0;
 } catch (const std::exception& error) {
   set_embedding_error(error.what());

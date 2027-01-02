@@ -106,10 +106,7 @@ fast_knn_umap_core <- function(
     if (!is.null(neighbor_corrections)) stop(
         "Deferred UMAP repairs require explicit CUDA devices.", call. = FALSE)
     if (resolve_embedding_backend(backend) == "cuda" &&
-            (umap_cuda_wide_needed(indices, distances) ||
-            isTRUE(getOption("fastEmbedR.cuda_wide_csr_build")) &&
-            resident_umap_build_cuda(indices, n_components,
-                graph_mode, distances, NULL))) {
+            umap_cuda_wide_needed(indices, distances)) {
         if (!isTRUE(massive_nccl_available_cpp())) stop(
             "Wide resident CUDA UMAP requires NCCL.",
             call. = FALSE)
@@ -149,8 +146,6 @@ resident_umap_build_cuda <- function(indices, dimensions, graph_mode,
     if (dimensions != 2L || mode != "fuzzy" || fastembedr_is_gpu_knn(indices) ||
         inherits(indices, c("fastEmbedR_umap_prepared",
             "fastEmbedR_umap_initialization"))) return(FALSE)
-    forced <- getOption("fastEmbedR.cuda_wide_csr_build")
-    if (!is.null(forced)) return(isTRUE(forced))
     if (is.list(indices) && is.null(distances)) {
         distances <- indices$distances
         indices <- indices$indices
@@ -222,8 +217,7 @@ resident_umap_prepared <- function(indices, distances, backend,
 
 fit_resident_umap <- function(prepared, cfg, n_components, seed, devices) {
     graph <- prepared$graph
-    retain <- isTRUE(getOption("fastEmbedR.cuda_wide_csr_reuse", TRUE)) &&
-        n_components == 2L && is.null(prepared$initialization) &&
+    retain <- n_components == 2L && is.null(prepared$initialization) &&
         identical(graph$offset_dtype, "uint64") &&
         is_float32_matrix(graph$weights)
     args <- list(graph$offsets, graph$neighbors, graph$weights, NULL,
@@ -819,25 +813,6 @@ prepare_reusable_umap_init <- function(prepared, cfg, n_components, seed,
             attr(init, "backend") %||%
             "external"
         return(list(value = init, backend = backend, reused = TRUE))
-    }
-    graph <- prepared$graph
-    use_cuda_wide <- isTRUE(getOption("fastEmbedR.cuda_wide_csr_build")) &&
-        !is.null(devices) && n_components == 2L &&
-        identical(graph$offset_dtype, "uint64") &&
-        is_float32_matrix(graph$weights)
-    if (use_cuda_wide) {
-        limit <- fastembedr_device_memory_limit(fastembedr_memory_option())
-        native <- umap_cuda_init_csr_wide_cpp(graph$offsets, graph$neighbors,
-            graph$weights, as.integer(cfg$spectral_n_iter),
-            as.integer(seed), devices, limit)
-        if (is.null(native)) stop(
-            "CUDA wide UMAP initialization exceeds the device budget.",
-            call. = FALSE)
-        return(list(
-            value = scale_embedding_sdev_r(native$layout, cfg$init_scale),
-            backend = "cuda_wide_csr_diffusion", reused = FALSE,
-            resources = native[c("device_rows", "device_edges", "resources",
-                "setup_seconds", "csr_uploaded")]))
     }
     if (length(devices)) cfg$spectral_device <- devices[[1L]]
     result <- compute_prepared_umap_init(prepared, cfg, seed)
@@ -1919,7 +1894,8 @@ spectral_knn_init <- function(
 #' @param n.cores Requested CPU core count. CPU UMAP accepts up to 40 workers
 #'   and records requested and configured counts. Individual stages may use
 #'   fewer workers when their inputs are small. `NULL` selects a size-aware
-#'   default from one to four workers. Native GPU backends ignore this argument.
+#'   default from one to four workers. This setting limits CPU work
+#'   during GPU fits and does not control GPU parallelism.
 #' @param graph_mode Graph weighting mode. `"fuzzy"` (the default) uses
 #'   standard UMAP fuzzy graph weights. `"binary"` uses a symmetric
 #'   unit-weight sensitivity graph.

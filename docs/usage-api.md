@@ -30,7 +30,7 @@ clustering stages are internal.
 | You want a fast approximation for very large data | set `landmarks` in `umap()` or `tsne()` and report it as landmarking |
 | Your float32 input exceeds RAM | describe it with `massive_matrix()`; choose `landmarks` when approximating |
 | Measure layout quality | [`evaluate_embedding(x, layout)`](examples.md) |
-| Check measured file-backed recall | `precompute_knn(x, audit_rows = 32L)` |
+| Measure recall for a disk-backed `source` | `precompute_knn(source, output = "knn", audit_rows = 32L)` |
 | Inspect the backend and resources used | `summary(fit)` |
 | You want native graph communities | `graph_cluster(x, method = "leiden")` |
 | You want landmark clustering | `graph_cluster(x, landmarks = 0.1)` |

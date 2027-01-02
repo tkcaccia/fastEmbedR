@@ -223,10 +223,10 @@ struct UmapSetupTimes {
 extern "C" int fastembedr_cuda_umap_wide_init(
     int n, const double* offsets, const int* neighbors,
     const int* weight_bits, int iterations, unsigned int seed,
-    const int* devices, int cards, double device_limit, float* output,
+    const int* devices, int cards, double device_limit,
     int* shard_rows, double* shard_edges, double* clocks,
-    UmapSetupTimes* setup, void** retained = nullptr,
-    double layout_scale = 0.0, void* early_team = nullptr);
+    UmapSetupTimes* setup, void** retained, double layout_scale,
+    void* early_team);
 // Borrowed, one-based, one-slot repairs. Only the native graph build
 // reads the validated arrays, before the originating R call returns.
 struct UmapNeighborCorrections {

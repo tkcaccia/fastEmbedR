@@ -155,23 +155,6 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// umap_cuda_init_csr_wide_cpp
-SEXP umap_cuda_init_csr_wide_cpp(NumericVector offsets, IntegerVector neighbors, SEXP weights, int iterations, int seed, IntegerVector devices, double device_limit);
-RcppExport SEXP _fastEmbedR_umap_cuda_init_csr_wide_cpp(SEXP offsetsSEXP, SEXP neighborsSEXP, SEXP weightsSEXP, SEXP iterationsSEXP, SEXP seedSEXP, SEXP devicesSEXP, SEXP device_limitSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< NumericVector >::type offsets(offsetsSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type neighbors(neighborsSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type weights(weightsSEXP);
-    Rcpp::traits::input_parameter< int >::type iterations(iterationsSEXP);
-    Rcpp::traits::input_parameter< int >::type seed(seedSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type devices(devicesSEXP);
-    Rcpp::traits::input_parameter< double >::type device_limit(device_limitSEXP);
-    rcpp_result_gen = Rcpp::wrap(umap_cuda_init_csr_wide_cpp(offsets, neighbors, weights, iterations, seed, devices, device_limit));
-    return rcpp_result_gen;
-END_RCPP
-}
 // umap_cuda_optimize_csr_multigpu_cpp
 List umap_cuda_optimize_csr_multigpu_cpp(SEXP offsets, IntegerVector neighbors, SEXP weights, SEXP initial, int n_epochs, int negative_sample_rate, double learning_rate, double min_dist, double repulsion_strength, int seed, IntegerVector devices, int diffusion_iterations, double diffusion_scale, double device_limit, int knn_col_start, int knn_width, double host_limit, Rcpp::Nullable<Rcpp::List> neighbor_corrections, Rcpp::Nullable<Rcpp::Function> connectivity);
 RcppExport SEXP _fastEmbedR_umap_cuda_optimize_csr_multigpu_cpp(SEXP offsetsSEXP, SEXP neighborsSEXP, SEXP weightsSEXP, SEXP initialSEXP, SEXP n_epochsSEXP, SEXP negative_sample_rateSEXP, SEXP learning_rateSEXP, SEXP min_distSEXP, SEXP repulsion_strengthSEXP, SEXP seedSEXP, SEXP devicesSEXP, SEXP diffusion_iterationsSEXP, SEXP diffusion_scaleSEXP, SEXP device_limitSEXP, SEXP knn_col_startSEXP, SEXP knn_widthSEXP, SEXP host_limitSEXP, SEXP neighbor_correctionsSEXP, SEXP connectivitySEXP) {
@@ -3569,7 +3552,6 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_knn_umap_cuda_fused_gpu_cpp", (DL_FUNC) &_fastEmbedR_knn_umap_cuda_fused_gpu_cpp, 12},
     {"_fastEmbedR_umap_cuda_optimize_coo_cpp", (DL_FUNC) &_fastEmbedR_umap_cuda_optimize_coo_cpp, 12},
     {"_fastEmbedR_umap_cuda_optimize_csr_cpp", (DL_FUNC) &_fastEmbedR_umap_cuda_optimize_csr_cpp, 12},
-    {"_fastEmbedR_umap_cuda_init_csr_wide_cpp", (DL_FUNC) &_fastEmbedR_umap_cuda_init_csr_wide_cpp, 7},
     {"_fastEmbedR_umap_cuda_optimize_csr_multigpu_cpp", (DL_FUNC) &_fastEmbedR_umap_cuda_optimize_csr_multigpu_cpp, 19},
     {"_fastEmbedR_knn_tsne_opentsne_cuda_cpp", (DL_FUNC) &_fastEmbedR_knn_tsne_opentsne_cuda_cpp, 20},
     {"_fastEmbedR_knn_tsne_opentsne_cuda_float_cpp", (DL_FUNC) &_fastEmbedR_knn_tsne_opentsne_cuda_float_cpp, 21},
