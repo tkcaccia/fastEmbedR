@@ -1,6 +1,7 @@
 metal_compact_budget_fixture <- function(directory) {
-    rows <- 32768L
-    group <- 1024L
+    # Exercise automatic caching with a similar number of edges.
+    rows <- 131072L
+    group <- 256L
     degree <- group - 1L
     prefix <- file.path(directory, "fuzzy")
     offsets <- as.integer(seq.int(0L, rows) * degree)
@@ -61,8 +62,6 @@ test_that("file-backed Metal UMAP streams edges within its memory budget", {
     initial[marker, 1L] <- c(-0.1, 0.1, -0.1, 0.1)
     writeBin(as.numeric(t(initial)), start, size = 4L, endian = "little")
     init <- massive_matrix(start, rows, 2L)
-    previous <- options(fastEmbedR.metal_umap_cache_graph = TRUE)
-    on.exit(options(previous), add = TRUE)
     # Warm the same native path before sampling the process baseline.
     control <- massive_umap_optimize(graph, init,
         file.path(directory, "full.f32"), backend = "metal", n_epochs = 2L,
@@ -71,7 +70,10 @@ test_that("file-backed Metal UMAP streams edges within its memory budget", {
     expect_identical(control$optimizer, "metal_cached_compact_sgd")
     expect_equal(control$optimizer_work$cached_edges,
         control$optimizer_work$active_edges)
-    expect_lt(control$optimizer_work$active_edges, graph$n_edges)
+    # Two end groups each omit both directions between two markers
+    # and the other vertices in their group.
+    expect_equal(control$optimizer_work$active_edges,
+        graph$n_edges - 8 * (graph$max_degree - 1))
     expect_equal(control$optimizer_work$epochs_dispatched, 1L)
     invisible(gc())
     live <- control$resources$metal_live_process_bytes

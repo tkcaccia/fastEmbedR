@@ -7767,13 +7767,7 @@ List massive_umap_metal_fit(Graph& graph, const std::string& init_path,
     std::min(chunk_rows, 8192)) * n_components * 4;
   const auto offset_bytes = fastembedr_metal_umap_extra_csr_offset_bytes(
     graph.vertices(), chunk_rows);
-  SEXP cached_setting = Rf_GetOption1(
-    Rf_install("fastEmbedR.metal_umap_cache_graph"));
-  const bool cache_graph = Rf_isNull(cached_setting) ?
-    graph.vertices() >= 100000 :
-    Rf_isLogical(cached_setting) && Rf_xlength(cached_setting) == 1 &&
-      LOGICAL(cached_setting)[0] == TRUE;
-  const bool cached = cache_graph && n_components == 2 &&
+  const bool cached = graph.vertices() >= 100000 && n_components == 2 &&
     checkpoint_every == 0 && start_epoch == 0 && !shape.wide_coordinates;
   const auto delta = metal_umap_delta::delta_bytes(
     graph.vertices(), edge_capacity, n_components);

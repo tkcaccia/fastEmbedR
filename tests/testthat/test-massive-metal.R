@@ -289,14 +289,9 @@ test_that("Metal landmark communities retain every source row", {
         "symmetric massive UMAP fuzzy graph")
 })
 
-test_that("full-graph Metal UMAP streams a prepared fuzzy graph", {
-    skip_if_not(fastEmbedR:::embedding_metal_available_cpp())
-    directory <- tempfile()
-    dir.create(directory)
-    on.exit(unlink(directory, recursive = TRUE))
+metal_ring_fixture <- function(directory, rows) {
     prefix <- file.path(directory, "knn")
     fuzzy_prefix <- file.path(directory, "fuzzy")
-    rows <- 32L
     ids <- outer(seq_len(rows), seq_len(4L), function(i, j)
         (i + j - 1L) %% rows + 1L)
     writeBin(as.integer(t(ids)), paste0(prefix, ".indices.u32"),
@@ -307,13 +302,61 @@ test_that("full-graph Metal UMAP streams a prepared fuzzy graph", {
     knn <- massive_knn_graph(prefix, rows, 4L)
     directed <- massive_umap_memberships(knn)
     graph <- massive_umap_fuzzy_graph(directed, fuzzy_prefix,
-        memory_limit = "64MB")
+        memory_limit = "256MB")
     set.seed(1946)
     initial <- matrix(stats::rnorm(rows * 2L, sd = 0.2), ncol = 2L)
     init_path <- file.path(directory, "init.f32")
     writeBin(as.numeric(t(initial)), init_path, size = 4L,
         endian = "little")
     source <- massive_matrix(init_path, rows, 2L)
+    list(graph = graph, initial = initial, source = source,
+        init_path = init_path)
+}
+
+test_that("Metal UMAP caches eligible graphs automatically", {
+    skip_if_not(fastEmbedR:::embedding_metal_available_cpp())
+    directory <- tempfile()
+    dir.create(directory)
+    on.exit(unlink(directory, recursive = TRUE))
+    rows <- 100000L
+    fixture <- metal_ring_fixture(directory, rows)
+    graph <- fixture$graph
+    initial <- fixture$initial
+    cached <- massive_umap_optimize(graph, fixture$source,
+        file.path(directory, "cached.f32"), backend = "metal",
+        n_epochs = 16L, negative_sample_rate = 1L,
+        chunk_rows = 8192L, memory_limit = "2GB")
+    expect_identical(cached$optimizer, "metal_cached_compact_sgd")
+    expect_identical(cached$optimizer_backend_stages, "metal")
+    expect_equal(cached$parameters$cpu_tail_epochs, 0L)
+    expect_gt(cached$optimizer_stage_seconds[["cache_prepare"]], 0)
+    expect_equal(cached$optimizer_work$epochs_dispatched, 15L)
+    expect_gt(cached$optimizer_work$active_edges, 0)
+    expect_lte(cached$optimizer_work$active_edges, graph$n_edges)
+    expect_equal(cached$optimizer_work$cached_edges,
+        cached$optimizer_work$active_edges)
+    expect_equal(cached$optimizer_work$packed_scratch_bytes, 0)
+    expect_gt(cached$optimizer_work$coordinates_changed, 0)
+    expect_lte(cached$optimizer_work$coordinates_changed, 2 * rows)
+    expect_gte(cached$resources$observed_metal_owned_buffer_peak_bytes,
+        rows * 8 + graph$n_edges * 12)
+    found <- massive_read_rows(cached, 1L, rows)
+    expect_equal(dim(found), c(rows, 2L))
+    expect_true(all(is.finite(found)))
+    expect_gt(sum(abs(found - initial)), 0)
+})
+
+test_that("full-graph Metal UMAP streams a prepared fuzzy graph", {
+    skip_if_not(fastEmbedR:::embedding_metal_available_cpp())
+    directory <- tempfile()
+    dir.create(directory)
+    on.exit(unlink(directory, recursive = TRUE))
+    rows <- 32L
+    fixture <- metal_ring_fixture(directory, rows)
+    graph <- fixture$graph
+    initial <- fixture$initial
+    init_path <- fixture$init_path
+    source <- fixture$source
     path <- file.path(directory, "metal.f32")
     fit <- with_mocked_bindings(
         massive_umap_optimize_cpp = function(...) stop("CPU fallback"),
@@ -361,32 +404,6 @@ test_that("full-graph Metal UMAP streams a prepared fuzzy graph", {
             readBin(path, "raw", rows * 8L))
         expect_lte(parallel_fit$resources$estimated_peak_ram_bytes, limit)
     }
-    cached <- local({
-        prior <- options(fastEmbedR.metal_umap_cache_graph = TRUE)
-        on.exit(options(prior))
-        massive_umap_optimize(graph, source,
-            file.path(directory, "cached.f32"), backend = "metal",
-            n_epochs = 16L, negative_sample_rate = 1L,
-            chunk_rows = 5L, memory_limit = "2GB")
-    })
-    expect_identical(cached$optimizer, "metal_cached_compact_sgd")
-    expect_identical(cached$optimizer_backend_stages, "metal")
-    expect_equal(cached$parameters$cpu_tail_epochs, 0L)
-    expect_gt(cached$optimizer_stage_seconds[["cache_prepare"]], 0)
-    expect_equal(cached$optimizer_work$epochs_dispatched, 15L)
-    expect_gt(cached$optimizer_work$active_edges, 0)
-    expect_lte(cached$optimizer_work$active_edges, graph$n_edges)
-    expect_equal(cached$optimizer_work$cached_edges,
-        cached$optimizer_work$active_edges)
-    expect_equal(cached$optimizer_work$packed_scratch_bytes, 0)
-    expect_gt(cached$optimizer_work$coordinates_changed, 0)
-    expect_lte(cached$optimizer_work$coordinates_changed, 2 * rows)
-    expect_gte(cached$resources$observed_metal_owned_buffer_peak_bytes,
-        rows * 8 + graph$n_edges * 12)
-    found <- massive_read_rows(cached, 1L, rows)
-    expect_equal(dim(found), c(rows, 2L))
-    expect_true(all(is.finite(found)))
-    expect_gt(sum(abs(found - initial)), 0)
     batched <- file.path(directory, "batched.f32")
     native <- fastEmbedR:::massive_umap_optimize_metal_cpp(
         graph$offsets_path, graph$indices_path, graph$weights_path,
