@@ -413,16 +413,6 @@ void compute_row_probabilities_flat(const NumericMatrix& distances,
   for (int j = 0; j < k; ++j) row_p[j] *= inv_sum_p;
 }
 
-void compute_row_probabilities_float(const std::vector<float>& distances,
-                                     const int row,
-                                     const int k,
-                                     const double perplexity,
-                                     float* row_p) {
-  const std::size_t row_base = static_cast<std::size_t>(row) * k;
-  tsne_row_probabilities_float(distances.data() + row_base,
-                               k, perplexity, row_p);
-}
-
 template <typename ReadRow>
 SparseProbabilitiesF build_tsne_symmetric_probabilities(
     const IntegerMatrix& indices, const ReadRow& read_row,
@@ -608,9 +598,9 @@ SparseProbabilitiesF build_tsne_directed_probabilities_float(
     std::vector<float> row_p(k, 0.0f);
     double mass = 0.0;
     for (int row = first; row < last; ++row) {
-      compute_row_probabilities_float(distances, row, k,
-                                      perplexity, row_p.data());
       const std::size_t base = static_cast<std::size_t>(row) * k;
+      tsne_row_probabilities_float(distances.data() + base, k, perplexity,
+                                   row_p.data());
       for (int j = 0; j < k; ++j) {
         const int nb = indices(row, j) - offset;
         if (nb == row) continue;
