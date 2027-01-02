@@ -1,5 +1,8 @@
 # fastEmbedR 0.2.0
 
+* File-backed CUDA t-SNE and UMAP choose graph caches from the memory
+  budget. The previous internal cache switches have been removed.
+
 * CPU UMAP uses the graph and size rules directly. The unused internal
   pilot fits, their cache and their session options have been removed.
 * UMAP shares one curve-fitting routine across CPU, CUDA and Metal.

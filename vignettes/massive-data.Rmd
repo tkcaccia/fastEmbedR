@@ -169,13 +169,22 @@ The faissR selector chooses a search method for the requested backend and
 input. Inspect the returned pipeline for `stage_backend`, `knn_method`,
 and `stage_resources`. When storage routes select different KNN methods,
 their full-call times also include the effect of the selected algorithm.
-For large file-backed 2D t-SNE fits on one CUDA device, fastEmbedR can
-cache symmetric affinities across host RAM and VRAM. If the compact
-graph fits in the two budgets, CUDA reads the affinity files once and
-reuses that cache across iterations. A separately packed rank-30 graph
-requires a build that enables packed CUDA t-SNE and a verified graph record.
-The Metal UMAP file-backed route uses a weighted or binary CSR graph.
-The lossless framed UMAP reader is an alternate resident CPU route.
+
+For eligible 2D CUDA t-SNE fits with 30 neighbors and perplexity 30,
+the optimizer can work directly from neighbor IDs. It reads ahead when
+the memory budget and batch size allow. With a wider neighborhood,
+distances determine the affinity weights. On one GPU the optimizer
+can cache all or part of this weighted graph and stream the rest.
+The package selects the cache size automatically.
+
+For fuzzy UMAP with a spectral start and an in-memory layout,
+the package can store a pair of neighbors once with one weight for
+both directions. This requires a validated Euclidean graph with
+32-bit IDs, at most 2,048 neighbors per row and at most
+2,147,483,647 rows. It applies to 2D and 3D layouts on CPU and Metal
+and 2D layouts on CUDA. Binary UMAP instead assigns unit weight to
+each edge in the symmetric union.
+
 Metal t-SNE bounds graph uploads when graph streaming is selected, but
 keeps coordinates and optimizer state in memory and reserves FFT space.
 The device working-set admission rejects oversized fits before graph
@@ -196,6 +205,12 @@ rows to different workers helps distribute the pairs more evenly.
 The phase count and update limit are independent of cache size.
 Use `fit$parameters$synchronized_clipping` to identify the rule. A
 resident fit and a file-backed fit can produce different layouts.
+
+For file-backed UMAP on one CUDA device, leave `devices` at its default
+to update positions in place. An explicit list, even `devices = 0L`,
+requests coordinated updates. Each device then needs space for the
+entire layout. New positions become visible at different times in the
+two optimizers, so the results can differ even with the same seed.
 
 For 2D file-backed UMAP on a single CUDA device, the optimizer can
 keep frequently sampled edges in VRAM when the full graph does not fit.

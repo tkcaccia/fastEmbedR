@@ -207,12 +207,17 @@ matrix can be passed as `Y_init` to `tsne_knn()` or `tsne()` and saved with
 
 ## UMAP From KNN
 
-UMAP is implemented as a sparse graph optimization from a supplied KNN matrix.
-The implementation follows the UMAP fuzzy simplicial-set formulation [7,13]:
-local bandwidths are estimated per observation, neighbor distances are
-converted to directed membership strengths, the graph is symmetrized, and a
-low-dimensional layout is optimized with attractive edge updates and sampled
-repulsive updates.
+UMAP builds a sparse graph from computed or supplied neighbors. In fuzzy
+mode [7,13], a local bandwidth converts each row's distances to directed
+membership strengths. The fuzzy union combines both directions before
+the optimizer applies attractive updates and samples repulsive updates.
+
+For eligible file-backed fits, the graph stores one float32 weight per
+unordered pair. The spectral initializer and optimizer read that same
+weight for both directions. This saves a second copy of the edge while
+preserving the sampling frequency in each direction. The package selects
+the representation automatically. Binary UMAP changes the weights and
+therefore the optimization problem.
 
 ### CPU Graph Construction
 

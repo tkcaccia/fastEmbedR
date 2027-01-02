@@ -37,8 +37,8 @@ unavailable explicit accelerator request raises an error.
 | `knn_graph()` | native C++ graph construction | Metal KNN followed by native CPU graph construction | CUDA KNN followed by native CPU graph construction | A GPU label applies to neighbor search only; graph conversion is never reported as GPU work. |
 | `graph_cluster(..., landmarks = ...)` | resident reference KNN, native graph fit, all-row label vote | Metal reference KNN and native graph fit; CPU assembly and vote | CUDA reference KNN and native graph fit; CPU assembly and vote | Explicit landmark approximation with fixed reference labels and all-row membership/confidence. CPU `parallel.mode = "fit"` supports one shared multicore fit. GPU routes still need device qualification; no SSD files are used. |
 | `graph_cluster()` | native C++ Louvain and Leiden; experimental coordinated CPU fit threads | native Metal Louvain and Leiden | native CUDA Louvain and Leiden; experimental coordinated multi-GPU fit | CPU `parallel.mode = "fit"` shares one partition across local-move workers; its coarsening and Leiden refinement remain serial. Landmark clustering uses the same public call with `landmarks = ...`. GPUs split graph rows and synchronize one global partition through host RAM after each color phase. The landmark graph fit can use these devices while file-backed query KNN and label voting remain streamed on CPU. Small 5-8-device Louvain routing checks and two-A10G Louvain/Leiden checks passed; large-data quality and scaling remain unqualified. Unsupported requests fail without fallback. |
-| `umap(file_graph, ...)` | file-backed full-graph 2D/3D | file-backed full-graph 2D/3D | file-backed full-graph 2D/3D | CUDA accepts explicit device lists; 5-8-device file-backed execution remains unqualified. Large-data Metal quality and speed remain under qualification. |
-| `tsne(affinity_graph, ...)` | file-backed full-graph 2D/3D | experimental mapped or bounded-stream graph 2D/3D | experimental file-backed full-graph 2D/3D | Metal streams graph chunks when selected or when auto exceeds one chunk; its layout and optimizer state remain resident. FashionMNIST 5,000 and 70,000-row 2D comparisons and checkpoint resume passed; broader quality and scale remain unqualified. CUDA accepts explicit device lists in 2D/3D; a 17-row two-A10G 3D parity/resume check passed outside the UCT HPC. A 5-8-device file-backed fit remains unqualified. |
+| `umap(file_graph, ...)` | file-backed full-graph 2D/3D | file-backed full-graph 2D/3D | file-backed full-graph 2D/3D | CUDA uses in-place updates by default. Explicit devices select coordinated updates. Compare the measured configurations in the Figure 6 records below. |
+| `tsne(affinity_graph, ...)` | file-backed full-graph 2D/3D | experimental mapped or bounded-stream graph 2D/3D | experimental file-backed full-graph 2D/3D | Metal streams graph chunks when selected or when auto exceeds one chunk; its layout and optimizer state remain resident. FashionMNIST 5,000 and 70,000-row 2D comparisons and checkpoint resume passed; broader quality and scale remain unqualified. CUDA accepts explicit device lists in 2D/3D; a 17-row two-A10G 3D parity/resume check passed outside the UCT HPC. See the Figure 6 records below for earlier 2D measurements. |
 | `graph_cluster(file_graph, ...)` | file-backed multilevel Louvain and Leiden | file-backed multilevel Louvain and Leiden with native Metal local moves and Leiden refinement | experimental file-backed Louvain and Leiden with native CUDA local moves and refinement | Metal and CUDA stream bounded CSR chunks from SSD; CPU handles contraction, modularity, and Leiden connectivity audits. Native resident multi-GPU clustering keeps graph shards on the selected GPUs; the separate native bounded-upload route handles graphs beyond combined VRAM. Large-data CUDA quality and scaling remain under qualification. |
 | `evaluate_embedding()` | native/R quality metrics | CPU metrics after final layout transfer | CPU metrics after final layout transfer | Metrics are not labelled as GPU work. |
 
@@ -181,9 +181,11 @@ Ordinary resident 2D Metal CSR can use a single-thread CPU warm stage
 before the Metal optimizer. Compact resident 2D and wide graph routes use
 native Metal optimizer stages, as does the ordinary 3D route. The result
 records the selected route and any CPU and Metal stage lengths.
-File-backed 2D UMAP with at least 100,000 rows uses the compact Metal
-optimizer when the memory and SSD budgets admit it and checkpointing is
-off. It packs the CSR graph once, caches a bounded prefix in unified memory,
+For eligible file-backed fuzzy UMAP with a spectral start, Metal can
+read compressed reciprocal pairs in 2D and 3D. For a prepared CSR graph,
+the compact 2D optimizer requires at least 100,000 rows, sufficient memory
+and SSD space, and checkpointing off. It packs the graph once, caches
+a bounded prefix in unified memory,
 and streams the remaining edges from a temporary file. The fit records
 the cache size, temporary disk bytes, and stage times. The snapshot route
 supports smaller fits, checkpointing, and 3D. It includes 25 ordered CPU
@@ -196,6 +198,11 @@ projection. Standalone MPSGraph FFT diagnostic helpers were removed after MNIST
 tests did not justify exposing them as package features.
 
 ## CUDA
+
+The [Figure 6 records](https://github.com/tkcaccia/fastEmbed-extra/tree/5731172f4ccc7460650b7327d82f8895dcbecd33/manuscript/jss/replication/figure6-current)
+identify the hardware, source versions, memory budgets and observed failures
+for the 50-million-row study on one, two, four and eight GPUs. The study
+used 2D layouts. Those observations apply to the recorded builds.
 
 CUDA support is optional at build time. The package can use:
 

@@ -583,16 +583,14 @@ records `optimizer`, `parameters$cpu_update`, and
 `resources$effective_cpu_workers`. Other modes and backends reject
 `"synchronized"` rather than silently using another optimizer.
 
-The prepared-graph mode requires a graph and file-backed initialization
-supplied by the caller. The one-call mode builds them from the matrix.
-`massive_full_knn_graph()` uses the package's existing
-CPU exact/HNSW or CUDA cuVS exact/IVF search routes; approximate search
-remains approximate even when every row is optimized. The file-backed
-Metal full-graph UMAP supports 2D and 3D with streamed graph edges and a
-complete shared-memory layout.
-Its optimizer runs on Metal and then uses one CPU thread for 25 final
-epochs in 2D or 50 in 3D. The fit reports `optimizer_backend_stages`,
-`optimizer_stage_seconds`, and the combined pipeline backend.
+With a file-backed matrix, `umap()` prepares the neighbors, fuzzy graph
+and spectral start. A validated Euclidean KNN graph can also supply
+the neighbors directly. For an eligible fit, the same compressed pairs
+serve spectral initialization and optimization. The package chooses the
+representation from the input, backend and layout requirements.
+For a prepared fuzzy graph, supply the initial coordinates separately.
+Metal stores the full layout in shared memory. The reported stage times
+identify any CPU refinement.
 Experimental Metal full-graph t-SNE supports 2D and 3D.
 `graph_access = "mmap"`
 maps the complete read-only CSR graph into Metal buffers;
@@ -601,8 +599,10 @@ maps the complete read-only CSR graph into Metal buffers;
 exceeds one chunk. The layout and optimizer state remain resident. A
 deterministic integer grid is used in the file-backed Metal FFT routes;
 large-data performance remains unqualified.
-The coordinated CUDA optimizer is multi-GPU but retains a full layout on
-each GPU.
+For file-backed CUDA UMAP on one GPU, omit `devices` for in-place updates.
+An explicit list selects coordinated updates through NCCL, including
+when it names only one GPU. Each selected GPU retains a full layout.
+The update order can affect both timing and the final coordinates.
 Requests for unsupported backends fail explicitly.
 
 UMAP and t-SNE reject `massive = "auto"`: memory pressure must not

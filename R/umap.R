@@ -459,7 +459,12 @@ umap_input_storage <- function(data, landmarks, massive, automatic,
 #'   the sum of the four phase limits. At most 1,024 rows use a single
 #'   phase with a fixed limit of 16 on both storage routes. Different
 #'   phase schedules can yield different coordinates with the same seed.
-#' @param devices Optional CUDA device indices. In resident full-data mode,
+#' @param devices Optional CUDA device indices. For a file-backed fit on
+#'   one GPU, leave this argument at `NULL` to update coordinates in place.
+#'   An explicit device list, even of length one, requests coordinated
+#'   updates using NCCL. Each GPU holds the full layout. The update order
+#'   differs, so identical starts and seeds can yield different coordinates.
+#'   In resident full-data mode,
 #'   eligible Euclidean self-KNN with multiple CUDA devices uses faissR
 #'   CAGRA and returns host neighbors. See [precompute_knn()] for the
 #'   query and reference partitioning rules. Coordinated UMAP computes
