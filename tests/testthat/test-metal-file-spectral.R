@@ -130,7 +130,12 @@ test_that("CUDA file spectral resumes the committed basis and RNG", {
         readBin(reference$output, "raw", 8L * n))
 })
 
-test_that("file-backed UMAP selects CUDA spectral initialization", {
-    expect_identical(full_backed_umap_spectral_backend("cuda"), "cuda")
-    expect_identical(full_backed_umap_spectral_backend("cpu"), "cpu")
+test_that("file-backed UMAP selects the initializer from the graph", {
+    select <- full_backed_umap_spectral_backend
+    for (backend in c("cpu", "cuda", "metal")) {
+        expect_identical(select(backend, TRUE), backend)
+    }
+    expect_identical(select("cuda", FALSE), "cuda")
+    expect_identical(select("cpu", FALSE), "cpu")
+    expect_identical(select("metal", FALSE), "cpu")
 })

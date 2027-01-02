@@ -145,27 +145,15 @@ initialize_umap_gpu_host_knn <- function(indices, distances, cfg,
         )
         return(list(init = NULL, cfg = cfg))
     }
-    if (cfg$backend == "metal" &&
-        (umap_csr_needs_wide(nrow(indices), ncol(indices)) ||
-            is_float32_matrix(distances) ||
-            isTRUE(getOption("fastEmbedR.metal_umap_init_from_csr")) ||
-            isTRUE(getOption("fastEmbedR.metal_umap_csr_spectral")))) {
+    if (umap_csr_needs_wide(nrow(indices), ncol(indices)) ||
+        is_float32_matrix(distances)) {
         cfg$init_backend_reason <- "Initialize from the optimizer's CSR graph."
         return(list(init = NULL, cfg = cfg))
     }
     started <- proc.time()[[3L]]
-    init_distances <- if (is_float32_matrix(distances)) {
-        matrix(
-            as.numeric(distances),
-            nrow = nrow(indices),
-            ncol = ncol(indices)
-        )
-    } else {
-        distances
-    }
     init <- spectral_knn_init(
         indices,
-        init_distances,
+        distances,
         n_components = n_components,
         min_dist = cfg$min_dist,
         spectral_n_iter = cfg$spectral_n_iter,

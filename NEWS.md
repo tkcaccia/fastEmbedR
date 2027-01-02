@@ -1,5 +1,9 @@
 # fastEmbedR 0.2.0
 
+* Metal UMAP chooses its spectral initializer from the graph format
+  and input precision. Three internal overrides have been removed.
+  The default choices are unchanged.
+
 * File-backed CUDA t-SNE and UMAP choose graph caches from the memory
   budget. The previous internal cache switches have been removed.
 

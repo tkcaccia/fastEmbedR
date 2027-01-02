@@ -1290,16 +1290,10 @@ umap_graph_keep_float32 <- function(graph, use_float32) {
 initialize_umap_metal_csr <- function(graph, n_components, cfg, seed) {
     limit <- min(massive_available_ram_bytes(),
         massive_memory_bytes(fastembedr_memory_option()), na.rm = TRUE)
-    packed <- isTRUE(graph$metal_compact_resident)
-    init <- umap_csr_spectral_metal_cpp(graph$offsets, graph$neighbors,
+    umap_csr_spectral_metal_cpp(graph$offsets, graph$neighbors,
         graph$weights, as.integer(n_components),
         as.integer(cfg$spectral_n_iter), as.integer(seed), limit,
-        return_float32 = packed, target_sdev = cfg$init_scale)
-    if (packed) return(init)
-    scaled <- scale_embedding_sdev_r(init, cfg$init_scale)
-    stats <- "metal_spectral_buffer_bytes"
-    attr(scaled, stats) <- attr(init, stats)
-    scaled
+        return_float32 = TRUE, target_sdev = cfg$init_scale)
 }
 
 initialize_umap_cuda_csr <- function(graph, n_components, cfg, seed) {
@@ -1341,8 +1335,7 @@ umap_init_from_csr_graph <- function(graph,
         return(initialize_umap_cuda_csr(graph, n_components, cfg, seed))
     }
     if (identical(cfg$backend, "metal") &&
-        (isTRUE(graph$metal_compact_resident) ||
-            isTRUE(getOption("fastEmbedR.metal_umap_csr_spectral")))) {
+        isTRUE(graph$metal_compact_resident)) {
         return(initialize_umap_metal_csr(graph, n_components, cfg, seed))
     }
     if (identical(graph$offset_dtype, "uint64")) {

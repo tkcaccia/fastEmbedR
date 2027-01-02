@@ -589,6 +589,11 @@ the neighbors directly. For an eligible fit, the same compressed pairs
 serve spectral initialization and optimization. The package chooses the
 representation from the input, backend and layout requirements.
 For a prepared fuzzy graph, supply the initial coordinates separately.
+Supplied coordinates bypass spectral initialization. For a file-backed
+matrix, Metal computes the spectral start on the GPU for reciprocal
+pairs and on the CPU for standard CSR. For resident Metal fits with float32 KNN
+distances, the initializer and optimizer share the compact graph. The
+initializer returns float32 coordinates directly.
 Metal stores the full layout in shared memory. The reported stage times
 identify any CPU refinement.
 Experimental Metal full-graph t-SNE supports 2D and 3D.
@@ -603,6 +608,10 @@ For file-backed CUDA UMAP on one GPU, omit `devices` for in-place updates.
 An explicit list selects coordinated updates through NCCL, including
 when it names only one GPU. Each selected GPU retains a full layout.
 The update order can affect both timing and the final coordinates.
+The coordinated CUDA optimizer limits each coordinate to the interval
+from −16 to 16. Distinct observations may land on the same corner.
+Before interpreting such a group, compare its original neighbor lists
+and check whether the observations are connected in the graph.
 Requests for unsupported backends fail explicitly.
 
 UMAP and t-SNE reject `massive = "auto"`: memory pressure must not

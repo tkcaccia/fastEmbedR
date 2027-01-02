@@ -1,7 +1,6 @@
 test_that("resident Metal UMAP initializes directly from prepared CSR", {
     skip_if_not(embedding_metal_available_cpp())
-    previous <- options(fastEmbedR.metal_umap_csr_spectral = TRUE)
-    on.exit(options(previous))
+    skip_if_not_installed("float")
     local_mocked_bindings(
         spectral_knn_init = function(...) stop("Separate KNN initialization"),
         .package = "fastEmbedR")

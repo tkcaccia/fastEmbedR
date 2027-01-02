@@ -87,10 +87,8 @@ full_backed_umap_layout_controls <- function(rows, backend, layout_storage,
     invisible(NULL)
 }
 
-full_backed_umap_spectral_backend <- function(backend) {
-    if (backend == "metal" &&
-        isTRUE(getOption("fastEmbedR.metal_file_spectral"))) return("metal")
-    if (backend == "cuda") "cuda" else "cpu"
+full_backed_umap_spectral_backend <- function(backend, reciprocal) {
+    if (reciprocal || backend == "cuda") backend else "cpu"
 }
 
 full_backed_umap_init <- function(data, paths, dimensions, backend,
@@ -102,8 +100,8 @@ full_backed_umap_init <- function(data, paths, dimensions, backend,
     identity <- massive_checkpoint_input_files_identity(source)
     limit <- massive_memory_bytes(memory_limit)
     device_limit <- fastembedr_device_memory_limit(memory_limit)
-    initializer <- if (identical(graph$storage, "reciprocal")) backend else
-        full_backed_umap_spectral_backend(backend)
+    reciprocal <- identical(graph$storage, "reciprocal")
+    initializer <- full_backed_umap_spectral_backend(backend, reciprocal)
     signature <- if (checkpoint && initializer == "cuda") {
         massive_checkpoint_signature(list(
             implementation = massive_checkpoint_implementation_identity(),
@@ -124,9 +122,8 @@ full_backed_umap_init <- function(data, paths, dimensions, backend,
         cpu_workers = resolve_n_cores(n.cores),
         stream_cuda = initializer == "cuda",
         checkpoint_signature = signature,
-        reciprocal = identical(graph$storage, "reciprocal"))
-    if (identical(graph$storage, "reciprocal") &&
-        !isTRUE(built$reciprocal_graph)) stop(
+        reciprocal = reciprocal)
+    if (reciprocal && !isTRUE(built$reciprocal_graph)) stop(
         "Spectral initialization missed the compressed graph.",
         call. = FALSE)
     if (!identical(identity,
@@ -136,8 +133,7 @@ full_backed_umap_init <- function(data, paths, dimensions, backend,
     return(list(layout = massive_matrix(paths$spectral,
         data$nrow, dimensions), fit = NULL,
         backend = initializer, method = switch(initializer,
-            metal = if (isTRUE(built$reciprocal_graph))
-                "reciprocal_graph_spectral" else "mapped_graph_spectral",
+            metal = "reciprocal_graph_spectral",
             cuda = if (built$cuda_streamed_edges_per_multiply > 0)
                 "partially_cached_graph_spectral" else
                 "cached_graph_spectral",

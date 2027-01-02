@@ -87,25 +87,30 @@ test_that("wide binary 3D Metal UMAP visits every graph edge", {
         as.character(length(graph$neighbors)))
 })
 
-test_that("resident Metal UMAP can initialize from the same small CSR", {
-    skip_if_not(fastEmbedR:::embedding_metal_available_cpp())
+test_that("resident Metal UMAP selects initialization by input type", {
     skip_if_not_installed("float")
     rows <- 48L
     cols <- 4L
     idx <- outer(seq_len(rows), seq_len(cols),
-        function(i, j) (i + j - 1L) %% rows + 1L)
+        function(i, j) as.integer((i + j - 1L) %% rows + 1L))
     dst <- matrix(as.double(rep(seq_len(cols), each = rows)), rows)
-    before <- options(fastEmbedR.metal_umap_init_from_csr = TRUE)
-    on.exit(options(before))
-    with_mocked_bindings({
+    cfg <- list(backend = "metal", min_dist = 0.1, n_threads = 1L,
+        spectral_n_iter = 3L, init_scale = 1)
+    start <- function(d, mode) {
+        initialize_umap_gpu_host_knn(idx, d, cfg, mode, 42L, 2L)
+    }
+    expect_null(start(float::fl(dst), "fuzzy")$init)
+    expect_null(start(dst, "binary")$init)
+    initialized <- start(dst, "fuzzy")
+    expect_identical(initialized$cfg$init_backend, "cpu")
+    expect_true(all(is.finite(initialized$init)))
+    if (embedding_metal_available_cpp()) {
         layout <- umap_knn(idx, dst, backend = "metal", n.cores = 1L)
-        cfg <- attr(layout, "fastEmbedR_config")
-        expect_identical(cfg$init_backend, "cpu_fuzzy_csr")
-        expect_identical(cfg$optimizer_backend, "metal")
-        expect_gt(cfg$metal_gpu_epochs, 0)
-        expect_true(is.finite(cfg$initialization_elapsed_sec))
+        used <- attr(layout, "fastEmbedR_config")
+        expect_identical(used$init_backend, "cpu")
+        expect_identical(used$optimizer_backend, "metal")
+        expect_gt(used$metal_gpu_epochs, 0)
+        expect_true(is.finite(used$initialization_elapsed_sec))
         expect_true(all(is.finite(as.numeric(layout))))
-    },
-    spectral_knn_init = function(...) stop("Separate KNN initializer called"),
-    .package = "fastEmbedR")
+    }
 })

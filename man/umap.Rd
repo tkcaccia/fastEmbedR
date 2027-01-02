@@ -170,6 +170,10 @@ one GPU, leave this argument at \code{NULL} to update coordinates in place.
 An explicit device list, even of length one, requests coordinated
 updates using NCCL. Each GPU holds the full layout. The update order
 differs, so identical starts and seeds can yield different coordinates.
+The coordinated CUDA optimizer bounds each coordinate between
+-16 and 16. Distinct observations can reach the same boundary point.
+Check the input neighborhoods before interpreting a concentration
+at a corner of the layout.
 In resident full-data mode,
 eligible Euclidean self-KNN with multiple CUDA devices uses faissR
 CAGRA and returns host neighbors. See \code{\link[=precompute_knn]{precompute_knn()}} for the
@@ -315,9 +319,9 @@ parameter interchangeability with those packages.
 
 With a spectral start and an in-memory layout, file-backed
 fuzzy UMAP stores each pair once for 2D or 3D on CPU and Metal and
-for 2D on CUDA. Spectral initialization uses the first selected GPU.
-The coordinated optimizer shares the work across the selected GPUs.
-This applies to Euclidean KNN with a fixed
+for 2D on CUDA. CUDA spectral initialization uses the first
+selected GPU. The coordinated optimizer shares the work across GPUs.
+The pair representation applies to Euclidean KNN with a fixed
 number of neighbors and 32-bit IDs, from
 the matrix workflow or from \code{\link[=massive_knn_graph]{massive_knn_graph()}}. A single float32
 weight represents both directions. Spectral initialization keeps
@@ -326,7 +330,10 @@ graph cache. The output records the representation and cache use.
 A supplied KNN is preserved. With checkpointing, graph construction
 must finish before reuse. The saved-KNN route saves optimizer
 checkpoints every 25 epochs. Other routes retain their existing
-representation. No backend or storage mode is changed.
+representation. For a file-backed matrix, Metal computes the
+spectral start on the GPU for reciprocal pairs and on the CPU for
+standard CSR. Supplying coordinates with a prepared fuzzy graph
+bypasses spectral initialization.
 
 Resident fuzzy UMAP can share a weight between reciprocal
 edges on CPU. CUDA uses a compact edge schedule or a sparse graph
