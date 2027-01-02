@@ -11,7 +11,7 @@ and `../THIRD_PARTY_DEPENDENCIES.json`.
 | `FASTEMBEDR-LICENSE` | fastEmbedR original source | package release | Full MIT text retained in installed/source archives; `LICENSE` remains the R-standard MIT declaration |
 | `FAISS-LICENSE` | FAISS 1.14.3 | `0ca9df4792b173d573044ee14ca0704780176e82` | Historical KNN design reference |
 | `FAISS-MLX-LICENSE` | MLXPorts/Faiss-mlx | `d092af559375144fc719cd88a10e414f92c625fa` | Historical Metal KNN design reference |
-| `FAISSR-LICENSE` | faissR 0.1.3 | `b04018d29622a03f8f289794bf468ba25d835d24` | Required R dependency |
+| `FAISSR-LICENSE` | faissR 0.1.3 | `97fb2f216389597900e22d31b7c9a8a9fcb198da` | Required R dependency |
 | `APPLESILICONFFT-LICENSE` | AppleSiliconFFT | `5d0d51dbd983691ee99822ed74bc3f9a47136511` | Metal 512-point Stockham derivative |
 | `NETWORKIT-LICENSE` | NetworKit | `7b74f6af90bc0865c6c0937a206df63df331b712` | Conservatively retained design-reference notice |
 | `CUVS-LICENSE` | RAPIDS cuVS | build-resolved | Optional CUDA search via faissR |

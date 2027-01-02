@@ -26,7 +26,7 @@ Required R dependency
 
 faissR (MIT), copyright Stefano Cacciatore
    Repository: https://github.com/tkcaccia/faissR
-   Tested version: 0.1.3 at b04018d29622a03f8f289794bf468ba25d835d24
+   Tested version: 0.1.3 at 97fb2f216389597900e22d31b7c9a8a9fcb198da
    The installed package supplies the header faissR_api_v1.h and the
    registered routines used by src/faissr_hnsw_bridge.cpp. The historical
    adapter derived from f37ea97c5774200025b1480770b8ecbf1d2d7919 was

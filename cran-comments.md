@@ -42,7 +42,7 @@ submission.
 - The Linux check cannot validate Metal, CUDA, Windows or Apple toolchains.
   Separate hardware tests are required for accelerator claims.
 
-[faiss]: https://github.com/tkcaccia/faissR/commit/b04018d29622a03f8f289794bf468ba25d835d24
+[faiss]: https://github.com/tkcaccia/faissR/commit/97fb2f216389597900e22d31b7c9a8a9fcb198da
 [cran]: https://cran.r-project.org/package=faissR
 [checks]: CONTRIBUTING.md
 [extra]: https://github.com/tkcaccia/fastEmbed-extra
