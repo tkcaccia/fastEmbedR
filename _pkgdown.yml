@@ -11,6 +11,8 @@ navbar:
     right: [github]
 
 home:
+  sidebar:
+    html: docs/sidebar.html
   title: fastEmbedR
   description: >-
     Native UMAP and interpolation-based t-SNE from data or precomputed
