@@ -42,7 +42,7 @@ using Rcpp::NumericVector;
 
 // [[Rcpp::init]]
 void register_fastEmbedR_symbols(DllInfo *dll) {
-  R_forceSymbols(dll, TRUE);
+  R_forceSymbols(dll, static_cast<Rboolean>(true));
 }
 
 namespace {
