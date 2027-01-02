@@ -3748,7 +3748,9 @@ static const R_CallMethodDef CallEntries[] = {
     {NULL, NULL, 0}
 };
 
+void register_fastEmbedR_symbols(DllInfo *dll);
 RcppExport void R_init_fastEmbedR(DllInfo *dll) {
     R_registerRoutines(dll, NULL, CallEntries, NULL, NULL);
     R_useDynamicSymbols(dll, FALSE);
+    register_fastEmbedR_symbols(dll);
 }

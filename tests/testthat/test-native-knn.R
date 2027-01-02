@@ -1,3 +1,9 @@
+test_that("native calls require registered symbol objects", {
+    expect_type(fastembedr_build_config_cpp(), "list")
+    name <- "_fastEmbedR_fastembedr_build_config_cpp"
+    expect_false(is.loaded(name, PACKAGE = "fastEmbedR"))
+})
+
 exact_knn_reference <- function(x, k) {
     squared_norm <- rowSums(x * x)
     d2 <- outer(squared_norm, squared_norm, "+") - 2 * tcrossprod(x)

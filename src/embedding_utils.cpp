@@ -40,6 +40,11 @@ using Rcpp::List;
 using Rcpp::NumericMatrix;
 using Rcpp::NumericVector;
 
+// [[Rcpp::init]]
+void register_fastEmbedR_symbols(DllInfo *dll) {
+  R_forceSymbols(dll, TRUE);
+}
+
 namespace {
 
 bool is_float32_s4(SEXP x) {

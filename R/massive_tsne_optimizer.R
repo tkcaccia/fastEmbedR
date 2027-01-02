@@ -27,7 +27,8 @@
 #' allocation and during fitting. Graph streaming is not a fully streamed fit.
 #' This is a full-graph fit, not landmark projection. Optimization uses
 #' fixed iteration counts, without automatic KL stopping. Disk reads can
-#' be substantial. All routes can checkpoint optimizer state.
+#' be substantial. Compact Metal fits must start from scratch. Other
+#' routes can save and resume optimizer state.
 #'
 #' @param graph A result of [massive_tsne_affinities()].
 #' @param init File-backed `.f32` initial coordinates with two or three columns.

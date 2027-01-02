@@ -184,10 +184,13 @@ file-backed matrix selects a full fit unless landmarks are supplied.
 A saved KNN graph with 30 neighbors per row can also be supplied directly
 with \code{perplexity = 30} and file-backed \code{Y_init} for a 2D fit on
 CUDA or Metal. The optimizer uses the neighbor IDs directly because
-the conditional weights are uniform. With multiple CUDA devices and
-NCCL, each device owns a range of rows, caches as many of their IDs
-as its budget permits and streams the rest. Coordinates and gradients
-must fit on every device. Each device stores velocity and gain values
+the conditional weights are uniform. On one CUDA device, the package
+reads ahead when memory, batch size and the worker limit allow it.
+See \code{fit$resources$compact_graph_io} for the reader used.
+With multiple CUDA devices and NCCL, each device owns a range of
+rows, caches as many IDs as its budget permits and streams the rest.
+Coordinates and gradients must fit on every device. Each device
+stores velocity and gain values
 only for its own rows. The number of parallel graph readers is
 bounded by \code{n.cores}. This route requires 32-bit IDs and at most
 2,147,483,647 rows. Compact Metal fits require a fresh start.
