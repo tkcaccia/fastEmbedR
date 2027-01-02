@@ -12,7 +12,7 @@ if (!is.finite(limit) || limit <= 0) {
 }
 
 timing <- system.time({
-    testthat::test_dir(
+    results <- testthat::test_dir(
         "tests/testthat",
         reporter = "summary",
         package = "fastEmbedR",
@@ -20,6 +20,12 @@ timing <- system.time({
         stop_on_failure = TRUE
     )
 })
+durations <- as.data.frame(results)[c("file", "test", "real")]
+utils::write.csv(
+    durations[order(-durations$real), ],
+    file.path(out_dir, "testthat-durations.csv"),
+    row.names = FALSE
+)
 summary <- data.frame(
     elapsed_sec = unname(timing[["elapsed"]]),
     user_sec = unname(timing[["user.self"]]),

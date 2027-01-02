@@ -58,7 +58,7 @@ mkdir "$lib_dir" "$build_dir/fastEmbedR"
 commit="$(cat "$out_dir/git-commit.txt")"
 git archive --format=tar "$commit" > "$build_dir/source.tar"
 source_sha256="$(sha256_file "$build_dir/source.tar")"
-tar -xf "$build_dir/source.tar" -C "$build_dir/fastEmbedR"
+tar -xpf "$build_dir/source.tar" -C "$build_dir/fastEmbedR"
 
 if [[ -n "${FASTEMBEDR_VALIDATION_LOCALE:-}" ]]; then
   build_locale="$FASTEMBEDR_VALIDATION_LOCALE"
@@ -84,8 +84,9 @@ fi
   LC_ALL="$build_locale" LANG="$build_locale" \
     R CMD build fastEmbedR --compact-vignettes=gs+qpdf
 ) > "$out_dir/build.log" 2>&1
-package_tar="$(find "$build_dir" -maxdepth 1 -name 'fastEmbedR_*.tar.gz' -print -quit)"
-test -n "$package_tar"
+archives=("$build_dir"/fastEmbedR_*.tar.gz)
+[[ ${#archives[@]} -eq 1 && -f "${archives[0]}" ]]
+package_tar="${archives[0]}"
 Rscript --vanilla tools/check_source_archive.R "$package_tar"
 cp "$package_tar" "$out_dir/"
 
@@ -104,19 +105,19 @@ cat > "$out_dir/evidence-scope.csv" <<EOF
 "hardware_smoke_and_correctness","$backend",FALSE,"Strict execution, backend identity, numerical checks, and package tests on the named device; not a full scientific performance benchmark"
 EOF
 
-Rscript .github/scripts/validate-hardware.R "$backend" "$out_dir" \
+Rscript --vanilla .github/scripts/validate-hardware.R "$backend" "$out_dir" \
   > "$out_dir/runtime-validation.log" 2>&1
 
 numerical_backends="cpu"
 if [[ "$backend" != "cpu" ]]; then
   numerical_backends="cpu,$backend"
 fi
-Rscript tools/validate_tsne_numerics.R \
+Rscript --vanilla tools/validate_tsne_numerics.R \
   --backends="$numerical_backends" \
   --out-dir="$out_dir/tsne-numerical-validation" \
   > "$out_dir/tsne-numerical-validation.log" 2>&1
 
-Rscript .github/scripts/run-testthat-timed.R "$out_dir" \
+Rscript --vanilla .github/scripts/run-testthat-timed.R "$out_dir" \
   > "$out_dir/testthat.log" 2>&1
 
 (
@@ -136,7 +137,8 @@ if grep -Eq '^Status:.*(ERROR|WARNING)' \
   exit 5
 fi
 
-if [[ -n "$(git status --porcelain=v1)" || "$(git rev-parse HEAD)" != "$commit" ]]; then
+if [[ -n "$(git status --porcelain=v1)" ]] ||
+   [[ "$(git rev-parse HEAD)" != "$commit" ]]; then
   echo "Validation modified the checkout." >&2
   exit 4
 fi

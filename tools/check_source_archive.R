@@ -12,7 +12,8 @@ files <- sub("^fastEmbedR/", "", entries)
 files <- files[nzchar(files) & !endsWith(files, "/")]
 forbidden <- c(
     "^(archive|benchmarks|docs|examples|manuscript|results|tools|[.].*)/",
-    "^validation-artifacts($|/)", "^inst/examples/", "^src/Makevars$", "(^|/)[.][.]?/",
+    "^validation-artifacts($|/)", "^inst/examples/", "^src/Makevars$",
+    "(^|/)[.][.]?/",
     "[.](o|a|so|dll|dylib|sif|rds[.]tmp|f32|f64|u32|u64|py)$"
 )
 bad <- grep(paste(forbidden, collapse = "|"), files, value = TRUE)

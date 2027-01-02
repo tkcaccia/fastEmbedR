@@ -32,6 +32,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: r-lib/actions/setup-r@v2
+      - uses: r-lib/actions/setup-pandoc@v2
+      - uses: r-lib/actions/setup-tinytex@v2
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:
           extra-packages: |
@@ -58,7 +60,7 @@ jobs:
       - name: Check runner prerequisites
         run: |
           xcrun --find metal
-          Rscript -e 'stopifnot(requireNamespace("Rcpp"), requireNamespace("testthat"), requireNamespace("knitr"), requireNamespace("rmarkdown"))'
+          Rscript --vanilla -e 'stopifnot(requireNamespace("Rcpp"), requireNamespace("testthat"), requireNamespace("knitr"), requireNamespace("rmarkdown"))'
       - name: Validate native Metal implementation
         run: bash .github/scripts/run-hardware-validation.sh metal "$RUNNER_TEMP/validation-metal-${{ github.run_attempt }}"
       - name: Archive Metal evidence
@@ -80,7 +82,7 @@ jobs:
         run: |
           nvidia-smi --query-gpu=name,driver_version --format=csv
           "${NVCC:-${CUDA_HOME:-/usr/local/cuda}/bin/nvcc}" --version
-          Rscript -e 'stopifnot(requireNamespace("Rcpp"), requireNamespace("testthat"), requireNamespace("knitr"), requireNamespace("rmarkdown"))'
+          Rscript --vanilla -e 'stopifnot(requireNamespace("Rcpp"), requireNamespace("testthat"), requireNamespace("knitr"), requireNamespace("rmarkdown"))'
       - name: Validate native CUDA implementation
         env:
           FASTEMBEDR_USE_CUDA: "1"
