@@ -234,3 +234,35 @@ test_that("Metal t-SNE plans file-backed coordinates beyond 2^32", {
         graph_access = "stream", edge_chunk_capacity = 8388608L),
         "row count")
 })
+
+test_that("CUDA selects symmetric CSR from separate RAM and VRAM caps", {
+    local_mocked_bindings(
+        massive_available_ram_bytes = function() 4 * 1024^3,
+        massive_auto_cuda_free = function(...) 4 * 1024^3,
+        .package = "fastEmbedR")
+    mib <- 1024^2
+    n <- 131072L
+    graph <- list(n_vertices = n, n_edges = 160 * n, index_dtype = "uint32")
+    plan <- function(ram, vram, devices = 0L, dims = 2L) {
+        limit <- list(ram = ram * mib, vram = vram * mib)
+        access <- massive_tsne_graph_access(graph, "cuda", "auto", NULL,
+            limit, dims)$mode
+        grid <- if (dims == 2L) 1024L else 64L
+        buffers <- massive_tsne_cuda_buffers(graph, dims, grid, access,
+            limit$ram, limit, devices)
+        c(list(access = access), buffers)
+    }
+    small <- plan(380, 650)
+    expect_identical(small$access, "stream")
+    batch <- small$edge_capacity
+    expect_gte(small$cache_budget, 12 * batch)
+    expect_lt(small$cache_budget, 8 * graph$n_edges)
+    ends <- n + floor(graph$n_edges / batch)
+    expect_gte(small$host_cache_budget,
+        4 * graph$n_edges + 32 * batch + 4 * ends + 16 * mib)
+    expect_identical(plan(1024, 650)$access, "mmap")
+    expect_equal(plan(1024, 650)$host_cache_budget, 0)
+    expect_equal(plan(380, 1200)$host_cache_budget, 0)
+    expect_equal(plan(380, 650, 0:1)$host_cache_budget, 0)
+    expect_equal(plan(380, 380, dims = 3L)$host_cache_budget, 0)
+})

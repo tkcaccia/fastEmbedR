@@ -8463,7 +8463,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     SEXP checkpoint_callback = R_NilValue,
     double visits_done = 0, int dimensions = 2,
     std::string layout_storage = "memory",
-    SEXP devices = R_NilValue, bool cache_graph = true,
+    SEXP devices = R_NilValue,
     double device_memory_limit = 0, int wide_index_bytes = 0,
     bool reciprocal = false, int cpu_workers = 1) {
 #ifndef FASTEMBEDR_HAS_CUDA
@@ -8532,18 +8532,8 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
         fastembedr_massive_cuda_select_device(previous);
     }
   } restore{previous_device};
-  const auto csr_option = Rf_GetOption1(
-    Rf_install("fastEmbedR.cuda_umap_csr_device_cache"));
-  const bool want_csr_cache = Rf_isNull(csr_option) ? cache_graph :
-    TYPEOF(csr_option) == LGLSXP && Rf_xlength(csr_option) == 1 &&
-    LOGICAL(csr_option)[0] == TRUE;
-  const bool direct_csr = !multi_device && want_csr_cache;
+  const bool direct_csr = !multi_device;
   const auto row_capacity = std::min(chunk_rows, edge_capacity);
-  const auto counts_option = Rf_GetOption1(
-    Rf_install("fastEmbedR.cuda_umap_csr_tile_counts"));
-  const bool use_counts = direct_csr &&
-    (Rf_isNull(counts_option) || (TYPEOF(counts_option) == LGLSXP &&
-     Rf_xlength(counts_option) == 1 && LOGICAL(counts_option)[0] == TRUE));
   const auto graph_identity = [&]() {
     return std::array<std::string, 3>{graph_file_identity(offsets_path, true),
       graph_file_identity(indices_path, true),
@@ -8552,9 +8542,9 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   // Only coordinated snapshots allow reordering. Prefer a complete
   // directed cache on every device when it fits.
   const bool pair_candidate = reciprocal && multi_device &&
-    cache_graph && dimensions == 2 && n_epochs == 200 &&
+    dimensions == 2 && n_epochs == 200 &&
     negative_sample_rate == 5 && edge_capacity >= 4 && start_epoch < n_epochs;
-  const auto identity = use_counts || pair_candidate ? graph_identity() :
+  const auto identity = direct_csr || pair_candidate ? graph_identity() :
     std::array<std::string, 3>{};
   const auto initial_visits = whole_number(visits_done, "edge visits");
   CsrGraphSource graph(offsets_path, indices_path, weights_path,
@@ -8609,7 +8599,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   const bool owners = reciprocal && multi_device;
   std::vector<unsigned long long> eligible(owners ? ranks : 0);
   // A single cutoff selects complete bins without dropping ties.
-  const bool plan = use_counts && reciprocal && dimensions == 2 &&
+  const bool plan = direct_csr && reciprocal && dimensions == 2 &&
     protect && row_capacity % group == 0 && kUmapDueTileRows % row_capacity == 0 &&
     n_epochs - start_epoch > 1 && graph.pair_reader()->cuda_capacity() > 0 &&
     graph.pair_reader()->cuda_capacity() <= edge_capacity;
@@ -8714,7 +8704,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   std::size_t decode_bytes = 0;
   constexpr double metadata = 4. * 1024 * 1024;
   constexpr double end_bytes = 32768. * sizeof(int);
-  if (reciprocal && use_counts && n_epochs - start_epoch > 1 &&
+  if (reciprocal && direct_csr && n_epochs - start_epoch > 1 &&
       host_bytes + metadata + end_bytes <= memory_limit_bytes &&
       graph.pair_reader()->cuda_capacity()) {
     massive_umap_cuda_check(fastembedr_umap_pairs_begin(context.get(),
@@ -8723,7 +8713,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
         memory_limit_bytes), &decode_bytes));
   }
   std::size_t pinned = 0, transfer = 0;
-  const bool replay_rows = want_csr_cache && !multi_device &&
+  const bool replay_rows = direct_csr &&
     n_epochs - start_epoch > 1 && host_bytes + metadata < memory_limit_bytes;
   if (decode_bytes || replay_rows) {
     if (decode_bytes) host_bytes += end_bytes;
@@ -8737,10 +8727,9 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     decode_bytes += transfer;
   }
   std::uint64_t csr_prefix = 0;
-  const int cache = ((cache_graph || want_csr_cache) && !multi_device &&
-      n_epochs - start_epoch > 1) ?
+  const int cache = direct_csr && n_epochs - start_epoch > 1 ?
     fastembedr_massive_umap_cuda_cache_begin(context.get(), graph.edges(),
-      device_limit - decode_bytes, want_csr_cache ? &csr_prefix : nullptr) : 0;
+      device_limit - decode_bytes, &csr_prefix) : 0;
   if (cache == 0) csr_prefix = 0;
   if (cache < 0) massive_umap_cuda_check(1);
   const auto allocated_csr = csr_prefix;
@@ -8770,7 +8759,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     memory_limit_bytes - host_bytes - metadata, memory_limit_bytes,
     indices_path, cpu_workers, pinned != 0) :
     multi_device ? 0 : graph.retain_pairs(
-    cache && !csr_prefix ? graph.edges() : csr_prefix,
+    csr_prefix,
     memory_limit_bytes - host_bytes, cpu_workers, memory_limit_bytes);
   host_bytes += pair_cache;
   if (decode_bytes)
@@ -8807,9 +8796,6 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       first += count;
     }
   }
-  const auto coo_capacity = !multi_device && !direct_csr ? edge_capacity : 0;
-  std::vector<int> heads(coo_capacity), tails(coo_capacity);
-  std::vector<float> weights(coo_capacity), periods(coo_capacity);
   std::vector<int> row_ends(direct_csr ? row_capacity : 0);
   const float min_weight = max_weight / n_epochs;
   // Retain eligibility counts with original spans after structural validation.
@@ -8822,7 +8808,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     int eligible;
   };
   constexpr std::size_t count_limit = 4 * 1024 * 1024 / sizeof(TileCount);
-  const bool reuse_counts = !scheduled && use_counts && direct_csr &&
+  const bool reuse_counts = !scheduled && direct_csr &&
     csr_prefix < graph.edges();
   const auto count_capacity = reuse_counts ? static_cast<std::size_t>(
     std::min({static_cast<double>(count_limit),
@@ -8874,7 +8860,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     batch_bounds[r] = std::min<std::uint64_t>(eligible[r], bound);
     batch_bytes += sizeof(int) * batch_bounds[r];
   }
-  const int replay = owners && cache_graph && !start_epoch &&
+  const int replay = owners && !start_epoch &&
     batch_bytes + owner_workspace <= memory_limit_bytes - host_bytes ?
     fastembedr_massive_umap_multigpu_cache_begin(context.get(),
       eligible.data(), batch_bounds.data()) : 0;
@@ -9127,14 +9113,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       }
       edge_visits += cached_edge_visits;
       verify_identity();
-    } else if (cache && !csr_prefix && epoch > start_epoch) {
-      const auto began = std::chrono::steady_clock::now();
-      massive_umap_cuda_check(
-        fastembedr_massive_umap_cuda_cache_replay(context.get(), epoch));
-      device_step_seconds += std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - began).count();
-      edge_visits += cached_edge_visits;
-    } else if (!row_ends.empty()) {
+    } else {
       verify_identity();
       std::size_t tile_index = 0;
       for (std::uint64_t first = 1; first <= graph.vertices();) {
@@ -9214,45 +9193,6 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       if (csr_prefix && epoch > start_epoch)
         edge_visits += cached_edge_visits;
       verify_identity();
-    } else {
-      const double before_visits = edge_visits;
-      for (std::uint64_t first = 1; first <= graph.vertices();) {
-        const auto rows = graph.bounded_rows(first, coo_rows,
-                                             edge_capacity, true);
-        int active = 0;
-        auto flush = [&]() {
-          if (active == 0) return;
-          const auto started = std::chrono::steady_clock::now();
-          massive_umap_cuda_check(fastembedr_massive_umap_cuda_step(
-            context.get(), heads.data(), tails.data(), weights.data(),
-            periods.data(), active, epoch));
-          device_step_seconds += std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - started).count();
-          edge_visits += active;
-          active = 0;
-        };
-        const auto visit_started = std::chrono::steady_clock::now();
-        const auto before_steps = device_step_seconds;
-        graph.visit(first, rows,
-          [&](std::uint64_t source, std::uint32_t target,
-              float weight, std::uint64_t) {
-            if (weight < min_weight) return;
-            heads[active] = static_cast<int>(source - 1);
-            tails[active] = static_cast<int>(target - 1);
-            weights[active] = weight;
-            periods[active] = max_weight /
-              std::max(weight, 1.0e-6f);
-            if (++active == edge_capacity) flush();
-          });
-        graph_visit_seconds += std::max(0.0,
-          std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - visit_started).count() -
-          (device_step_seconds - before_steps));
-        flush();
-        first += rows;
-        Rcpp::checkUserInterrupt();
-      }
-      if (cache) cached_edge_visits = edge_visits - before_visits;
     }
     if (preparing) {
       graph.pair_reader()->index_due(start_epoch);
@@ -9391,13 +9331,11 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     Rcpp::Named("optimizer_row_bits") = 32,
     Rcpp::Named("endpoint_index_bits") = 32,
     Rcpp::Named("device_graph_cache_bytes") =
-      allocated_csr ? 8.0 * allocated_csr :
-        cache ? 16.0 * graph.edges() : owner_device_bytes,
+      allocated_csr ? 8.0 * allocated_csr : owner_device_bytes,
     Rcpp::Named("stream_resources") = stream_resources,
     Rcpp::Named("graph_feeder") = pair_stream ? "concurrent_reciprocal_pairs" :
       allocated_csr ? "cached_csr_device" :
-      (cache ? "cached_device" : multi_device ? "concurrent_owner" :
-        direct_csr ? "csr_rows" : "serial"),
+      multi_device ? "concurrent_owner" : "csr_rows",
     Rcpp::Named("devices") = device_ids,
     Rcpp::Named("n_vertices") = static_cast<double>(graph.vertices()),
     Rcpp::Named("n_edges") = static_cast<double>(graph.edges()),
@@ -10258,34 +10196,20 @@ List massive_tsne_optimize_cuda_cpp(
   }
   double compact_read_wait = 0.0, compact_slot_wait = 0.0;
   double compact_stream_bytes = 0.0, owner_reads = 0.0;
-  constexpr double cache_bytes_per_edge = 12;
-  const bool cache_fits_budget = graph_cache_budget < 0 ||
-    graph_edges <= graph_cache_budget / cache_bytes_per_edge;
-  const auto csr_option = Rf_GetOption1(
-    Rf_install("fastEmbedR.cuda_tsne_csr_device_cache"));
-  const bool default_csr = Rf_isNull(csr_option);
-  const bool explicit_csr = !direct && !multi && (default_csr ||
-    (TYPEOF(csr_option) == LGLSXP && Rf_xlength(csr_option) == 1 &&
-     LOGICAL(csr_option)[0] != NA_LOGICAL));
-  const bool want_csr_cache = explicit_csr &&
-    (default_csr || LOGICAL(csr_option)[0] == TRUE);
-  const bool try_symmetric = !direct && !multi && dims == 2 &&
-    access == "stream" &&
-    host_cache_budget > 0 && graph_edges % 2 == 0 &&
-    total - start_iter > 1;
+  const bool single_csr = !direct && !multi;
+  const bool reuse = single_csr && total - start_iter > 1;
+  const bool try_symmetric = reuse && dims == 2 && access == "stream" &&
+    host_cache_budget > 0 && graph_edges % 2 == 0;
   const double upload_device_bytes = 12.0 * edge_capacity;
   const auto csr_budget = try_symmetric && graph_cache_budget >= 0
     ? std::max(0.0, graph_cache_budget - upload_device_bytes) :
       graph_cache_budget;
   std::uint64_t csr_capacity = 0, csr_uploaded = 0;
-  const int cache = !direct && !multi && total - start_iter > 1 &&
-      (want_csr_cache || (!explicit_csr && cache_fits_budget)) ?
-    fastembedr_massive_tsne_cuda_cache_begin(context.get(), graph_edges,
-      csr_budget, want_csr_cache ? &csr_capacity : nullptr) : 0;
-  if (cache < 0) massive_tsne_cuda_check(1);
-  const bool coo_cache = cache == 1 && !csr_capacity;
+  if (reuse && fastembedr_massive_tsne_cuda_cache_begin(context.get(),
+        graph_edges, csr_budget, &csr_capacity) < 0)
+    massive_tsne_cuda_check(1);
   std::unique_ptr<TsneSymmetricCsr> symmetric;
-  if (try_symmetric && !coo_cache &&
+  if (try_symmetric &&
       (graph_cache_budget < 0 || graph_cache_budget >= upload_device_bytes)) {
     const auto half = graph_edges / 2;
     const auto cached = std::min(half, csr_capacity);
@@ -10301,11 +10225,8 @@ List massive_tsne_optimize_cuda_cpp(
         context.get()));
     }
   }
-  std::vector<int> heads(coo_cache ? edge_capacity : 0);
-  std::vector<int> tails(coo_cache ? edge_capacity : 0);
-  std::vector<float> weights(coo_cache ? edge_capacity : 0);
   const auto row_capacity = std::min(edge_capacity, symmetric ? 131072 : 32768);
-  std::vector<int> row_ends(!direct && !multi && !coo_cache ? row_capacity : 0);
+  std::vector<int> row_ends(single_csr ? row_capacity : 0);
   if (!row_ends.empty()) graph->prepare_cuda_rows(row_capacity, edge_capacity);
   for (int iter = start_iter; iter < total; ++iter) {
     const bool early = iter < early_iter;
@@ -10464,15 +10385,7 @@ List massive_tsne_optimize_cuda_cpp(
       }
       graph_upload_bytes += symmetric->upload_bytes(assemble);
       attraction_edges[0] += 2.0 * symmetric->edges();
-    } else if (coo_cache && iter > start_iter) {
-      const auto begin = std::chrono::steady_clock::now();
-      massive_tsne_cuda_check(fastembedr_massive_tsne_cuda_cache_replay(
-        context.get(), phase_exag));
-      attraction_sync_seconds += std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - begin).count();
-      attraction_edges[0] += graph_edges;
-      Rcpp::checkUserInterrupt();
-    } else if (!coo_cache) {
+    } else {
       const auto skip = iter > start_iter ? csr_uploaded : 0;
       for (std::uint64_t first = 1; first <= graph->vertices();) {
         const auto read_started = std::chrono::steady_clock::now();
@@ -10489,11 +10402,9 @@ List massive_tsne_optimize_cuda_cpp(
               static_cast<int>(rows), row_ends.data(), ids, values, edges,
               phase_exag, edge_offset));
             attraction_edges[0] += edges;
-            if (explicit_csr) {
-              graph_upload_bytes += 4.0 * rows + (ids ? 8.0 * edges : 0.0);
-              if (ids && umap_csr_cache_contains(
-                    csr_capacity, edge_offset, edges)) csr_uploaded += edges;
-            }
+            graph_upload_bytes += 4.0 * rows + (ids ? 8.0 * edges : 0.0);
+            if (ids && umap_csr_cache_contains(
+                  csr_capacity, edge_offset, edges)) csr_uploaded += edges;
             attraction_sync_seconds += std::chrono::duration<double>(
               std::chrono::steady_clock::now() - started).count();
           }, skip);
@@ -10504,40 +10415,6 @@ List massive_tsne_optimize_cuda_cpp(
         first += rows;
         Rcpp::checkUserInterrupt();
       }
-    } else {
-      int active = 0;
-      auto flush = [&]() {
-        if (active == 0) return;
-        const auto started = std::chrono::steady_clock::now();
-        massive_tsne_cuda_check(fastembedr_massive_tsne_cuda_attract(
-          context.get(), heads.data(), tails.data(),
-          weights.data(), active, phase_exag));
-        attraction_edges[0] += active;
-        attraction_sync_seconds += std::chrono::duration<double>(
-          std::chrono::steady_clock::now() - started).count();
-        active = 0;
-      };
-      for (std::uint64_t first = 1; first <= graph->vertices();) {
-        const auto read_started = std::chrono::steady_clock::now();
-        const auto rows = graph->bounded_rows(first, 8192,
-          edge_capacity, true);
-        const auto before_attraction = attraction_sync_seconds;
-        graph->visit(first, rows,
-          [&](std::uint64_t source, std::uint32_t target,
-              float weight, std::uint64_t) {
-            heads[active] = static_cast<int>(source - 1);
-            tails[active] = static_cast<int>(target - 1);
-            weights[active] = weight;
-            if (++active == edge_capacity) flush();
-          });
-        graph_visit_seconds += std::max(0.0,
-          std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - read_started).count() -
-          (attraction_sync_seconds - before_attraction));
-        first += rows;
-        Rcpp::checkUserInterrupt();
-      }
-      flush();
     }
     const auto update_started = std::chrono::steady_clock::now();
     int finish_status = 0;
@@ -10652,8 +10529,7 @@ List massive_tsne_optimize_cuda_cpp(
     Rcpp::Named("owner_wall_seconds") = owner_wall_seconds,
     Rcpp::Named("device_graph_cache_bytes") =
       direct ? 4.0 * cached_rows * kTsneCompactDegree + reverse_bytes :
-      multi ? largest_cache : coo_cache ? 12.0 * graph_edges :
-      8.0 * csr_capacity,
+      multi ? largest_cache : 8.0 * csr_capacity,
     Rcpp::Named("weighted_cache_bytes_per_device") = cache_bytes,
     Rcpp::Named("optimizer_state_bytes_per_device") =
       8.0 * dims * owner_rows,
@@ -10685,7 +10561,7 @@ List massive_tsne_optimize_cuda_cpp(
     Rcpp::Named("symmetric_upload_device_bytes") =
       symmetric == nullptr ? 0.0 : upload_device_bytes,
     Rcpp::Named("graph_upload_payload_bytes") = graph_upload_bytes,
-    Rcpp::Named("csr_row_stream") = !direct && !multi && !coo_cache,
+    Rcpp::Named("csr_row_stream") = single_csr,
     Rcpp::Named("repulsion_gpu_seconds") = repulsion_gpu_seconds,
     Rcpp::Named("stage_seconds") = List::create(
       Rcpp::Named("repulsion_enqueue") = repulsion_enqueue_seconds,

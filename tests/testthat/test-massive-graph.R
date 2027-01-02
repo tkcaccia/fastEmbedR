@@ -2280,15 +2280,12 @@ test_that("streamed CUDA t-SNE uses its FFT optimizer", {
     expect_identical(public$backend, "native_cuda_fft_graph_stream")
     expect_equal(massive_read_rows(public, 1L, n), observed,
         tolerance = 1e-4)
-    prefix <- local({
-        previous <- options(fastEmbedR.cuda_tsne_csr_device_cache = TRUE)
-        on.exit(options(previous))
-        tsne(graph, perplexity = 4, n_components = 2L, Y_init = start,
-            backend = "cuda", massive = "out_of_core_graph",
-            output = prefix_path, early_exaggeration_iter = 2L, n_iter = 3L,
-            learning_rate = 1, max_step_norm = Inf,
-            memory_limit = list(ram = "1GB", vram = "1GB"))
-    })
+    expect_true(cuda$parameters$csr_device_cache)
+    prefix <- tsne(graph, perplexity = 4, n_components = 2L, Y_init = start,
+        backend = "cuda", massive = "out_of_core_graph",
+        output = prefix_path, early_exaggeration_iter = 2L, n_iter = 3L,
+        learning_rate = 1, max_step_norm = Inf,
+        memory_limit = list(ram = "1GB", vram = "1GB"))
     expect_identical(prefix$backend, "native_cuda_fft_graph_stream")
     expect_identical(prefix$resources$graph_feeder, "cached_csr_device")
     expect_equal(prefix$resources$cached_csr_edges, graph$n_edges)
@@ -2296,24 +2293,21 @@ test_that("streamed CUDA t-SNE uses its FFT optimizer", {
     expect_lte(prefix$resources$estimated_peak_vram_bytes, 1024^3)
     expect_lt(prefix$resources$graph_upload_payload_bytes, 40 * graph$n_edges)
     expect_equal(massive_read_rows(prefix, 1L, n), observed, tolerance = 1e-4)
-    symmetric <- local({
-        previous <- options(fastEmbedR.cuda_tsne_symmetric_cache = TRUE,
-            fastEmbedR.cuda_tsne_csr_device_cache = FALSE)
-        on.exit(options(previous))
-        testthat::with_mocked_bindings(
-            do.call(massive_tsne_optimize, c(args,
-                list(output = symmetric_path, backend = "cuda"))),
-            massive_tsne_graph_access = function(...) list(
-                mode = "stream", capacity = NULL),
-            .package = "fastEmbedR")
-    })
-    expect_identical(symmetric$resources$graph_feeder,
-        "symmetric_csr_ram_and_device")
-    expect_gt(symmetric$resources$host_graph_cache_bytes, 0)
-    expect_equal(symmetric$resources$per_device_attraction_edges,
-        5 * graph$n_edges)
-    expect_equal(massive_read_rows(symmetric, 1L, n), observed,
-        tolerance = 1e-4)
+    # Reserve the second upload buffer but no device cache. A small
+    # batch exercises both upload slots across reciprocal CSR blocks.
+    capacity <- 32L
+    symmetric <- massive_tsne_optimize_cuda_cpp(graph$offsets_path,
+        graph$indices_path, graph$weights_path, "stream", init_path,
+        symmetric_path, n, 2L, 2L, 3L, 12, 1, 1, FALSE, .8, .8, .01, Inf,
+        0L, "", 0L, NULL, capacity, 0L, graph_cache_budget = 12 * capacity,
+        host_cache_budget = 32 * 1024^2)
+    expect_true(symmetric$symmetric_csr)
+    expect_equal(symmetric$device_graph_cache_bytes, 0)
+    expect_equal(symmetric$symmetric_upload_device_bytes, 12 * capacity)
+    expect_gt(symmetric$host_graph_cache_bytes, 0)
+    expect_equal(symmetric$per_device_attraction_edges, 5 * graph$n_edges)
+    expect_equal(readBin(symmetric_path, numeric(), 2L * n, size = 4L,
+        endian = "little"), as.vector(t(observed)), tolerance = 1e-4)
     single <- list(graph, start, early_exaggeration_iter = 0L,
         n_iter = 1L, learning_rate = 1, memory_limit = "1GB")
     reference <- do.call(massive_tsne_optimize,
@@ -3247,7 +3241,7 @@ test_that("CUDA streams fuzzy UMAP edges without CPU fallback", {
     one_batch_path <- tempfile(fileext = ".f32")
     public_path <- tempfile(fileext = ".f32")
     checkpoint_path <- tempfile(fileext = ".f32")
-    csr_paths <- replicate(2L, tempfile(fileext = ".f32"))
+    csr_paths <- c(output, tempfile(fileext = ".f32"))
     on.exit(unlink(c(paste0(source, c(".indices.u32",
         ".distances.f32")), paste0(prefix, c(".offsets.u64",
         ".indices.u32", ".weights.f32")), init_path, output,
@@ -3271,28 +3265,13 @@ test_that("CUDA streams fuzzy UMAP edges without CPU fallback", {
     writeBin(as.vector(t(start)), init_path, size = 4L,
         endian = "little")
     init <- massive_matrix(init_path, n, 2L)
-    fitted <- local({
-        previous <- options(fastEmbedR.cuda_umap_graph_cache = FALSE,
-            fastEmbedR.cuda_umap_csr_device_cache = FALSE)
-        on.exit(options(previous))
-        massive_umap_optimize(graph, init, output,
+    csr <- lapply(seq_along(csr_paths), function(i)
+        massive_umap_optimize(graph, init, csr_paths[i],
             n_epochs = 30L, negative_sample_rate = 2L,
-            learning_rate = 0.05, chunk_rows = 3L,
-            memory_limit = "256MB", backend = "cuda")
-    })
+            learning_rate = 0.05, chunk_rows = 3L, backend = "cuda",
+            memory_limit = c("256MB", "512MB")[i]))
+    fitted <- csr[[1L]]
     expect_identical(fitted$native_backend_used, "native_cuda_umap_stream")
-    expect_identical(fitted$resources$graph_feeder, "serial")
-    expect_null(fitted$resources$uploaded_graph_edges_this_call)
-    csr <- local({
-        previous <- options(fastEmbedR.cuda_umap_graph_cache = FALSE,
-            fastEmbedR.cuda_umap_csr_device_cache = TRUE)
-        on.exit(options(previous))
-        lapply(seq_along(csr_paths), function(i)
-            massive_umap_optimize(graph, init, csr_paths[i],
-                n_epochs = 30L, negative_sample_rate = 2L,
-                learning_rate = 0.05, chunk_rows = 3L, backend = "cuda",
-                memory_limit = c("256MB", "512MB")[i]))
-    })
     expect_identical(csr[[1L]]$resources$graph_feeder, "csr_rows")
     expect_identical(csr[[2L]]$resources$graph_feeder, "cached_csr_device")
     expect_identical(csr[[2L]]$native_backend_used, "native_cuda_umap_cached")
@@ -4057,8 +4036,9 @@ test_that("coordinated UMAP budgets padded device layouts", {
                 3L, "memory", 0L), 7L)
             expect_equal(capacity(graph, 156, 3L, limit,
                 3L, "memory", 0:1), 3L)
+            # Single-device CSR uses the 16-byte staging bound here.
             expect_equal(capacity(graph, 156, 3L, limit,
-                3L, "memory", NULL), 18L)
+                3L, "memory", NULL), 20L)
             graph$max_degree <- 100L
             expect_equal(capacity(graph, 156, 3L, limit,
                 3L, "memory", 0L), 7L)
@@ -4080,8 +4060,7 @@ test_that("CUDA UMAP reserves compressed readers before sizing batches", {
     guard <- 2^18 + ceiling(graph$n_vertices / 16)
     capacity <- fastEmbedR:::massive_umap_cuda_capacity
     batch <- function(ram, devices)
-        capacity(graph, 8e6, 8192L, ram, 2L, "memory", devices,
-            csr = is.null(devices))
+        capacity(graph, 8e6, 8192L, ram, 2L, "memory", devices)
     with_mocked_bindings(
         {
             expect_equal(batch(200 * mib, 0L),
@@ -4114,11 +4093,11 @@ test_that("CUDA UMAP guards only CSR batches of more than 32 rows", {
         massive_cuda_memory_cpp = function() list(free_bytes = 1e12),
         .package = "fastEmbedR")
     fit <- function(bytes, n = 33, chunk = 64L, devices = NULL,
-            dtype = "uint32", csr = TRUE) {
+            dtype = "uint32") {
         graph <- list(n_vertices = n, n_edges = 1000, index_dtype = dtype)
         limit <- 128 * 1024^2 + min(chunk, 8192) * 8 + bytes
         fastEmbedR:::massive_umap_cuda_capacity(graph, 8 * n, chunk,
-            limit, 2L, "memory", devices, csr = csr)
+            limit, 2L, "memory", devices)
     }
     # For 33 vertices, the map takes 33 bytes and the flags take three.
     guard <- 33 + 3
@@ -4133,8 +4112,8 @@ test_that("CUDA UMAP guards only CSR batches of more than 32 rows", {
     # The COO offset window is capped by both the graph and 65,536 rows.
     expect_identical(fit(8 * 34 + 40, devices = 0L), 1L)
     expect_error(fit(8 * 34 + 39, devices = 0L), "budget")
-    expect_identical(fit(8 * 65537 + 16, n = 1e9, chunk = 1e5,
-        csr = FALSE), 1L)
+    expect_identical(fit(8 * 65537 + 40, n = 1e9, chunk = 1e5,
+        devices = 0L), 1L)
 })
 
 test_that("coordinated t-SNE budgets one edge buffer per device", {

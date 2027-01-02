@@ -46,7 +46,6 @@ umap_pair_graph <- function(x, prefix, memory_limit, workers) {
 
 umap_pair_fit <- function(data, output, plan, checkpoint, resume) {
     input <- umap_pair_input(data)
-    if (plan$backend == "cuda" && is.null(plan$devices)) umap_pair_feeder()
     if (plan$backend == "metal" && !isTRUE(embedding_metal_available_cpp()))
         stop("Compressed UMAP requires native Metal.", call. = FALSE)
     if (plan$backend == "cuda" && !isTRUE(embedding_cuda_available_cpp())) stop(
@@ -209,13 +208,6 @@ umap_pair_disk <- function(n, k, budget, workers) {
     payload <- 8 * as.double(n) * k
     max(2 * payload + 16 * min(n * as.double(k), packets),
         payload + metadata + 8 * (n + 1) + 8 * as.double(n) * 8)
-}
-
-umap_pair_feeder <- function() {
-    if (!isTRUE(getOption("fastEmbedR.cuda_umap_csr_device_cache",
-        getOption("fastEmbedR.cuda_umap_graph_cache", TRUE)))) stop(
-        "Compressed UMAP requires the CUDA row feeder. ",
-        "Remove the CUDA graph cache override.", call. = FALSE)
 }
 
 # Row replay splits directed adjacency lists. Pair replay splits physical

@@ -21,9 +21,6 @@ extern "C" int fastembedr_massive_tsne_cuda_ids_attract(
 extern "C" int fastembedr_massive_tsne_cuda_begin(void* context);
 extern "C" int fastembedr_massive_tsne_cuda_repulsion_ms(
     void* context, float* elapsed_ms);
-extern "C" int fastembedr_massive_tsne_cuda_attract(
-    void* context, const int* heads, const int* tails,
-    const float* weights, int edges, float exaggeration);
 extern "C" int fastembedr_massive_tsne_cuda_attract_rows(
     void* context, int first_row, int rows, const int* row_ends,
     const void* indices, const void* weights, int edges,
@@ -31,10 +28,8 @@ extern "C" int fastembedr_massive_tsne_cuda_attract_rows(
     bool symmetric = false, bool pipelined = false);
 extern "C" int fastembedr_massive_tsne_cuda_pipeline_begin(void* context);
 extern "C" int fastembedr_massive_tsne_cuda_cache_begin(
-    void* context, std::uint64_t edges, double cache_budget = -1,
-    std::uint64_t* csr_edges = nullptr);
-extern "C" int fastembedr_massive_tsne_cuda_cache_replay(
-    void* context, float exaggeration);
+    void* context, std::uint64_t edges, double cache_budget,
+    std::uint64_t* csr_edges);
 extern "C" int fastembedr_massive_tsne_cuda_finish(
     void* context, float learning_rate, float momentum,
     float min_gain, float max_step_norm);

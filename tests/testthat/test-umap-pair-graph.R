@@ -123,12 +123,6 @@ test_that("saved graph fitting protects unrelated intermediate files", {
     }
 })
 
-test_that("unsupported CUDA feeder overrides fail before building pairs", {
-    old <- options(fastEmbedR.cuda_umap_csr_device_cache = FALSE)
-    on.exit(options(old))
-    expect_error(umap_pair_feeder(), "CUDA row feeder")
-})
-
 test_that("multi-device validation receives its checkpoint state", {
     local_mocked_bindings(massive_umap_validate_cuda_fit =
         function(plan, graph, built, saved) {
@@ -152,9 +146,6 @@ test_that("large file-backed CUDA pairs need one validation window", {
     expect_error(plan(rate = 7L), "budget")
     expect_error(plan(dim = 3L), "budget")
     expect_error(plan(limit = 2^30), "budget")
-    old <- options(fastEmbedR.cuda_umap_graph_cache = FALSE)
-    on.exit(options(old), add = TRUE)
-    expect_error(plan(), "budget")
 })
 
 test_that("one coordinated GPU schedules pairs only under pressure", {

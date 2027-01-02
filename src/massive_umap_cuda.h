@@ -91,9 +91,6 @@ extern "C" void* fastembedr_massive_umap_cuda_create(
     float max_weight, unsigned int seed, int managed_layout);
 extern "C" int fastembedr_massive_umap_cuda_upload(
     void* context, int first, int rows, const float* layout);
-extern "C" int fastembedr_massive_umap_cuda_step(
-    void* context, const int* heads, const int* tails,
-    const float* weights, const float* periods, int edges, int epoch);
 extern "C" int fastembedr_massive_umap_cuda_step_csr(
     void* context, int first, int rows, const int* row_ends,
     const void* tails, const void* weights, int edges, int epoch,
@@ -129,9 +126,7 @@ extern "C" int fastembedr_umap_pairs_slice(
     void* raw, int from, int count, int destination);
 extern "C" int fastembedr_massive_umap_cuda_cache_begin(
     void* context, std::uint64_t edges, double memory_limit,
-    std::uint64_t* csr_edges = nullptr);
-extern "C" int fastembedr_massive_umap_cuda_cache_replay(
-    void* context, int epoch);
+    std::uint64_t* csr_edges);
 extern "C" int fastembedr_massive_umap_cuda_finish_epoch(void* context);
 extern "C" int fastembedr_massive_umap_cuda_download(
     void* context, int first, int rows, float* layout);

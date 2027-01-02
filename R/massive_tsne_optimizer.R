@@ -268,12 +268,11 @@ massive_tsne_cuda_resources <- function(resources, plan, fit) {
     if (length(fit$owner_grid)) resources$owner_grid <- fit$owner_grid
     multi <- length(plan$devices) > 1L
     resources$graph_feeder <- if (multi) "concurrent_owner" else "serial"
-    if (isTRUE(fit$csr_row_stream)) resources$graph_feeder <- "csr_rows"
     cache <- fit$device_graph_cache_bytes %||% 0
     resources$device_graph_cache_bytes <- cache
     resources$estimated_peak_vram_bytes <- plan$peak_vram + cache
-    if (cache > 0) resources$graph_feeder <- if (fit$cached_csr_edges > 0)
-        "cached_csr_device" else "cached_device"
+    if (isTRUE(fit$csr_row_stream)) resources$graph_feeder <-
+        if (cache > 0) "cached_csr_device" else "csr_rows"
     if (isTRUE(fit$symmetric_csr)) {
         resources$graph_feeder <- "symmetric_csr_ram_and_device"
         resources$host_graph_cache_bytes <- fit$host_graph_cache_bytes
@@ -714,10 +713,8 @@ massive_tsne_optimize_plan <- function(graph, init, output,
     if (backend == "metal" && controls$workers != 1L) stop(
         "Metal t-SNE requires `n.cores = 1`; no backend fallback.",
         call. = FALSE)
-    csr_cache <- getOption("fastEmbedR.cuda_tsne_csr_device_cache", TRUE)
-    if (backend == "cuda" && length(selected) == 1L &&
-        is.logical(csr_cache) && length(csr_cache) == 1L && !is.na(csr_cache))
-        controls$parameters$csr_device_cache <- csr_cache
+    if (backend == "cuda" && length(selected) == 1L)
+        controls$parameters$csr_device_cache <- TRUE
     controls$parameters$devices <- selected
     controls$parameters$gpu_identity <- identity
     if (backend %in% c("metal", "cuda") || massive_tsne_is_direct(graph))
@@ -881,10 +878,8 @@ massive_tsne_cuda_buffers <- function(graph, dimensions, grid, access,
     prefetch <- readers && peak_ram + reserve <= 0.8 * limit &&
         min(floor(capacity / 30), n - floor((device - peak_vram) / 120)) *
             120 >= 12 * 1024^2
-    cache_setting <- getOption("fastEmbedR.cuda_tsne_symmetric_cache")
-    symmetric <- !direct && (isTRUE(cache_setting) ||
-        (is.null(cache_setting) && access == "stream" &&
-            8 * graph$n_edges > device - peak_vram))
+    symmetric <- !direct && access == "stream" &&
+        8 * graph$n_edges > device - peak_vram
     list(edge_capacity = capacity, peak_vram = peak_vram,
         peak_ram = peak_ram + if (prefetch) reserve else 0, prefetch = prefetch,
         host_cache_budget = if (feeders == 1L && dimensions == 2L && symmetric)

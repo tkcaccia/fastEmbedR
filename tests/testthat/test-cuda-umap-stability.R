@@ -44,8 +44,6 @@ test_that("CUDA UMAP never replaces an invalid coordinate with zero", {
 
 test_that("CUDA handles long CSR rows without losing attraction pairs", {
     skip_if_not(embedding_cuda_available_cpp())
-    old <- options(fastEmbedR.cuda_umap_csr_device_cache = TRUE)
-    on.exit(options(old), add = TRUE)
     root <- tempfile("umap-hubs-")
     dir.create(root)
     on.exit(unlink(root, recursive = TRUE), add = TRUE)
@@ -64,7 +62,7 @@ test_that("CUDA handles long CSR rows without losing attraction pairs", {
         run <- massive_umap_optimize_cuda_cpp(
             files[1], files[2], files[3], n, files[4], "f32", out,
             3L, 0L, step, 0.1, 1, 42L, min(64L, batch), batch,
-            512 * 1024^2, dimensions = dims, cache_graph = TRUE,
+            512 * 1024^2, dimensions = dims,
             device_memory_limit = 512 * 1024^2)
         expect_identical(run$graph_feeder, "cached_csr_device")
         expect_equal(run$edge_visits, 3 * (d + 1))
@@ -89,8 +87,6 @@ test_that("CUDA handles long CSR rows without losing attraction pairs", {
 
 test_that("CUDA limits simultaneous updates to a common CSR target", {
     skip_if_not(embedding_cuda_available_cpp())
-    old <- options(fastEmbedR.cuda_umap_csr_device_cache = TRUE)
-    on.exit(options(old), add = TRUE)
     root <- tempfile("umap-incoming-")
     dir.create(root)
     on.exit(unlink(root, recursive = TRUE), add = TRUE)
@@ -109,7 +105,7 @@ test_that("CUDA limits simultaneous updates to a common CSR target", {
             run <- massive_umap_optimize_cuda_cpp(
                 files[1], files[2], files[3], n, files[4], "f32", out,
                 2L, 0L, 1, 0.1, 1, 42L, batch, 8192L, 512 * 1024^2,
-                dimensions = dims, cache_graph = TRUE,
+                dimensions = dims,
                 device_memory_limit = 512 * 1024^2)
             vals <- readBin(out, numeric(), n * dims, size = 4L)
             expect_identical(run$graph_feeder, "cached_csr_device")

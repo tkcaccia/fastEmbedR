@@ -33,9 +33,6 @@ scheduled_pair_files <- function(paths, compact = TRUE) {
 
 test_that("CUDA processes both pair directions on their original dates", {
     skip_if_not(embedding_cuda_available_cpp())
-    old <- options(fastEmbedR.cuda_umap_csr_device_cache = TRUE,
-        fastEmbedR.cuda_umap_csr_tile_counts = TRUE)
-    on.exit(options(old), add = TRUE)
     root <- tempfile("scheduled-")
     dir.create(root)
     on.exit(unlink(root, recursive = TRUE), add = TRUE)
@@ -46,7 +43,7 @@ test_that("CUDA processes both pair directions on their original dates", {
         0.1, 1, 42L, 8192L, 15L * 65536L, 1536 * 1024^2,
         checkpoint_every = 2L, checkpoint_callback = function(...) NULL,
         start_epoch = done, visits_done = done * 15 * n,
-        cache_graph = TRUE, device_memory_limit = 325 * 1024^2,
+        device_memory_limit = 325 * 1024^2,
         reciprocal = TRUE, cpu_workers = 2L)
     z <- fit(0L)
     r <- z$stream_resources

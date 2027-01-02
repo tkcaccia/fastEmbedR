@@ -236,7 +236,6 @@ massive_umap_native_fit <- function(graph, init, plan, saved,
             saved$epoch, saved$every, saved$progress,
             saved$edge_visits, init$ncol, layout_storage,
             plan$devices %||% integer(),
-            isTRUE(getOption("fastEmbedR.cuda_umap_graph_cache", TRUE)),
             plan$device_limit, plan$parameters$wide_index_bytes %||% 0L,
             identical(graph$storage, "reciprocal"), cpu_workers = plan$n.cores)
     } else if (backend == "metal") {
@@ -711,7 +710,7 @@ massive_umap_optimize_plan <- function(graph, init, output,
     edge_capacity <- if (backend == "cuda") {
         massive_umap_cuda_capacity(graph, layout$bytes,
             controls$chunk_rows, layout$limit, init$ncol, layout_storage,
-            devices, device_limit, csr = isTRUE(controls$csr_device_cache),
+            devices, device_limit,
             max_batch = if (is.list(memory_limit)) 4000000L else 1000000L,
             wide_index_bytes = controls$wide_index_bytes, controls = controls)
     } else layout$metal_capacity
@@ -737,9 +736,7 @@ massive_umap_cuda_plan_controls <- function(controls, graph, devices) {
     if (graph$n_vertices > .Machine$integer.max) {
         controls$wide_index_bytes <- if (graph$index_dtype == "uint64")
             8L else 4L
-    } else if (is.null(devices) &&
-        isTRUE(getOption("fastEmbedR.cuda_umap_csr_device_cache",
-            getOption("fastEmbedR.cuda_umap_graph_cache", TRUE)))) {
+    } else if (is.null(devices)) {
         controls$csr_device_cache <- TRUE
     }
     controls
@@ -776,7 +773,6 @@ massive_umap_plan_storage <- function(devices, backend, graph,
     if (identical(graph$storage, "reciprocal")) {
         if (backend != "cpu" && layout_storage != "memory") stop(
             "Compressed GPU UMAP needs an in-memory layout.", call. = FALSE)
-        if (backend == "cuda" && is.null(devices)) umap_pair_feeder()
     }
     massive_umap_validate_wide_cuda_storage(graph$n_vertices, backend,
         devices, layout_storage)
@@ -827,14 +823,13 @@ massive_umap_pair_reader_bytes <- function(graph, owners) {
 }
 
 massive_umap_cuda_host_capacity <- function(graph, chunk_rows, bytes,
-        devices, csr) {
+        devices) {
     # Even one explicitly selected device uses the coordinated COO path.
     n <- graph$n_vertices
-    if (!is.null(devices) || !csr) {
+    if (!is.null(devices)) {
         owners <- max(1L, length(devices))
         offsets <- 8 * (min(chunk_rows, n, 65536) + 1)
-        per_edge <- if (is.null(devices)) 16 else 40
-        return((bytes / owners - offsets) / per_edge)
+        return((bytes / owners - offsets) / 40)
     }
     target <- if (identical(graph$index_dtype, "uint64")) 16 else 8
     # Row ends take 12 bytes per min(chunk_rows, capacity), plus 8 bytes.
@@ -855,7 +850,7 @@ massive_umap_cuda_capacity <- function(graph, layout_bytes,
                                         dimensions, layout_storage,
                                         devices = NULL,
                                         device_limit = Inf,
-                                        max_batch = 1000000L, csr = FALSE,
+                                        max_batch = 1000000L,
                                         wide_index_bytes = NULL,
                                         controls = NULL) {
     free_bytes <- if (is.null(devices)) {
@@ -879,7 +874,7 @@ massive_umap_cuda_capacity <- function(graph, layout_bytes,
         min(chunk_rows, 8192L) * dimensions * 4
     host <- function(readers) massive_umap_cuda_host_capacity(graph,
         chunk_rows, room - massive_umap_pair_reader_bytes(graph, readers),
-        devices, csr)
+        devices)
     host_capacity <- host(host_batches)
     # Preserve directed replay when it fits. Pair owners can share one
     # validation reader and then consume disjoint 64-bit file ranges.
@@ -887,7 +882,6 @@ massive_umap_cuda_capacity <- function(graph, layout_bytes,
         identical(graph$storage, "reciprocal") &&
         identical(controls$n_epochs, 200L) &&
         identical(controls$negative_sample_rate, 5L) &&
-        isTRUE(getOption("fastEmbedR.cuda_umap_graph_cache", TRUE)) &&
         min(graph$n_edges, max_batch, available / per_edge, host(1)) >= 4)
         host_capacity <- host(1)
     capacity <- floor(min(graph$n_edges, max_batch, available / per_edge,

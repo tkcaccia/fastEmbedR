@@ -58,7 +58,7 @@ test_that("native wide CUDA follows the same UMAP schedules for both widths", {
                     paths[[if (width == 8L) 3L else 2L]], paths[[4L]], n,
                     paths[[5L]], "f32", output, 4L, 2L, .01, .1, 1, 7L,
                     1L, 1L, 512 * 1024^2, dimensions = dims,
-                    cache_graph = FALSE, device_memory_limit = bytes,
+                    device_memory_limit = bytes,
                     wide_index_bytes = width)
                 expect_equal(file.size(output), n * dims * 4)
                 expect_equal(result$edge_visits, n * 4 * 4)

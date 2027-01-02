@@ -57,8 +57,6 @@ test_that("saved CPU neighbors select the pair reader automatically", {
     dir.create(root)
     on.exit(unlink(root, recursive = TRUE))
     x <- cpu_pair_example(root)
-    old <- options(fastEmbedR.cuda_umap_csr_device_cache = FALSE)
-    on.exit(options(old), add = TRUE)
     fit <- umap(x, output = file.path(root, "out.f32"), backend = "cpu",
         n.cores = 2L, memory_limit = "available", checkpoint = TRUE)
     expect_identical(fit$graph$storage, "reciprocal")
