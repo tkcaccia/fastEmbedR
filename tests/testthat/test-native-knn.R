@@ -644,12 +644,13 @@ test_that("one-call routing uses native CPU and Metal KNN", {
     )
 })
 
-test_that("faissR selects Flat for large wide GPU inputs", {
+test_that("wide GPU inputs use Flat below the index budget", {
     for (backend in c("cuda", "metal")) {
         for (file_backed in c(FALSE, TRUE)) {
             for (recall in c(0.90, 0.95, 0.99)) {
                 tuned <- fastembedr_knn_selection(backend, 1281167L, 1024L,
-                    30L, "euclidean", recall, file_backed = file_backed)
+                    30L, "euclidean", recall, file_backed = file_backed,
+                    memory_limit_bytes = 4 * 2^30)
                 expect_identical(tuned$provider, "faissR")
                 expect_identical(tuned$method, "exact")
                 expect_identical(tuned$reason, "wide_gpu_flat")
@@ -660,12 +661,35 @@ test_that("faissR selects Flat for large wide GPU inputs", {
             "euclidean", 0.99, file_backed = TRUE)
         expect_identical(narrow$method, "ivf")
         resident <- fastembedr_embedding_nn_policy(
-            backend, 1281167L, 1024L, 0.99, k = 30L)
+            backend, 1281167L, 1024L, 0.95, k = 30L)
         expect_identical(resident$method, "exact")
     }
     few <- fastembedr_embedding_nn_policy("cuda", 1000000L, 64L,
         0.99, k = 8L)
     expect_identical(few$method, "exact")
+})
+
+test_that("Metal KNN accounts for resident data before choosing CAGRA", {
+    skip_if_not(identical(Sys.info()[["sysname"]], "Darwin"))
+    select <- function(file) fastembedr_knn_selection(
+        "metal", 1281167L, 1024L, 30L, "euclidean", 0.99,
+        file_backed = file, memory_limit_bytes = 8 * 2^30)
+    resident <- select(FALSE)
+    disk <- select(TRUE)
+    expect_gt(resident$metal_cagra_admission$workspace_bytes, 8 * 2^30)
+    expect_false(resident$metal_cagra_admission$fits)
+    expect_identical(resident$method, "exact")
+    expect_identical(resident$reason, "wide_gpu_flat")
+    admission <- disk$metal_cagra_admission
+    expect_lt(admission$workspace_bytes, 8 * 2^30)
+    # The device working set can still be smaller than the requested cap.
+    if (admission$fits) {
+        expect_identical(disk$method, "cagra")
+        expect_identical(disk$reason, "metal_cagra_profile_fits")
+    } else {
+        expect_identical(disk$method, "exact")
+        expect_identical(disk$reason, "wide_gpu_flat")
+    }
 })
 
 test_that("CAGRA selection is explicit and limited to wide CUDA self KNN", {
