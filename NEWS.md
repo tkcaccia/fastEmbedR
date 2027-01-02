@@ -1,5 +1,7 @@
 # fastEmbedR 0.2.0
 
+* CPU UMAP uses the graph and size rules directly. The unused internal
+  pilot fits, their cache and their session options have been removed.
 * UMAP shares one curve-fitting routine across CPU, CUDA and Metal.
   Each optimizer retains its established coefficients.
 * File-backed CUDA t-SNE now plans ID read-ahead from the available

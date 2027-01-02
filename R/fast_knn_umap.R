@@ -76,8 +76,7 @@ dispatch_host_umap_core <- function(indices, distances, settings) {
     cfg <- configure_host_knn_umap(
         knn$indices, knn$distances, knn, settings$backend,
         settings$n_threads, settings$n_epochs,
-        settings$config_override, settings$graph_mode,
-        settings$seed
+        settings$config_override, settings$graph_mode
     )
     cfg$n_components <- as.integer(settings$n_components)
     if (cfg$backend %in% c("cuda", "metal")) {
@@ -1386,6 +1385,15 @@ umap_override_source <- function(override) {
     }
 }
 
+validate_epoch_count <- function(n_epochs) {
+    n_epochs <- as.integer(n_epochs)
+    if (length(n_epochs) != 1L || is.na(n_epochs) || !is.finite(n_epochs) ||
+        n_epochs < 1L) {
+        stop("`n_epochs` must be a positive integer.", call. = FALSE)
+    }
+    n_epochs
+}
+
 apply_umap_epoch_override <- function(cfg, override) {
     if (is.null(override$n_epochs)) {
         return(cfg)
@@ -1491,21 +1499,6 @@ apply_umap_repulsion_override <- function(cfg, override) {
     cfg
 }
 
-apply_umap_pilot_metadata <- function(cfg, override) {
-    fields <- list(
-        pilot_sample_n = as.integer,
-        pilot_score = as.numeric,
-        pilot_cache_key = as.character,
-        pilot_cache_hit = isTRUE
-    )
-    for (name in names(fields)) {
-        if (!is.null(override[[name]])) {
-            cfg[[name]] <- fields[[name]](override[[name]])
-        }
-    }
-    cfg
-}
-
 apply_fast_knn_umap_config_override <- function(cfg, override) {
     if (is.null(override) || !length(override)) {
         cfg$config_override <- cfg$config_override %||% FALSE
@@ -1519,95 +1512,7 @@ apply_fast_knn_umap_config_override <- function(cfg, override) {
     cfg <- apply_umap_repulsion_override(cfg, override)
     cfg$config_override <- TRUE
     cfg$config_override_source <- override$tuning_source %||% "internal"
-    apply_umap_pilot_metadata(cfg, override)
-}
-
-fast_knn_umap_should_auto_pilot <- function(cfg,
-                                            indices,
-                                            config_override = NULL,
-                                            n_epochs = NULL) {
-    if (!is.null(config_override) || !is.null(n_epochs)) {
-        return(FALSE)
-    }
-    if (!identical(cfg$backend, "cpu")) {
-        return(FALSE)
-    }
-    if (!cfg$epoch_source %in% c("clean_large_default")) {
-        return(FALSE)
-    }
-    if (!isTRUE(getOption("fastEmbedR.knn_pilot", FALSE))) {
-        return(FALSE)
-    }
-    n <- nrow(indices)
-    k <- ncol(indices)
-    n >= fast_knn_umap_auto_pilot_min_n() && k >= 10L
-}
-
-fast_knn_umap_auto_pilot_skip_reason <- function(cfg,
-                                                    indices,
-                                                    config_override = NULL,
-                                                    n_epochs = NULL) {
-    if (!is.null(config_override)) {
-        return("explicit config override supplied")
-    }
-    if (!is.null(n_epochs)) {
-        return("explicit epoch override supplied")
-    }
-    if (!identical(cfg$backend, "cpu")) {
-        return("auto KNN pilot currently runs only on the CPU optimizer path")
-    }
-    if (!cfg$epoch_source %in% c("clean_large_default")) {
-        return("default is not the clean atomic UMAP path")
-    }
-    if (!isTRUE(getOption("fastEmbedR.knn_pilot", FALSE))) {
-        return(paste(
-            "disabled by default; set option fastEmbedR.knn_pilot = TRUE",
-            "for internal benchmarking"
-        ))
-    }
-    if (nrow(indices) < fast_knn_umap_auto_pilot_min_n()) {
-        return("below auto KNN pilot size threshold")
-    }
-    if (ncol(indices) < 10L) {
-        return(
-            "too few supplied neighbors for a stable pilot"
-        )
-    }
-    "not selected"
-}
-
-fast_knn_umap_auto_pilot_min_n <- function() {
-    value <- getOption("fastEmbedR.knn_pilot_min_n", 20000L)
-    value <- integer_scalar(value)
-    if (length(value) != 1L || is.na(value) || !is.finite(value) ||
-        value < 50L) {
-        return(20000L)
-    }
-    value
-}
-
-fast_knn_umap_auto_pilot_max_n <- function() {
-    value <- getOption("fastEmbedR.knn_pilot_max_n", 2500L)
-    value <- integer_scalar(value)
-    if (length(value) != 1L || is.na(value) || !is.finite(value) ||
-        value < 50L) {
-        return(2500L)
-    }
-    value
-}
-
-fast_knn_umap_auto_pilot_max_configs <- function() {
-    value <- getOption("fastEmbedR.knn_pilot_max_configs", 4L)
-    value <- integer_scalar(value)
-    if (length(value) != 1L || is.na(value) || !is.finite(value) ||
-        value < 1L) {
-        return(4L)
-    }
-    value
-}
-
-fast_knn_umap_auto_pilot_use_cache <- function() {
-    !isFALSE(getOption("fastEmbedR.knn_pilot_use_cache", TRUE))
+    cfg
 }
 
 scale_embedding_sdev_r <- function(embedding, target_sdev) {

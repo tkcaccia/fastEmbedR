@@ -75,8 +75,10 @@ apply_umap_thread_override <- function(cfg, n_threads) {
     cfg
 }
 
-base_host_umap_config <- function(indices, distances, knn, backend,
-                                    n_threads, n_epochs, graph_mode) {
+configure_host_knn_umap <- function(
+    indices, distances, knn, backend, n_threads, n_epochs,
+    config_override, graph_mode
+) {
     cfg <- fast_knn_umap_config(nrow(indices), knn$n_neighbors, backend)
     cfg <- profile_umap_knn_parameters(
         cfg, indices, distances, knn
@@ -95,77 +97,12 @@ base_host_umap_config <- function(indices, distances, knn, backend,
         cfg$preset <- "internal_epoch_override"
         cfg$epoch_source <- "internal_override"
     }
-    apply_umap_connectivity_spectral_rule(
+    cfg <- apply_umap_connectivity_spectral_rule(
         cfg,
         indices,
         col_start = knn$col_start,
         n_neighbors = knn$n_neighbors
     )
-}
-
-run_host_umap_pilot <- function(cfg, indices, distances,
-                                config_override, n_epochs, seed) {
-    should_run <- fast_knn_umap_should_auto_pilot(
-        cfg = cfg,
-        indices = indices,
-        config_override = config_override,
-        n_epochs = n_epochs
-    )
-    if (!should_run) {
-        return(list(
-            status = "skipped",
-            reason = fast_knn_umap_auto_pilot_skip_reason(
-                cfg, indices, config_override, n_epochs
-            )
-        ))
-    }
-    tryCatch(
-        auto_umap_knn_pilot_tune(
-            indices, distances,
-            seed = seed,
-            full_n = nrow(indices),
-            pilot_min_n = fast_knn_umap_auto_pilot_min_n(),
-            pilot_max_n = fast_knn_umap_auto_pilot_max_n(),
-            pilot_max_configs = fast_knn_umap_auto_pilot_max_configs(),
-            use_cache = fast_knn_umap_auto_pilot_use_cache(),
-            cache_dir = getOption(
-                "fastEmbedR.knn_pilot_cache_dir", NULL
-            ),
-            force_recompute = isTRUE(getOption(
-                "fastEmbedR.knn_pilot_force_recompute", FALSE
-            ))
-        ),
-        error = function(e) {
-            list(status = "failed", reason = conditionMessage(e))
-        }
-    )
-}
-
-apply_host_umap_pilot <- function(cfg, pilot) {
-    cfg$auto_knn_pilot_status <- pilot$status
-    cfg$auto_knn_pilot_reason <- pilot$reason
-    if (pilot$status == "success" &&
-        !is.null(pilot$config_override)) {
-        cfg <- apply_fast_knn_umap_config_override(
-            cfg,
-            pilot$config_override
-        )
-    }
-    cfg
-}
-
-configure_host_knn_umap <- function(
-    indices, distances, knn, backend, n_threads, n_epochs,
-    config_override, graph_mode, seed
-) {
-    cfg <- base_host_umap_config(
-        indices, distances, knn, backend,
-        n_threads, n_epochs, graph_mode
-    )
-    pilot <- run_host_umap_pilot(
-        cfg, indices, distances, config_override, n_epochs, seed
-    )
-    cfg <- apply_host_umap_pilot(cfg, pilot)
     apply_fast_knn_umap_config_override(cfg, config_override)
 }
 
