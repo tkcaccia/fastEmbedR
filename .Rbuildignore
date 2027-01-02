@@ -33,6 +33,7 @@
 .*[.]def$
 ^Rplots[.]pdf$
 ^cache($|/)
+^coverage-evidence($|/)
 ^backups($|/)
 ^results($|/)
 ^output($|/)

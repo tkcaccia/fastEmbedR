@@ -1,6 +1,7 @@
 # R build and check artifacts
 *.Rcheck/
 *.BiocCheck/
+/coverage-evidence/
 *.tar.gz
 src/*.o
 src/*.so

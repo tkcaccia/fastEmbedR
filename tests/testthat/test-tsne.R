@@ -149,6 +149,10 @@ test_that("t-SNE auto configuration uses compact affinity support", {
     expect_equal(large_fft$perplexity, 30)
     expect_equal(large_fft$n_neighbors, 30L)
     expect_false(large_fft$auto_kld_stop)
+    defaults <- fastEmbedR:::resolve_opentsne_auto_parameters(
+        150L, 30L, NULL, NULL, NULL, "auto", "cpu", "fft", TRUE)
+    expect_identical(defaults$early_exaggeration_iter, 250L)
+    expect_identical(defaults$n_iter, 500L)
 })
 
 test_that("t-SNE fits only with FFT repulsion", {

@@ -100,7 +100,8 @@ test_that("four entry points explicitly load float32 file input", {
     fit_pca <- pca(source, backend = "cpu", n.cores = 2L,
         storage = "resident", memory_limit = "64MB")
     fit_tsne <- tsne(source, backend = "cpu", n.cores = 2L,
-        perplexity = 5, n_iter = 10L, seed = 87L,
+        perplexity = 5, early_exaggeration_iter = 5L, n_iter = 10L,
+        seed = 87L,
         storage = "resident", memory_limit = "64MB")
     fit_umap <- umap(source, backend = "cpu", n.cores = 2L,
         n_neighbors = 5L, seed = 87L,
