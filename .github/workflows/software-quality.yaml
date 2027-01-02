@@ -14,8 +14,6 @@ jobs:
   host-coverage:
     name: Host-side component coverage
     runs-on: ubuntu-latest
-    # Native coverage disables optimization. Earlier full runs already
-    # took up to 45 minutes including compilation and dependency setup.
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
@@ -36,7 +34,19 @@ jobs:
           OPENBLAS_NUM_THREADS: "1"
           MKL_NUM_THREADS: "1"
           BLIS_NUM_THREADS: "1"
-        run: Rscript tools/report_test_coverage.R --output-dir coverage-evidence/host
+        # GCC otherwise counts calls inside libstdc++ hot loops as well.
+        # Keep -O0 and the package's own source and headers instrumented.
+        run: |
+          Rscript -e '
+            loadNamespace("covr")
+            flags <- getOption("covr.flags")
+            cpp <- grepl("^CXX.*FLAGS$", names(flags))
+            stopifnot(any(cpp))
+            flags[cpp] <- paste(flags[cpp],
+                "-fprofile-exclude-files=/usr/include/")
+            options(covr.flags = flags)
+            source("tools/report_test_coverage.R")
+          ' --output-dir coverage-evidence/host
       - name: Archive coverage evidence
         uses: actions/upload-artifact@v6
         with:
