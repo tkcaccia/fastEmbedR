@@ -101,7 +101,9 @@ disable clipping.}
 \item{negative_gradient_method}{\code{"auto"} or \code{"fft"}; both use FFT.
 Other methods fail explicitly. GPU FFT requires compiled native symbols.}
 
-\item{record_costs}{If \code{TRUE}, compute diagnostic KL/cost traces.
+\item{record_costs}{If \code{TRUE}, record diagnostic costs. The CPU
+calculation checks every pair of rows and can be slow on large inputs.
+Setting \code{verbose = TRUE} alone leaves these diagnostics off.
 CUDA and three-dimensional Metal fits reject this option explicitly.}
 
 \item{auto_config}{If \code{TRUE}, use the native policy for missing

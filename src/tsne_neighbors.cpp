@@ -2580,11 +2580,10 @@ List knn_tsne_opentsne_float_cpp(IntegerMatrix indices,
   const bool profile_3d = repulsion_mode == "fft_grid_3d" &&
     std::getenv("FASTEMBEDR_TSNE_3D_PROFILE") != nullptr;
   const bool auto_kld_stop = auto_config && n <= 5000;
-  const bool should_record_costs = record_costs || verbose;
-  NumericVector iter_costs(should_record_costs ?
+  NumericVector iter_costs(record_costs ?
     static_cast<int>(std::ceil(static_cast<double>(requested_total_iter) / 50.0)) :
     0);
-  IntegerVector itercost_iterations(should_record_costs ? iter_costs.size() : 0);
+  IntegerVector itercost_iterations(record_costs ? iter_costs.size() : 0);
   int cost_index = 0;
   double auto_prev_error = std::numeric_limits<double>::infinity();
   double auto_prev_rc = std::numeric_limits<double>::infinity();
@@ -2662,8 +2661,13 @@ List knn_tsne_opentsne_float_cpp(IntegerMatrix indices,
 
       const int global_iter = completed_iter + iter + 1;
       const bool need_auto_error = auto_kld_stop && ((iter + 1) % auto_pollrate == 0);
-      const bool need_record_error = should_record_costs &&
-        ((global_iter % 50 == 0) || global_iter == requested_total_iter);
+      const bool report = global_iter % 50 == 0 ||
+        global_iter == requested_total_iter;
+      const bool need_record_error = record_costs && report;
+      if (verbose && report && !need_auto_error && !need_record_error) {
+        Rcpp::Rcout << "Iteration " << global_iter << " of "
+                    << requested_total_iter << "\n";
+      }
       if (need_auto_error || need_record_error) {
         const double kl = evaluate_kl_f(p, y, n, n_components, threads);
         if (need_record_error && cost_index < iter_costs.size()) {
@@ -2717,7 +2721,7 @@ List knn_tsne_opentsne_float_cpp(IntegerMatrix indices,
   );
 
   NumericVector row_costs;
-  if (should_record_costs) {
+  if (record_costs) {
     std::vector<double> costs(static_cast<std::size_t>(n), 0.0);
     evaluate_kl_f(p, y, n, n_components, threads, &costs);
     row_costs = NumericVector(costs.begin(), costs.end());

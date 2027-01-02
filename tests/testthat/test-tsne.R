@@ -613,3 +613,26 @@ test_that("two CUDA devices compute resident affinity shards", {
         expect_gt(cfg$optimization_elapsed_sec, 0)
     }
 })
+
+test_that("CPU t-SNE progress does not request pairwise diagnostics", {
+    x <- matrix(sin(seq_len(400L)), 80L, 5L)
+    nn <- test_exact_knn(x, k = 13L, backend = "cpu")
+    run <- function(verbose, costs = FALSE) {
+        tsne_knn(nn, perplexity = 12, n_neighbors = 12L, seed = 42L,
+            early_exaggeration_iter = 10L, n_iter = 41L, n.cores = 1L,
+            backend = "cpu", verbose = verbose, record_costs = costs)
+    }
+    silent <- run(FALSE)
+    text <- capture.output(progress <- run(TRUE))
+    expect_true(any(grepl("Iteration 50 of 51", text, fixed = TRUE)))
+    expect_true(any(grepl("Iteration 51 of 51", text, fixed = TRUE)))
+    expect_false(attr(progress, "fastEmbedR_config")$record_costs)
+    expect_length(attr(progress, "itercosts"), 0L)
+    expect_length(attr(progress, "costs"), 0L)
+    expect_identical(as.numeric(progress), as.numeric(silent))
+    invisible(capture.output(trace <- run(TRUE, TRUE)))
+    expect_equal(attr(trace, "itercost_iterations"), c(50L, 51L))
+    expect_true(all(is.finite(attr(trace, "itercosts"))))
+    expect_length(attr(trace, "costs"), 80L)
+    expect_identical(as.numeric(trace), as.numeric(silent))
+})

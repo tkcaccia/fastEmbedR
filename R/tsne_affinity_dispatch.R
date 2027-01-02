@@ -147,7 +147,6 @@ prepare_opentsne_materialized_controls <- function(request) {
         request$final_momentum, request$learning_rate,
         request$early_exaggeration, request$exaggeration,
         request$auto_params, request$min_gain, request$max_step_norm,
-        request$optimizer_backend, request$gradient_method,
         request$record_costs
     )
     controls$supplied_float <- isTRUE(request$supplied_float)

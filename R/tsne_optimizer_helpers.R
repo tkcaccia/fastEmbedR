@@ -148,7 +148,7 @@ resolve_opentsne_controls <- function(
     n, n_components, perplexity, theta, early_iter, normal_iter, verbose,
     Y_init, initial_momentum, final_momentum, learning_rate,
     early_exaggeration, exaggeration, auto_params, min_gain, max_step_norm,
-    optimizer_backend, negative_gradient_method, record_costs
+    record_costs
 ) {
     args <- check_tsne_neighbor_params(
         n = n,
@@ -176,9 +176,7 @@ resolve_opentsne_controls <- function(
         ),
         min_gain = validate_opentsne_min_gain(min_gain),
         max_step_norm = resolve_opentsne_max_step_norm(max_step_norm),
-        record_costs = isTRUE(record_costs) ||
-            (isTRUE(verbose) && optimizer_backend != "cuda" &&
-                !(optimizer_backend == "metal" && n_components == 3L))
+        record_costs = isTRUE(record_costs)
     )
 }
 

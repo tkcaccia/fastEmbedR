@@ -1055,7 +1055,9 @@ tsne_input_storage <- function(data, landmarks, massive, automatic,
 #'   disable clipping.
 #' @param negative_gradient_method `"auto"` or `"fft"`; both use FFT.
 #'   Other methods fail explicitly. GPU FFT requires compiled native symbols.
-#' @param record_costs If `TRUE`, compute diagnostic KL/cost traces.
+#' @param record_costs If `TRUE`, record diagnostic costs. The CPU
+#'   calculation checks every pair of rows and can be slow on large inputs.
+#'   Setting `verbose = TRUE` alone leaves these diagnostics off.
 #'   CUDA and three-dimensional Metal fits reject this option explicitly.
 #' @param auto_config If `TRUE`, use the native policy for missing
 #'   perplexity and iteration values. The default schedule runs 250
