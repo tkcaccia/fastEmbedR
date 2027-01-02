@@ -408,12 +408,19 @@ test_that("auto RAM probe respects host and container reports", {
         "The system has 8589934592 (524288 pages).",
         "System-wide memory free percentage: 35%")),
         8589934592 * 0.35)
-    expect_equal(fastEmbedR:::massive_windows_available_ram(
-        " 1048576 "), 1024^3)
-    expect_true(is.na(fastEmbedR:::massive_windows_available_ram(
-        "unavailable")))
     expect_error(fastEmbedR:::massive_auto_memory_limit(
         "8GB", NA_real_), "cannot determine available RAM")
+})
+
+test_that("Windows memory admission reads physical bytes directly", {
+    bytes <- massive_windows_available_ram_cpp()
+    expect_type(bytes, "double")
+    if (.Platform$OS.type == "windows") {
+        expect_true(is.finite(bytes) && bytes >= 0)
+        expect_true(is.finite(massive_available_ram_bytes()))
+    } else {
+        expect_identical(bytes, NA_real_)
+    }
 })
 
 test_that("Linux cgroup headroom credits inactive clean file pages", {

@@ -104,24 +104,12 @@ massive_macos_available_ram <- function(report = NULL) {
     bytes * fraction
 }
 
-massive_windows_available_ram <- function(report = NULL) {
-    if (is.null(report)) report <- tryCatch(suppressWarnings(
-        system2("powershell.exe", c("-NoProfile", "-NonInteractive",
-            "-Command", shQuote(paste0(
-                "(Get-CimInstance Win32_OperatingSystem).",
-                "FreePhysicalMemory"))), stdout = TRUE, stderr = FALSE)),
-        error = function(e) character())
-    number <- grep("^[[:space:]]*[0-9]+[[:space:]]*$", report,
-        value = TRUE)
-    if (length(number) != 1L) return(NA_real_)
-    as.numeric(trimws(number)) * 1024
-}
-
 massive_available_ram_bytes <- function() {
     system <- Sys.info()[["sysname"]]
     if (identical(system, "Linux")) return(massive_linux_available_ram())
     if (identical(system, "Darwin")) return(massive_macos_available_ram())
-    if (identical(system, "Windows")) return(massive_windows_available_ram())
+    if (identical(system, "Windows"))
+        return(massive_windows_available_ram_cpp())
     NA_real_
 }
 

@@ -400,6 +400,18 @@ using Rcpp::List;
 using Rcpp::NumericMatrix;
 using Rcpp::NumericVector;
 
+// [[Rcpp::export(rng = false)]]
+double massive_windows_available_ram_cpp() {
+#ifdef _WIN32
+  MEMORYSTATUSEX memory{};
+  memory.dwLength = sizeof(memory);
+  if (GlobalMemoryStatusEx(&memory)) {
+    return static_cast<double>(memory.ullAvailPhys);
+  }
+#endif
+  return NA_REAL;
+}
+
 int massive_cuda_device_count_cpp();
 int massive_cuda_device_cpp();
 int massive_cuda_select_cpp(int device);

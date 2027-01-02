@@ -2187,6 +2187,15 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// massive_windows_available_ram_cpp
+double massive_windows_available_ram_cpp();
+RcppExport SEXP _fastEmbedR_massive_windows_available_ram_cpp() {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    rcpp_result_gen = Rcpp::wrap(massive_windows_available_ram_cpp());
+    return rcpp_result_gen;
+END_RCPP
+}
 // massive_compact_u32_labels_cpp
 int massive_compact_u32_labels_cpp(std::string path, double rows);
 RcppExport SEXP _fastEmbedR_massive_compact_u32_labels_cpp(SEXP pathSEXP, SEXP rowsSEXP) {
@@ -3671,6 +3680,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_fastembedr_graph_cluster_metal_cpp", (DL_FUNC) &_fastEmbedR_fastembedr_graph_cluster_metal_cpp, 10},
     {"_fastEmbedR_pca_cuda_resident_covariance_cpp", (DL_FUNC) &_fastEmbedR_pca_cuda_resident_covariance_cpp, 3},
     {"_fastEmbedR_pca_cuda_resident_project_cpp", (DL_FUNC) &_fastEmbedR_pca_cuda_resident_project_cpp, 5},
+    {"_fastEmbedR_massive_windows_available_ram_cpp", (DL_FUNC) &_fastEmbedR_massive_windows_available_ram_cpp, 0},
     {"_fastEmbedR_massive_compact_u32_labels_cpp", (DL_FUNC) &_fastEmbedR_massive_compact_u32_labels_cpp, 2},
     {"_fastEmbedR_massive_file_info_cpp", (DL_FUNC) &_fastEmbedR_massive_file_info_cpp, 4},
     {"_fastEmbedR_massive_disk_available_cpp", (DL_FUNC) &_fastEmbedR_massive_disk_available_cpp, 1},

@@ -43,14 +43,19 @@ test_that("t-SNE and UMAP check snapshot extent before hashing", {
     expect_identical(calls, 2L)
 })
 
-test_that("t-SNE resumes through a symlinked output root", {
-    root <- tempfile("checkpoint-path-alias-")
-    dir.create(root)
-    on.exit(unlink(root, recursive = TRUE))
+checkpoint_alias <- function() {
+    root <- withr::local_tempdir(.local_envir = parent.frame())
     real <- file.path(root, "real")
     alias <- file.path(root, "alias")
     dir.create(real)
-    skip_if_not(isTRUE(file.symlink(real, alias)), "No directory symlinks")
+    # R removes Windows directory links as junctions during cleanup.
+    link <- if (.Platform$OS.type == "windows") Sys.junction else file.symlink
+    skip_if_not(isTRUE(link(real, alias)), "No directory links")
+    alias
+}
+
+test_that("t-SNE resumes through a linked output root", {
+    alias <- checkpoint_alias()
     output <- file.path(alias, "layout.f32")
     state <- paste0(output, ".iter_1.state.f32")
     checkpoint <- paste0(output, ".checkpoint.rds")
@@ -79,14 +84,8 @@ test_that("t-SNE resumes through a symlinked output root", {
         "t-SNE checkpoint does not match", fixed = TRUE)
 })
 
-test_that("UMAP resumes through a symlinked output root", {
-    root <- tempfile("umap-checkpoint-path-alias-")
-    dir.create(root)
-    on.exit(unlink(root, recursive = TRUE))
-    real <- file.path(root, "real")
-    alias <- file.path(root, "alias")
-    dir.create(real)
-    skip_if_not(isTRUE(file.symlink(real, alias)), "No directory symlinks")
+test_that("UMAP resumes through a linked output root", {
+    alias <- checkpoint_alias()
     output <- file.path(alias, "layout.f32")
     snapshot <- paste0(output, ".epoch_1.f32")
     checkpoint <- paste0(output, ".checkpoint.rds")
