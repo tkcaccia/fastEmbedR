@@ -37,15 +37,15 @@ The species labels enter only when we plot or evaluate the results.
 ```r
 library(fastEmbedR)
 x <- scale(as.matrix(iris[, 1:4]))
-nn <- precompute_knn(x, k = 30L, backend = "cpu", n.cores = 1L)
-u <- umap(nn, backend = "cpu", n.cores = 1L, seed = 4L)
-t <- tsne(nn, perplexity = 30, init_data = x,
-          backend = "cpu", n.cores = 1L, seed = 4L)
+nn <- precompute_knn(x)
+u <- umap(nn)
+t <- tsne(nn, init_data = x)
 plot(u, labels = iris$Species)
 plot(t, labels = iris$Species)
 ```
 
-UMAP uses the neighbor distances to construct a fuzzy graph. Here t-SNE
+The default search returns 30 neighbors per row. UMAP uses their
+distances to construct a fuzzy graph. Here t-SNE
 gives all 30 neighbors equal conditional weight because perplexity equals
 the neighbor count. It uses `x` for PCA initialization.
 
@@ -55,7 +55,7 @@ the neighbor count. It uses `x` for PCA initialization.
 score <- function(fit) {
     evaluate_embedding(
         x, fit$layout, labels = iris$Species, k = c(10L, 30L),
-        primary_k = 10L, seed = 4L, backend = "cpu", n.cores = 1L
+        primary_k = 10L
     )
 }
 scores <- rbind(UMAP = score(u), tSNE = score(t))

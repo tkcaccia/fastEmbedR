@@ -19,9 +19,9 @@ clustering stages are internal.
 
 | Situation | Use |
 | --- | --- |
-| You want to precompute fastEmbedR's native neighbors | `precompute_knn()` |
+| You want to compute neighbors once with faissR | `precompute_knn()` |
 | You want neighbors from a file-backed source | `precompute_knn(massive_matrix(...), output = "knn")` |
-| You already computed nearest neighbors | `umap(knn)` or `tsne(knn)` |
+| You already computed nearest neighbors | `umap(knn)` or `tsne(knn, init_data = x)` |
 | You want one call from a data matrix | `umap()` or `tsne()` |
 | You want reusable PCA scores or t-SNE initialization | `pca()` |
 | You want to compare UMAP and t-SNE fairly | compute one host KNN list once, then reuse it |
@@ -54,22 +54,21 @@ their own row caps. A file-backed descriptor never loads all rows for
 `summary()`.
 
 
-Precompute KNN only when methods must share exactly the same neighbors:
+Compute the neighbors once to reuse the same graph across methods.
+In this example the default search returns 30 neighbors for each iris
+observation. Each fit includes its own initialization.
 
 ```r
-knn <- precompute_knn(
-  x,
-  k = 50L,
-  metric = "euclidean",
-  backend = "cpu",
-  n.cores = 4L
-)
-layout_umap <- umap(knn, seed = 1)
-layout_tsne <- tsne(knn, init_data = x, seed = 1)
+library(fastEmbedR)
+x <- scale(as.matrix(iris[, 1:4]))
+knn <- precompute_knn(x)
+layout_umap <- umap(knn)
+layout_tsne <- tsne(knn, init_data = x)
 ```
 
-This keeps nearest-neighbor time separate from embedding time and makes
-benchmarks easier to interpret.
+Time the three calls separately to distinguish neighbor search from
+embedding. With a supplied graph, t-SNE uses `x` for PCA initialization.
+Supply `Y_init` instead if you already have starting coordinates.
 
 For a disk-backed source, set session defaults with base R `options()` or
 pass an explicit backend and memory budget:
@@ -138,25 +137,24 @@ Current metric support is deliberately explicit:
 | `cosine` | native CPU/Metal and compiled CUDA | Rows are normalized internally. |
 | `correlation` | native CPU/Metal and compiled CUDA | Rows are centered and normalized internally. |
 
-## Parameter Philosophy And Scope
+## Automatic choices and model settings
 
-fastEmbedR is deliberately more configurable for t-SNE than for UMAP. The
-t-SNE API exposes perplexity and affinity support, initialization, iteration
-counts, early and normal exaggeration, learning rate, momentum, and clipping.
-Resident `tsne()` defaults to compact support with `ceiling(perplexity)`
-neighbors. Set `affinity_k = ceiling(3 * perplexity)` for a conventional-width
-comparison. `tsne_knn()` and `prepare_tsne_knn()` use `n_neighbors` for the
-same control when a precomputed graph has enough columns. Record the chosen
-width with benchmark results; changing it changes both KNN work and the
-affinity model. In resident landmark t-SNE, `affinity_k` controls the
-reference fit; the query projection keeps its separate `transform_k`.
-Repulsion uses FFT for both 2D and 3D output. Set `auto_config = FALSE` and
-supply explicit values when automatic iteration or stopping is not wanted.
+For a full resident fit, `tsne(x)` uses up to 30 neighbors by default.
+At equal integer perplexity and neighbor count, the neighbors have
+equal conditional weights. With wider support the distances determine
+the weights. For example, use `tsne(x, perplexity = 30, affinity_k = 90)`
+to compare the two models at the same perplexity. With a saved graph,
+`tsne_knn()` and `prepare_tsne_knn()` accept `n_neighbors` up to the
+number of supplied columns. In a landmark fit, `affinity_k` controls the
+reference fit and `transform_k` controls projection of the other rows.
 
-UMAP is an opinionated high-throughput implementation, not a general-purpose
-UMAP tuning interface. It exposes
-`n_neighbors`, metric, graph mode, preprocessing, backend, seed, and CPU thread
-count. The current release selects and records the remaining optimizer policy:
+File-backed CUDA t-SNE can read the next block of neighbor IDs while the
+GPU processes the current block. The package checks available memory,
+batch size and the worker limit automatically. There is no read-ahead
+setting to configure.
+
+UMAP selects its optimization settings from the input. These defaults
+apply to resident fits with neighbor distances in host memory.
 
 | UMAP setting | Public status | Current policy |
 | --- | --- | --- |
@@ -167,81 +165,37 @@ count. The current release selects and records the remaining optimizer policy:
 | repulsion strength | internal | 1 |
 | negative-sample rate | internal | 5 |
 | initialization | reusable | package-native graph initialization; use `umap_init()` to compute and reuse it |
-| update mode | internal | backend-native asynchronous/atomic schedule; no synchronous GPU mode |
+| update order | internal | Depends on the backend and number of devices |
 
-These settings affect compactness, optimization effort, and the
-attraction/repulsion balance. The table describes the resident host-distance
-policy. Prepared and device-resident routes record the settings they use.
-
-The public `target_recall` argument selects a faissR tuning tier of 0.90,
-0.95, or 0.99. The default is 0.99. Compare observed recall only on audited
-rows. Pass supplied neighbors to `umap_knn()` or `tsne_knn()` to control
-the search independently.
-
-Resolved choices are not hidden from results:
-
-```r
-fit$parameters
-fit$timings
-```
-
-Float32 input, precomputed or GPU-resident KNN, prepared UMAP state, compact
-t-SNE support, and landmarking are the explicit memory/speed choices. Compact
-support and landmarking are approximations and should be reported as such.
-Users needing arbitrary UMAP `min_dist`, spread, epoch, learning-rate,
-negative-sampling, repulsion, or optimizer sweeps
-should use a general-purpose UMAP implementation; fastEmbedR does not claim
-parameter or API interchangeability with those packages.
+For each fit, inspect `fit$parameters` and `fit$timings` to see the
+settings and stage times. Prepared graphs and device-resident inputs can
+use different policies. The `target_recall` argument selects a faissR
+tuning target of 0.90, 0.95 or 0.99. The default is 0.99. Measure recall
+on audited queries to assess the search.
 
 ## Basic KNN-First UMAP
 
+For UMAP alone, call `umap(x)`. To reuse the neighbors for t-SNE,
+save them first. The labels enter only at the plotting step.
+
 ```r
 library(fastEmbedR)
-
-set.seed(1)
 x <- scale(as.matrix(iris[, 1:4]))
-labels <- iris$Species
-
-fit <- umap(x, n_neighbors = 30, n.cores = 4)
-layout <- fit$layout
-
-plot(layout, pch = 21, bg = labels)
-```
-
-The one-call interface computes KNN internally:
-
-```r
-fit <- umap(
-  x,
-  n_neighbors = 30,
-  seed = 1
-)
-plot(fit)
+knn <- precompute_knn(x)
+fit <- umap(knn)
+plot(fit, labels = iris$Species)
 ```
 
 ## t-SNE From The Same KNN
 
-The KNN must contain at least `ceiling(perplexity)` non-self columns. By
-default t-SNE uses that compact width. Set `n_neighbors` in `tsne_knn()`
-to use more supplied KNN columns.
+Use the same graph and the original features for PCA initialization.
+This call runs the default 250 early-exaggeration and 500 ordinary
+iterations. It performs no additional neighbor search.
 
 ```r
-pca_fit <- pca(x, ncomp = 2, seed = 1, tsne_init = TRUE)
-Y_init <- pca_fit$tsne_init
-layout_tsne <- tsne_knn(
-  knn,
-  Y_init = Y_init,
-  perplexity = 10,
-  early_exaggeration_iter = 100,
-  n_iter = 250
-)
-
-plot(layout_tsne, pch = 21, bg = labels)
+layout_tsne <- tsne(knn, init_data = x)
+plot(layout_tsne, labels = iris$Species)
 ```
-
-`Y_init` can be computed once and reused across runs. `init_data` is still
-available as a convenience; it is used only to compute PCA initialization for
-KNN-input runs and is not used for neighbor search or optimization.
 
 ## PCA API
 
