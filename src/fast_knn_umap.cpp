@@ -37,6 +37,63 @@ using Rcpp::IntegerVector;
 using Rcpp::NumericMatrix;
 using Rcpp::NumericVector;
 
+std::pair<double, double> fastembedr_fit_umap_curve(
+    const double spread, const double min_dist) {
+  if (std::abs(spread - 1.0) < 1e-12 && std::abs(min_dist - 0.1) < 1e-12) {
+    return {1.5769434601962196, 0.8950608781227859};
+  }
+
+  std::vector<double> xs;
+  std::vector<double> ys;
+  xs.reserve(300);
+  ys.reserve(300);
+  for (int i = 0; i < 300; ++i) {
+    const double x = (spread * 3.0) * static_cast<double>(i) / 299.0;
+    xs.push_back(x);
+    ys.push_back(x < min_dist ? 1.0 : std::exp(-(x - min_dist) / spread));
+  }
+
+  double best_a = 1.5769434601962196;
+  double best_b = 0.8950608781227859;
+  double best_loss = std::numeric_limits<double>::infinity();
+
+  for (double loga = -4.0; loga <= 4.0001; loga += 0.2) {
+    for (double b = 0.25; b <= 2.0001; b += 0.05) {
+      const double a = std::exp(loga);
+      double loss = 0.0;
+      for (std::size_t i = 0; i < xs.size(); ++i) {
+        const double x2b = std::pow(xs[i], 2.0 * b);
+        const double yhat = 1.0 / (1.0 + a * x2b);
+        const double e = yhat - ys[i];
+        loss += e * e;
+      }
+      if (loss < best_loss) {
+        best_loss = loss;
+        best_a = a;
+        best_b = b;
+      }
+    }
+  }
+
+  for (int iter = 0; iter < 80; ++iter) {
+    double ga = 0.0;
+    double gb = 0.0;
+    for (std::size_t i = 0; i < xs.size(); ++i) {
+      const double x = std::max(xs[i], 1e-6);
+      const double x2b = std::pow(x, 2.0 * best_b);
+      const double denom = 1.0 + best_a * x2b;
+      const double yhat = 1.0 / denom;
+      const double e = yhat - ys[i];
+      ga += e * (-x2b / (denom * denom));
+      gb += e * (-(best_a * x2b * 2.0 * std::log(x)) / (denom * denom));
+    }
+    best_a = std::max(1e-4, best_a - 0.01 * ga);
+    best_b = std::max(0.1, best_b - 0.01 * gb);
+  }
+
+  return {best_a, best_b};
+}
+
 namespace {
 
 struct Edge {
@@ -701,65 +758,14 @@ struct FloatVectorView {
 };
 
 std::pair<double, double> find_ab_params(const double spread, const double min_dist) {
+  // Retain the calibrated values used by existing graph and CPU optimizers.
   if (std::abs(spread - 1.0) < 1e-12 && std::abs(min_dist - 0.01) < 1e-12) {
     return {1.895605865596314, 0.8006377738365004};
-  }
-  if (std::abs(spread - 1.0) < 1e-12 && std::abs(min_dist - 0.1) < 1e-12) {
-    return {1.5769434601962196, 0.8950608781227859};
   }
   if (std::abs(spread - 1.0) < 1e-12 && std::abs(min_dist - 0.5) < 1e-12) {
     return {0.5830300199018228, 1.3341669931033755};
   }
-
-  std::vector<double> xs;
-  std::vector<double> ys;
-  xs.reserve(300);
-  ys.reserve(300);
-  for (int i = 0; i < 300; ++i) {
-    const double x = (spread * 3.0) * static_cast<double>(i) / 299.0;
-    xs.push_back(x);
-    ys.push_back(x < min_dist ? 1.0 : std::exp(-(x - min_dist) / spread));
-  }
-
-  double best_a = 1.5769434601962196;
-  double best_b = 0.8950608781227859;
-  double best_loss = std::numeric_limits<double>::infinity();
-
-  for (double loga = -4.0; loga <= 4.0001; loga += 0.2) {
-    for (double b = 0.25; b <= 2.0001; b += 0.05) {
-      const double a = std::exp(loga);
-      double loss = 0.0;
-      for (std::size_t i = 0; i < xs.size(); ++i) {
-        const double x2b = std::pow(xs[i], 2.0 * b);
-        const double yhat = 1.0 / (1.0 + a * x2b);
-        const double e = yhat - ys[i];
-        loss += e * e;
-      }
-      if (loss < best_loss) {
-        best_loss = loss;
-        best_a = a;
-        best_b = b;
-      }
-    }
-  }
-
-  for (int iter = 0; iter < 80; ++iter) {
-    double ga = 0.0;
-    double gb = 0.0;
-    for (std::size_t i = 0; i < xs.size(); ++i) {
-      const double x = std::max(xs[i], 1e-6);
-      const double x2b = std::pow(x, 2.0 * best_b);
-      const double denom = 1.0 + best_a * x2b;
-      const double yhat = 1.0 / denom;
-      const double e = yhat - ys[i];
-      ga += e * (-x2b / (denom * denom));
-      gb += e * (-(best_a * x2b * 2.0 * std::log(x)) / (denom * denom));
-    }
-    best_a = std::max(1e-4, best_a - 0.01 * ga);
-    best_b = std::max(0.1, best_b - 0.01 * gb);
-  }
-
-  return {best_a, best_b};
+  return fastembedr_fit_umap_curve(spread, min_dist);
 }
 
 bool lookup_contains(const NeighborLookup& lookup, const int row, const int value) {

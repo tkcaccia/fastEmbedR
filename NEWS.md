@@ -1,5 +1,7 @@
 # fastEmbedR 0.2.0
 
+* UMAP shares one curve-fitting routine across CPU, CUDA and Metal.
+  Each optimizer retains its established coefficients.
 * File-backed CUDA t-SNE now plans ID read-ahead from the available
   memory, batch size and worker count. The choice applies to one fit
   and leaves session settings unchanged.

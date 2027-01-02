@@ -862,7 +862,12 @@ massive_tsne_cuda_buffers <- function(graph, dimensions, grid, access,
     requested <- if (is.list(memory_limit))
         fastembedr_device_memory_limit(memory_limit) else Inf
     device <- min(free, requested)
-    max_batch <- if (is.list(memory_limit)) 4000000L else 1000000L
+    reserve <- 24 * 1024^2
+    readers <- direct && feeders == 1L && access == "stream" && workers >= 4L
+    # Use the same read-ahead window with automatic or explicit budgets.
+    large <- readers && 4 * graph$n_edges > device - fixed_vram &&
+        fixed_ram + 4e6 * host_per_edge + reserve <= 0.8 * limit
+    max_batch <- if (large || is.list(memory_limit)) 4000000L else 1000000L
     capacity <- min(max_batch, max(1, graph$n_edges),
         floor((0.8 * limit - fixed_ram) / host_per_edge),
         floor((device - fixed_vram) / per_edge))
@@ -872,10 +877,8 @@ massive_tsne_cuda_buffers <- function(graph, dimensions, grid, access,
         "the RAM or VRAM budget.", call. = FALSE)
     peak_vram <- fixed_vram + capacity * per_edge
     peak_ram <- fixed_ram + capacity * host_per_edge
-    # Each reader handles a 4 MiB slice. Keep the existing batch size.
-    reserve <- 24 * 1024^2
-    prefetch <- direct && feeders == 1L && access == "stream" &&
-        workers >= 4L && peak_ram + reserve <= 0.8 * limit &&
+    # Each reader handles a 4 MiB slice.
+    prefetch <- readers && peak_ram + reserve <= 0.8 * limit &&
         min(floor(capacity / 30), n - floor((device - peak_vram) / 120)) *
             120 >= 12 * 1024^2
     cache_setting <- getOption("fastEmbedR.cuda_tsne_symmetric_cache")

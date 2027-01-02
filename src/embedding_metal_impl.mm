@@ -12,6 +12,7 @@
  */
 
 #include "umap_fuzzy_union.h"
+#include "umap_optimizer_common.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
@@ -606,62 +607,6 @@ MetalEmbeddingState& metal_embedding_state() {
   }
 
   return state;
-}
-
-std::pair<double, double> find_ab_params(const double spread, const double min_dist) {
-  if (std::abs(spread - 1.0) < 1e-12 && std::abs(min_dist - 0.1) < 1e-12) {
-    return {1.5769434601962196, 0.8950608781227859};
-  }
-
-  std::vector<double> xs;
-  std::vector<double> ys;
-  xs.reserve(300);
-  ys.reserve(300);
-  for (int i = 0; i < 300; ++i) {
-    const double x = (spread * 3.0) * static_cast<double>(i) / 299.0;
-    xs.push_back(x);
-    ys.push_back(x < min_dist ? 1.0 : std::exp(-(x - min_dist) / spread));
-  }
-
-  double best_a = 1.5769434601962196;
-  double best_b = 0.8950608781227859;
-  double best_loss = std::numeric_limits<double>::infinity();
-
-  for (double loga = -4.0; loga <= 4.0001; loga += 0.2) {
-    for (double b = 0.25; b <= 2.0001; b += 0.05) {
-      const double a = std::exp(loga);
-      double loss = 0.0;
-      for (std::size_t i = 0; i < xs.size(); ++i) {
-        const double x2b = std::pow(xs[i], 2.0 * b);
-        const double yhat = 1.0 / (1.0 + a * x2b);
-        const double e = yhat - ys[i];
-        loss += e * e;
-      }
-      if (loss < best_loss) {
-        best_loss = loss;
-        best_a = a;
-        best_b = b;
-      }
-    }
-  }
-
-  for (int iter = 0; iter < 80; ++iter) {
-    double ga = 0.0;
-    double gb = 0.0;
-    for (std::size_t i = 0; i < xs.size(); ++i) {
-      const double x = std::max(xs[i], 1e-6);
-      const double x2b = std::pow(x, 2.0 * best_b);
-      const double denom = 1.0 + best_a * x2b;
-      const double yhat = 1.0 / denom;
-      const double e = yhat - ys[i];
-      ga += e * (-x2b / (denom * denom));
-      gb += e * (-(best_a * x2b * 2.0 * std::log(x)) / (denom * denom));
-    }
-    best_a = std::max(1e-4, best_a - 0.01 * ga);
-    best_b = std::max(0.1, best_b - 0.01 * gb);
-  }
-
-  return {best_a, best_b};
 }
 
 void prepare_umap_graph_adjacency(const IntegerMatrix& indices,
@@ -9443,7 +9388,7 @@ SEXP knn_embed_metal_csr_impl(SEXP offsets,
           !std::isfinite(max_weight_input) || max_weight_input <= 0.0) {
         Rcpp::stop("Compact Metal UMAP requires a full 2D epoch schedule.");
       }
-      const auto ab = find_ab_params(1.0, min_dist);
+      const auto ab = fastembedr_fit_umap_curve(1.0, min_dist);
       const EmbedParams params{
         static_cast<std::uint32_t>(n), 0u,
         static_cast<std::uint32_t>(n_epochs),
@@ -9482,7 +9427,7 @@ SEXP knn_embed_metal_csr_impl(SEXP offsets,
     const int k = static_cast<int>(neighbors.size() / static_cast<std::size_t>(n));
     std::vector<float> current =
       metal_copy_float_matrix_row_major(init, "initialization");
-    const auto ab = find_ab_params(1.0, min_dist);
+    const auto ab = fastembedr_fit_umap_curve(1.0, min_dist);
     std::vector<float> epochs_per_sample;
     if (!clean_sampler) {
       epochs_per_sample.resize(weights.size(), 0.0f);
@@ -9745,7 +9690,7 @@ NumericMatrix knn_umap_refine_rows_metal_impl(IntegerMatrix indices,
 
     std::vector<float> weights(neighbors.size(), 0.0f);
     std::vector<float> epochs_per_sample(neighbors.size(), 0.0f);
-    const auto ab = find_ab_params(1.0, min_dist);
+    const auto ab = fastembedr_fit_umap_curve(1.0, min_dist);
     EmbedParams embed_params{
       static_cast<std::uint32_t>(n),
       static_cast<std::uint32_t>(k),

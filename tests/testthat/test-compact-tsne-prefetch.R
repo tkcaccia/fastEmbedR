@@ -76,6 +76,27 @@ test_that("CUDA read-ahead preserves batch size and respects both budgets", {
     expect_equal(no_read$edge_capacity, normal$edge_capacity)
 })
 
+test_that("CUDA read-ahead works with default and scalar memory limits", {
+    graph <- list(n_vertices = 1e7, n_edges = 3e8,
+        weight_method = "tsne_uniform_ids")
+    free <- 1478425344 / 0.8
+    local_mocked_bindings(massive_auto_cuda_free = function(...) free,
+        .package = "fastEmbedR")
+    plan <- function(limit, ram = 225e7, workers = 4L) {
+        massive_tsne_cuda_buffers(graph, 2L, 1024L, "stream", ram, limit,
+            0L, workers)
+    }
+    auto <- plan("available")
+    expect_true(auto$prefetch)
+    expect_identical(auto, plan(225e7))
+    expect_equal(auto$edge_capacity, 4e6)
+    expect_equal(plan("available", workers = 1L)$edge_capacity, 1e6)
+    expect_false(plan("available", ram = 15e7)$prefetch)
+    free <- 96 * 1024^3
+    expect_false(plan("available")$prefetch)
+    expect_equal(plan("available")$edge_capacity, 1e6)
+})
+
 test_that("CUDA read-ahead is local to each memory plan", {
     local_mocked_bindings(
         massive_tsne_optimize_cuda_cpp = function(..., prefetch_ids)
