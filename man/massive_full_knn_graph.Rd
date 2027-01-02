@@ -51,6 +51,7 @@ resident index-shard size.}
 \item{memory_limit}{Working memory for KNN. Sharded CUDA search uses
 the smaller of available VRAM and the device budget. One value limits
 both RAM and VRAM.
+Workers share the RAM budget. The VRAM limit applies per GPU.
 Use \code{list(ram = "16GB", vram = "8GB")} for separate limits.}
 
 \item{checkpoint}{Save completed query blocks, including sharded search.

@@ -744,6 +744,7 @@ massive_knn_query_storage <- function(x, setup, state) {
 #'   otherwise must be `NULL`.
 #' @param memory_limit Working memory for KNN. CUDA uses the smaller of
 #'   available VRAM and the device budget. One value limits both RAM and VRAM.
+#'   Workers share the RAM budget. The VRAM limit applies per GPU.
 #'   Use `list(ram = "16GB", vram = "8GB")` for separate limits.
 #' @param checkpoint Save completed KNN batches to a sidecar file.
 #'   Multi-GPU `"sharded_ivf"` checkpoints only completed GPU query shards.
@@ -2622,6 +2623,7 @@ massive_full_knn_dispatch <- function(x, k, output, backend, n.cores,
 #' @param memory_limit Working memory for KNN. Sharded CUDA search uses
 #'   the smaller of available VRAM and the device budget. One value limits
 #'   both RAM and VRAM.
+#'   Workers share the RAM budget. The VRAM limit applies per GPU.
 #'   Use `list(ram = "16GB", vram = "8GB")` for separate limits.
 #' @param method `"exact"`, `"metal_ivf"`, `"hnsw_sharded"`, `"ivf_sharded"`, or
 #'   `"coarse_postings"`. The posting route requires the original

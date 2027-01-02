@@ -922,7 +922,6 @@ massive_knn_devices_check <- function(x, n.cores) {
 
 massive_knn_device_worker_limit <- function(memory_limit, devices) {
     ram <- massive_memory_bytes(memory_limit) / length(devices)
-    if (!is.list(memory_limit)) return(ram)
     list(ram = ram, vram = fastembedr_memory_component(memory_limit, "vram"))
 }
 

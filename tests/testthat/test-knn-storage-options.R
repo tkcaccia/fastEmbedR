@@ -309,3 +309,23 @@ test_that("CUDA landmark KNN respects one limit or separate budgets", {
     expect_equal(plan("32GB")$vram_budget_bytes, 16 * 2^30)
     expect_error(plan("128MB"), "free-VRAM")
 })
+
+test_that("KNN splits host RAM and preserves each CUDA device budget", {
+    local_mocked_bindings(massive_available_ram_bytes = function() 24 * 2^30,
+        .package = "fastEmbedR")
+    info <- list(free_bytes = 20 * 2^30, device = 0L)
+    for (count in c(1L, 2L, 4L, 8L)) {
+        limits <- function(budget) {
+            worker <- massive_knn_device_worker_limit(budget,
+                seq_len(count) - 1L)
+            c(massive_memory_bytes(worker),
+                massive_cuda_knn_budget(info, worker)) / 2^30
+        }
+        expect_equal(limits("available"), c(24 / count, 20))
+        expect_equal(limits("16GB"), c(16 / count, 16))
+        expect_identical(limits("16GB"),
+            limits(list(ram = "16GB", vram = "16GB")))
+        expect_equal(limits(list(ram = "16GB", vram = "6GB")),
+            c(16 / count, 6))
+    }
+})

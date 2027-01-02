@@ -52,6 +52,7 @@ otherwise must be \code{NULL}.}
 
 \item{memory_limit}{Working memory for KNN. CUDA uses the smaller of
 available VRAM and the device budget. One value limits both RAM and VRAM.
+Workers share the RAM budget. The VRAM limit applies per GPU.
 Use \code{list(ram = "16GB", vram = "8GB")} for separate limits.}
 
 \item{checkpoint}{Save completed KNN batches to a sidecar file.
