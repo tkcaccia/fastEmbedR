@@ -1,11 +1,9 @@
-test_that("Metal 3D t-SNE tiles retain global offsets past int32", {
+check_metal_tsne_native <- function(stem) {
     compiler <- Sys.which("c++")
     skip_if(!nzchar(compiler), "C++ compiler unavailable")
-    source <- testthat::test_path("..",
-        "test_metal_tsne_3d_tiles.cpp")
-    skip_if(!file.exists(source), "native tile fixture unavailable")
-    header <- testthat::test_path("..", "..", "src",
-        "metal_tsne_3d_tiles.h")
+    source <- testthat::test_path("..", paste0("test_", stem, ".cpp"))
+    skip_if(!file.exists(source), "native t-SNE fixture unavailable")
+    header <- testthat::test_path("..", "..", "src", paste0(stem, ".h"))
     skip_if(!file.exists(header), "source header unavailable")
     output <- tempfile("metal-tsne-tiles-")
     on.exit(unlink(output), add = TRUE)
@@ -23,4 +21,12 @@ test_that("Metal 3D t-SNE tiles retain global offsets past int32", {
     if (is.null(status)) status <- 0L
     expect_identical(status, 0L,
         info = paste(run, collapse = "\n"))
+}
+
+test_that("Metal 3D t-SNE tiles retain global offsets past int32", {
+    check_metal_tsne_native("metal_tsne_3d_tiles")
+})
+
+test_that("Metal t-SNE rounds each signed FFT accumulator once", {
+    check_metal_tsne_native("metal_tsne_fixed")
 })

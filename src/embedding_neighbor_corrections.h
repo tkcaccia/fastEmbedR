@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include "tsne_compact_ids.h"
 
 class EmbeddingNeighborCorrections {
@@ -71,7 +72,8 @@ class EmbeddingNeighborCorrections {
       std::uint64_t rows, bool validate_original = true) const {
     if (empty()) return;
     if (k_ != kTsneCompactDegree)
-      Rcpp::stop("Embedding corrections require the compact t-SNE degree.");
+      throw std::runtime_error(
+        "Embedding corrections require the compact t-SNE degree.");
     for (auto row = first(origin + 1);
         row != end() && static_cast<std::uint64_t>(*row) - origin <= rows;
         ++row) {
@@ -83,7 +85,8 @@ class EmbeddingNeighborCorrections {
       for (int col = first_slot(); col < k_; ++col) {
         const auto target = static_cast<std::uint32_t>(id(row, col));
         if (std::find(neighbors, neighbors + col, target) != neighbors + col)
-          Rcpp::stop("Embedding correction repeats a retained neighbor.");
+          throw std::runtime_error(
+            "Embedding correction repeats a retained neighbor.");
         neighbors[col] = target;
       }
     }

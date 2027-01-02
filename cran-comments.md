@@ -1,4 +1,4 @@
-# fastEmbedR 0.2 release checks
+# fastEmbedR 0.2.0 release checks
 
 ## Dependency required before submission
 

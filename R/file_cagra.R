@@ -26,6 +26,13 @@ precompute_knn_selected_cagra <- function(data, k, output, selection,
         isTRUE(k <= 1023L) &&
         !checkpoint && format %in% c("f32", "fbin") &&
         identical(getOption("fastEmbedR.cuda_knn_method", "auto"), "auto")
+    if (selection$method == "cagra_spatial") {
+        selected <- massive_validate_devices(devices, backend, data$nrow)
+        if (checkpoint || length(selected) < 2L)
+            stop("Invalid multi-GPU spatial CAGRA dispatch.", call. = FALSE)
+        return(precompute_knn_file_compact(data, k, output, selection,
+            audit_rows, workers, limit, NULL, selected))
+    }
     if (eligible) {
         lib <- asNamespace("faissR")
         available <- get0("file_cagra_compact_supported_cpp", envir = lib,
@@ -56,8 +63,29 @@ file_cagra_audit_rows <- function(audit_rows, n) {
     audit_rows
 }
 
+file_cagra_spatial_fit <- function(data, k, paths, target, workers,
+        host, device, devices) {
+    routed <- get0("cagra_file_spatial_default", envir = asNamespace("faissR"),
+        mode = "function", inherits = FALSE)
+    if (!is.function(routed)) {
+        if (!is.null(devices))
+            stop("faissR does not support multi-GPU spatial CAGRA.")
+        return(NULL)
+    }
+    prefix <- sub("\\.indices\\.u32$", "", paths[["indices"]])
+    if (is.null(devices))
+        return(routed(data, k, prefix, target, workers, host, device))
+    index <- routed(data, k, prefix, target, workers, host, device,
+        devices = devices)
+    if (!identical(index$backend_used,
+        "cuda_cuvs_multi_cagra_compact_routed") ||
+        !identical(index$device_ids, devices))
+        stop("Unexpected multi-GPU spatial CAGRA result.")
+    index
+}
+
 precompute_knn_file_compact <- function(data, k, output, selection,
-        audit_rows, workers, limit, fit) {
+        audit_rows, workers, limit, fit, devices = NULL) {
     k <- validate_precompute_k(k, data$nrow - 1L, "nrow(data) - 1")
     audit_rows <- file_cagra_audit_rows(audit_rows, data$nrow)
     host <- massive_auto_memory_limit(limit)
@@ -65,13 +93,11 @@ precompute_knn_file_compact <- function(data, k, output, selection,
     output_bytes <- 8 * as.double(data$nrow) * k
     paths <- massive_knn_paths(output, output_bytes)
     identity <- massive_checkpoint_source_identity(data)
-    routed <- get0("cagra_file_spatial_default", envir = asNamespace("faissR"),
-        inherits = FALSE)
-    if (is.function(routed)) {
-        prefix <- sub("\\.indices\\.u32$", "", paths[["indices"]])
-        index <- routed(data, k, prefix, selection$target_recall, workers,
-            host, device)
-        if (identical(index$backend_used, "cuda_cuvs_cagra_compact_routed"))
+    index <- file_cagra_spatial_fit(data, k, paths, selection$target_recall,
+        workers, host, device, devices)
+    if (!is.null(index)) {
+        if (!is.null(devices) ||
+            identical(index$backend_used, "cuda_cuvs_cagra_compact_routed"))
             return(precompute_knn_spatial_graph(data, paths, selection,
                 audit_rows, k, identity, index))
         if (!is.character(index$reason) || length(index$reason) != 1L)
@@ -111,7 +137,8 @@ precompute_knn_spatial_graph <- function(data, paths, selection, audit_rows,
         k, identity, index) {
     stopifnot(identical(unname(index$paths), unname(paths)))
     massive_full_knn_assert_source(data, identity)
-    selection$execution_reason <- "cuda_spatial_cagra_admitted"
+    selection$execution_reason <- if (length(index$device_ids) > 1L)
+        "cuda_multi_spatial_admitted" else "cuda_spatial_cagra_admitted"
     resources <- list(chunk_rows = index$params$query_batch_rows,
         reference_chunk_rows = max(index$partition_rows),
         reference_group_rows = index$partition_rows,
@@ -121,6 +148,7 @@ precompute_knn_spatial_graph <- function(data, paths, selection, audit_rows,
         output_bytes = 8 * as.double(data$nrow) * k,
         routed_query_rows = index$queried_rows,
         candidate_and_output_bytes = index$candidate_and_output_bytes)
+    resources$parallel <- index$memory$parallel
     setup <- list(k = k, workers = index$workers, resources = resources,
         target_recall = selection$target_recall)
     measure <- list(search_seconds = index$query_seconds,
@@ -137,6 +165,11 @@ precompute_knn_spatial_graph <- function(data, paths, selection, audit_rows,
 file_cagra_multi_select <- function(request) {
     build <- get0("cuvs_cagra_wide_file_multi", envir = asNamespace("faissR"),
         mode = "function", inherits = FALSE)
+    routed <- get0("cagra_file_spatial_default", asNamespace("faissR"),
+        mode = "function", inherits = FALSE)
+    if (is.function(routed) && "devices" %in% names(formals(routed)) &&
+        is.null(getOption("faissR.cuvs_cagra_compact_profile")))
+        request$allow_cuda_spatial <- TRUE
     required <- c("build_workers", "merge_workers", "device_limit")
     if (is.function(build) && all(required %in% names(formals(build))))
         return(faissr_knn_select_cpp(request))

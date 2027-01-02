@@ -10,7 +10,7 @@ also measures how well a layout preserves neighborhoods and distances.
 
 ## Install from GitHub
 
-fastEmbedR 0.2 requires R 4.6 or later, a C++17 compiler and faissR
+fastEmbedR 0.2.0 requires R 4.6 or later, a C++17 compiler and faissR
 0.1.3 or later. The CRAN release of faissR 0.1 lacks required native
 routines. The commands below install the tested GitHub revision specified
 in [`DESCRIPTION`][dependency]. Building the bundled FAISS requires C++20.
@@ -22,7 +22,7 @@ remotes::install_github("tkcaccia/fastEmbedR")
 
 If you installed a 0.99.x development build, restart R and run
 `remotes::install_github("tkcaccia/fastEmbedR", force = TRUE)`.
-R considers 0.2 older than 0.99.x.
+R considers 0.2.0 older than 0.99.x.
 
 [dependency]: https://github.com/tkcaccia/fastEmbedR/blob/main/DESCRIPTION
 

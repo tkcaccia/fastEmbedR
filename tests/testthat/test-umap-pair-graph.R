@@ -138,6 +138,25 @@ test_that("multi-device validation receives its checkpoint state", {
     massive_umap_validate_route(plan, list(), list(), list(epoch = 25L))
 })
 
+test_that("large file-backed CUDA pairs need one validation window", {
+    local_mocked_bindings(massive_auto_cuda_free = function(...) 96 * 2^30,
+        .package = "fastEmbedR")
+    graph <- list(storage = "reciprocal", n_vertices = 1e9, n_edges = 52e9)
+    plan <- function(epochs = 200L, rate = 5L, dim = 2L, limit = 4 * 2^30)
+        massive_umap_cuda_capacity(graph, 8e9, 8192L, limit, dim,
+            "memory", 0:7, controls = list(n_epochs = epochs,
+                negative_sample_rate = rate))
+    expect_gt(massive_umap_pair_reader_bytes(graph, 8), 8 * 2^30)
+    expect_identical(plan(), 1000000L)
+    expect_error(plan(199L), "budget")
+    expect_error(plan(rate = 7L), "budget")
+    expect_error(plan(dim = 3L), "budget")
+    expect_error(plan(limit = 2^30), "budget")
+    old <- options(fastEmbedR.cuda_umap_graph_cache = FALSE)
+    on.exit(options(old), add = TRUE)
+    expect_error(plan(), "budget")
+})
+
 test_that("one coordinated GPU schedules pairs only under pressure", {
     skip_if_not(embedding_cuda_available_cpp())
     skip_if_not(massive_nccl_available_cpp())
@@ -163,6 +182,7 @@ test_that("one coordinated GPU schedules pairs only under pressure", {
     expect_identical(small$resources$graph_feeder,
         "concurrent_reciprocal_pairs")
     expect_true(small$resources$scheduled_pair_updates)
+    expect_equal(small$resources$shared_reader_savings_bytes, 0)
     expect_gt(small$resources$positive_updates_this_call, 0)
     expect_equal(small$resources$device_graph_cache_bytes, 32)
     expect_equal(length(Sys.glob(paste0(small$path, ".schedule.*"))), 0L)
@@ -194,6 +214,9 @@ test_that("two CUDA owners preserve the full directed snapshot result", {
     team <- fit("team.f32", 0:1, tight)
     r <- team$resources
     expect_true(r$scheduled_pair_updates)
+    expect_equal(r$shared_reader_savings_bytes,
+        massive_umap_pair_reader_bytes(graph, 2) -
+            massive_umap_pair_reader_bytes(graph, 1))
     expect_identical(r$graph_feeder, "concurrent_reciprocal_pairs")
     expect_equal(r$per_device_graph_cache_bytes, c(32, 32))
     expect_equal(r$per_device_row_visits, 200 * c(5001, 5000))

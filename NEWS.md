@@ -1,4 +1,16 @@
-# fastEmbedR 0.2
+# fastEmbedR 0.2.0
+
+* File-backed CUDA t-SNE now plans ID read-ahead from the available
+  memory, batch size and worker count. The choice applies to one fit
+  and leaves session settings unchanged.
+* File-backed CUDA KNN can divide spatial partitions among GPUs
+  through faissR when full reference shards exceed the memory budget.
+
+* File-backed CUDA t-SNE can distribute both uniform and weighted
+  attraction across GPUs. Each GPU keeps the complete layout and
+  gradient while storing velocities and gains for its own rows.
+  A checkpoint saved after the final iteration can be finalized
+  without repeating the last update.
 
 * File-backed CUDA UMAP can stream compressed graph blocks directly into
   spectral initialization when the full graph exceeds the RAM budget.
@@ -104,7 +116,7 @@
 
 * GitHub installs with `remotes` use the tested faissR 0.1.3 revision
   for both the native headers and nearest-neighbor routines. Users of
-  the 0.99.x development builds should install 0.2 explicitly because
+  the 0.99.x development builds should install 0.2.0 explicitly because
   R compares version numbers numerically.
 * `evaluate_embedding()` now calculates scalar rank scores at the reported
   `primary_k` even when that value is absent from `k`. Earlier scores in

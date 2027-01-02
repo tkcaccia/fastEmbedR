@@ -111,13 +111,26 @@ class UmapPairOwner {
 
   const UmapPairSchedule& schedule() const { return *due; }
 
-  void prepare(const PositionedGraphFile& file, const umap_due::Table& table,
+  // Counting needs only weights. Read full batches across cell boundaries
+  // without constructing the endpoint descriptors used by the second pass.
+  Count count_tail(const PositionedGraphFile& file,
+                   const umap_due::Table& table) {
+    due = std::make_unique<UmapPairSchedule>(table);
+    for (Count p = first; p < last;) {
+      const Count n = std::min(capacity, last - p);
+      file.read_at(8 * p, 8 * n, scratch.data());
+      for (Count i = 0; i < n; ++i) due->count(scratch[i]);
+      p += n;
+    }
+    return due->finish_count(device_limit / 8);
+  }
+
+  void prepare(const PositionedGraphFile& file,
       const std::filesystem::path& bucket, Count room,
       void* context, int rank, int epoch) {
-    due = std::make_unique<UmapPairSchedule>(table);
     auto scan = [&](auto accept) {
       walk(0, [&](Count p, unsigned n, unsigned count, Count, bool, Count) {
-        file.read_at(8 * p, 8 * n, scratch.data());
+        file.read_at(8 * p, 8ull * n, scratch.data());
         for (unsigned i = 0; i < count; ++i) {
           const auto cell = blocks[i];
           for (unsigned j = 0; j < cell.count; ++j) {
@@ -128,9 +141,7 @@ class UmapPairOwner {
         }
       });
     };
-    scan([&](Count word, unsigned, unsigned) { due->count(word); });
-    due->pack(scan, capacity, device_limit / 8, room, bucket, context,
-              rank, epoch);
+    due->pack(scan, capacity, room, bucket, context, rank, epoch);
   }
 
   UmapRankProgress epoch(const PositionedGraphFile& file, void* context,
@@ -190,15 +201,20 @@ class UmapPairOwner {
 template<class Scratch>
 void umap_prepare_pair_team(std::vector<UmapPairOwner>& owners,
     const PositionedGraphFile& file, const umap_due::Table& table,
-    const Scratch& stage, const std::vector<std::uint64_t>& tails,
-    void* context, int epoch) {
-  auto prepare = [&](int r) {
-    owners[r].prepare(file, table, stage.bucket(r), tails.at(r),
-      context, r, epoch);
+    const Scratch& stage, std::uint64_t words, void* context, int epoch) {
+  auto run = [&](auto work) {
+    if (owners.size() == 1) return work(0);
+    std::vector<std::future<void>> pending;
+    for (std::size_t r = 0; r < owners.size(); ++r)
+      pending.emplace_back(std::async(std::launch::async, work, int(r)));
+    for (auto& task : pending) task.get();
   };
-  if (owners.size() == 1) return prepare(0);
-  std::vector<std::future<void>> packing;
-  for (std::size_t r = 0; r < owners.size(); ++r)
-    packing.emplace_back(std::async(std::launch::async, prepare, int(r)));
-  for (auto& task : packing) task.get();
+  // Inactive pairs need no storage. Share one RAM budget only after
+  // counting the exact scheduled tail on every card.
+  std::vector<std::uint64_t> tails(owners.size());
+  run([&](int r) { tails[r] = owners[r].count_tail(file, table); });
+  umap_share_pair_cache(tails, words);
+  run([&](int r) {
+    owners[r].prepare(file, stage.bucket(r), tails[r], context, r, epoch);
+  });
 }

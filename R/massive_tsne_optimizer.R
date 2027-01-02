@@ -17,8 +17,10 @@
 #' conditions again on resume. A fit that used the cache can therefore
 #' resume from the same checkpoint by reading the graph in blocks.
 #'
-#' CUDA streams affinities through a 2D or 3D
-#' FFT optimizer. Metal maps the complete read-only graph into shared memory
+#' CUDA streams affinities through a 2D or 3D FFT optimizer. Multiple
+#' GPUs keep a shared layout and split velocity and gain rows. Each GPU
+#' can reuse complete weighted rows that fit its graph budget.
+#' Metal maps the complete read-only graph into shared memory
 #' for its 2D or 3D FFT optimizer, or streams bounded graph chunks from SSD.
 #' Metal retains coordinates and update state in memory and reserves space
 #' for its FFT workspace. It checks the device working-set budget before
@@ -65,8 +67,10 @@ massive_tsne_optimize <- function(graph, init, output,
         backend = "cpu", n.cores = 1L, checkpoint = FALSE,
         resume = FALSE, checkpoint_every = 100L, devices = NULL,
         graph_access = "auto", edge_chunk_capacity = NULL) {
-    if (massive_tsne_is_direct(graph) && length(devices) > 1L)
-        stop("Compact t-SNE needs one device.", call. = FALSE)
+    if (massive_tsne_is_direct(graph) && length(devices) > 1L &&
+        (backend != "cuda" || !is.null(graph$packed_graph)))
+        stop("Packed or non-CUDA compact t-SNE needs one device.",
+            call. = FALSE)
     if (massive_tsne_is_direct(graph) && backend == "metal" &&
         (checkpoint || resume))
         stop("Compact Metal t-SNE requires a fresh fit.", call. = FALSE)
@@ -140,7 +144,8 @@ massive_tsne_native_fit <- function(args, plan, saved, backend) {
             list(saved$iteration, saved$state_path, saved$every,
                 saved$progress, plan$edge_capacity, plan$devices,
                 plan$graph_cache_budget, plan$host_cache_budget,
-                min(plan$workers, 4L), plan$neighbor_corrections))))
+                plan$workers, plan$neighbor_corrections,
+                prefetch_ids = isTRUE(plan$prefetch)))))
     }
     if (backend == "metal") {
         return(do.call(massive_tsne_optimize_metal_cpp, c(args[-4L],
@@ -164,12 +169,18 @@ massive_tsne_validate_cuda_fit <- function(plan, graph, fit, saved) {
     total <- plan$early_iter + plan$normal_iter
     expected <- as.double(graph$n_edges) *
         as.double(total - saved$iteration)
-    owned <- massive_graph_owner_edge_counts(graph, plan$devices) *
-        as.double(total - saved$iteration)
+    direct <- massive_tsne_is_direct(graph)
+    owned <- if (direct) {
+        count <- length(plan$devices)
+        rows <- ceiling(graph$n_vertices / count)
+        30 * diff(pmin(graph$n_vertices, seq.int(0, count) * rows))
+    } else massive_graph_owner_edge_counts(graph, plan$devices)
+    owned <- owned * as.double(total - saved$iteration)
     work <- fit$per_device_attraction_edges
     expected_work <- fit$per_device_expected_edges
     if (!identical(fit$backend_used,
             "native_cuda_fft_graph_coordinated_nccl") ||
+        isTRUE(fit$compact_ids) != direct ||
         !identical(as.integer(fit$devices), plan$devices) ||
         !identical(as.integer(fit$iterations), as.integer(total)) ||
         !identical(as.integer(fit$resumed_from_iteration),
@@ -233,16 +244,16 @@ massive_tsne_result <- function(plan, graph, init, fit, saved) {
         result$gpu_stage_seconds <- list(
             repulsion = fit$repulsion_gpu_seconds)
     if (length(plan$devices) > 1L) {
-        if (length(fit$owner_wall_seconds) != 1L ||
-            !is.finite(fit$owner_wall_seconds) ||
-            fit$owner_wall_seconds <= 0) stop(
+        wall <- fit$owner_wall_seconds
+        final <- isTRUE(saved$iteration == plan$early_iter + plan$normal_iter)
+        if (length(wall) != 1L || !is.numeric(wall) || !is.finite(wall) ||
+            wall < 0 || (wall == 0 && !final)) stop(
             "Coordinated CUDA t-SNE lacks owner wall time.", call. = FALSE)
         result$resources$owner_wall_seconds <- fit$owner_wall_seconds
         result$resources$fft_owner_device <- plan$devices[[1L]]
     }
     result$fft_grid_size <- fit$fft_grid_size
-    result$elapsed_seconds <- saved$prior_elapsed_seconds +
-        fit$elapsed_seconds
+    result$elapsed_seconds <- saved$prior_elapsed_seconds + fit$elapsed_seconds
     result$source_identity <- plan$source_identity
     result
 }
@@ -254,8 +265,9 @@ massive_tsne_cuda_resources <- function(resources, plan, fit) {
     resources$neighbor_corrections_applied <- fit$neighbor_corrections_applied
     resources$fft_ownership <- fit$fft_ownership
     resources$per_device_repulsion_rows <- fit$per_device_repulsion_rows
-    resources$graph_feeder <-
-        if (length(plan$devices) > 1L) "concurrent_owner" else "serial"
+    if (length(fit$owner_grid)) resources$owner_grid <- fit$owner_grid
+    multi <- length(plan$devices) > 1L
+    resources$graph_feeder <- if (multi) "concurrent_owner" else "serial"
     if (isTRUE(fit$csr_row_stream)) resources$graph_feeder <- "csr_rows"
     cache <- fit$device_graph_cache_bytes %||% 0
     resources$device_graph_cache_bytes <- cache
@@ -271,26 +283,41 @@ massive_tsne_cuda_resources <- function(resources, plan, fit) {
             plan$peak_vram + cache + fit$symmetric_upload_device_bytes
     }
     if (!is.null(plan$parameters$csr_device_cache))
-        resources <- c(resources,
-            fit[c("cached_csr_edges", "graph_upload_payload_bytes")])
+        resources$cached_csr_edges <- fit$cached_csr_edges
+    resources$graph_upload_payload_bytes <- fit$graph_upload_payload_bytes
+    if (multi) resources <- massive_tsne_owner_resources(resources, fit)
     resources$edge_batch_capacity <- plan$edge_capacity
-    resources$pinned_batch_bytes <- if (length(plan$devices) > 1L)
-        24 * plan$edge_capacity else if (isTRUE(fit$symmetric_csr))
+    resources$pinned_batch_bytes <- if (multi)
+        24 * plan$edge_capacity * length(plan$devices) else if (
+            isTRUE(fit$symmetric_csr))
             24 * plan$edge_capacity else 0
     resources$attraction_timing_scope <-
-        if (length(plan$devices) > 1L || isTRUE(fit$symmetric_csr))
+        if (multi || isTRUE(fit$symmetric_csr))
             "host_pack_enqueue_and_slot_wait" else "kernel_wait"
     if (isTRUE(fit$compact_ids)) {
-        resources$graph_feeder <- "compact_ids_device_and_host"
+        resources$graph_feeder <- if (multi)
+            "concurrent_owner_compact_ids" else "compact_ids_device_and_host"
         resources$compact_cached_rows <- fit$compact_cached_rows
         resources$reverse_rows <- fit$reverse_rows
         resources$reverse_bytes <- fit$reverse_bytes
         resources$compact_prepare_seconds <- fit$compact_prepare_seconds
         resources$compact_graph_io <- fit$compact_graph_io
-        resources$graph_upload_payload_bytes <- fit$graph_upload_payload_bytes
-        resources$pinned_batch_bytes <-
-            if (fit$compact_cached_rows == plan$n_vertices) 0 else
-                8 * plan$edge_capacity
+        owners <- if (multi) fit$compact_stream_owners else
+            as.integer(fit$compact_cached_rows < plan$n_vertices)
+        resources$pinned_batch_bytes <- 8 * plan$edge_capacity * owners
+    }
+    resources
+}
+
+massive_tsne_owner_resources <- function(resources, fit) {
+    resources$layout_host_upload_bytes <- fit$layout_host_upload_bytes
+    resources$optimizer_state_bytes_per_device <-
+        fit$optimizer_state_bytes_per_device
+    if (!isTRUE(fit$compact_ids)) {
+        bytes <- fit$weighted_cache_bytes_per_device
+        resources$weighted_cache_bytes_per_device <- bytes
+        if (any(bytes > 0))
+            resources$graph_feeder <- "cached_weighted_owners"
     }
     resources
 }
@@ -671,10 +698,13 @@ massive_tsne_optimize_plan <- function(graph, init, output,
         memory_limit, backend, n.cores, devices = NULL,
         graph_access = "auto", edge_chunk_capacity = NULL) {
     massive_tsne_validate_graph_init(graph, init, backend)
+    if (massive_tsne_is_direct(graph) && length(devices) > 1L &&
+        !isTRUE(graph$k == 30 && graph$perplexity == 30 &&
+            graph$n_edges == 30 * graph$n_vertices))
+        stop("Direct IDs require k = perplexity = 30.", call. = FALSE)
     access <- massive_tsne_graph_access(graph, backend,
         graph_access, edge_chunk_capacity, memory_limit, init$ncol)
-    selected <- massive_tsne_devices(devices, backend,
-        graph$n_vertices)
+    selected <- massive_tsne_devices(devices, backend, graph$n_vertices)
     identity <- if (!is.null(devices))
         massive_cuda_device_uuids(selected) else NULL
     path <- massive_tsne_output_path(output)
@@ -696,7 +726,7 @@ massive_tsne_optimize_plan <- function(graph, init, output,
         controls$parameters$edge_chunk_capacity <- access$capacity
     resources <- if (is.null(graph$packed_graph))
         massive_tsne_resource_plan(graph, init, path, memory_limit,
-            backend, selected, access$mode, access$capacity)
+            backend, selected, access$mode, access$capacity, controls$workers)
     else massive_tsne_packed_resources(graph, init, path, memory_limit,
         backend, selected, controls$workers)
     controls$parameters <- massive_tsne_plan_parameters(
@@ -755,7 +785,7 @@ massive_tsne_metal_graph_bytes <- function(graph, access, capacity) {
 
 massive_tsne_resource_plan <- function(graph, init, path,
         memory_limit, backend, devices, graph_access = "auto",
-        edge_chunk_capacity = NULL) {
+        edge_chunk_capacity = NULL, workers = 1L) {
     limit <- massive_auto_memory_limit(memory_limit)
     n <- as.double(graph$n_vertices)
     massive_validate_graph_vertices(n)
@@ -764,7 +794,8 @@ massive_tsne_resource_plan <- function(graph, init, path,
     coords <- n * init$ncol
     grid <- massive_tsne_fft_grid(graph, backend, init$ncol)
     resource <- if (backend == "cuda") massive_tsne_cuda_buffers(graph,
-        init$ncol, grid, graph_access, limit, memory_limit, devices) else NULL
+        init$ncol, grid, graph_access, limit, memory_limit, devices,
+        workers) else NULL
     peak <- if (backend == "cuda") resource$peak_ram else if (
             backend == "metal") {
         graph_bytes <- massive_tsne_metal_graph_bytes(graph, graph_access,
@@ -793,28 +824,40 @@ massive_tsne_resource_plan <- function(graph, init, path,
     list(peak_ram = peak, peak_vram = resource$peak_vram %||% NA_real_,
         fft_grid_size = grid, edge_capacity = resource$edge_capacity,
         state_bytes = coords * 12, graph_cache_budget = resource$cache_budget,
+        prefetch = resource$prefetch,
         host_cache_budget = resource$host_cache_budget %||% 0,
         device_memory_limit = resource$device_limit)
 }
 
+massive_tsne_cuda_workspace <- function(n, dimensions, grid, feeders) {
+    block <- ceiling(n / feeders)
+    padded <- block * feeders
+    # Replicated coordinates and gradients, local velocities and gains.
+    layout <- dimensions * 8 * (padded + block)
+    groups <- ceiling(n / 256)
+    partial <- 8 * max(4 * min(1024, groups), 2 * groups)
+    if (dimensions == 2L)
+        return(layout + partial + 9 * (2 * grid)^2 * 8)
+    # The FFT owner also holds per-row links and masses, block bounds
+    # and double-precision partial sums for the global normalization.
+    bins <- ceiling(grid / if (n < 5000) 3 else 2)
+    layout + partial + 8 * padded + 44 * groups + 4 * bins^3 +
+        2 * (2 * grid)^3 * 8
+}
+
 massive_tsne_cuda_buffers <- function(graph, dimensions, grid, access,
-        limit, memory_limit, devices) {
+        limit, memory_limit, devices, workers = 1L) {
     n <- graph$n_vertices
     feeders <- max(1L, length(devices))
-    per_edge <- if (feeders > 1L) 36 else 12
     direct <- massive_tsne_is_direct(graph)
+    per_edge <- if (feeders > 1L && !direct) 36 else 12
     legacy <- !direct && identical(graph$index_dtype, "uint64")
-    host_per_edge <- per_edge * feeders + if (direct || legacy) 8 else 0
+    host_per_edge <- if (direct && feeders > 1L) 8 * feeders else
+        per_edge * feeders + if (direct || legacy) 8 else 0
     mapped <- if (access == "mmap") massive_tsne_graph_bytes(graph) else 0
     fixed_ram <- 64 * 1024^2 + mapped
-    if (direct && access == "stream" && isTRUE(getOption(
-        "fastEmbedR.experimental_cuda_tsne_id_prefetch")))
-        fixed_ram <- fixed_ram + 24 * 1024^2
-    fft_bytes <- if (dimensions == 3L)
-        2 * (2 * grid)^3 * 8 else 9 * (2 * grid)^2 * 8
-    row_bytes <- dimensions * 16 + if (dimensions == 3L) 8 else 0
-    padded_rows <- ceiling(n / feeders) * feeders
-    fixed_vram <- padded_rows * row_bytes + fft_bytes + 256 * 1024^2
+    fixed_vram <- massive_tsne_cuda_workspace(n, dimensions, grid,
+        feeders) + 256 * 1024^2
     free <- 0.8 * massive_auto_cuda_free(devices, n)
     requested <- if (is.list(memory_limit))
         fastembedr_device_memory_limit(memory_limit) else Inf
@@ -823,20 +866,28 @@ massive_tsne_cuda_buffers <- function(graph, dimensions, grid, access,
     capacity <- min(max_batch, max(1, graph$n_edges),
         floor((0.8 * limit - fixed_ram) / host_per_edge),
         floor((device - fixed_vram) / per_edge))
+    if (direct && feeders > 1L) capacity <- 30 * floor(capacity / 30)
     if (!is.finite(capacity) || capacity < 1) stop(
         "CUDA t-SNE layout, FFT workspace or edge batch exceeds ",
         "the RAM or VRAM budget.", call. = FALSE)
     peak_vram <- fixed_vram + capacity * per_edge
+    peak_ram <- fixed_ram + capacity * host_per_edge
+    # Each reader handles a 4 MiB slice. Keep the existing batch size.
+    reserve <- 24 * 1024^2
+    prefetch <- direct && feeders == 1L && access == "stream" &&
+        workers >= 4L && peak_ram + reserve <= 0.8 * limit &&
+        min(floor(capacity / 30), n - floor((device - peak_vram) / 120)) *
+            120 >= 12 * 1024^2
     cache_setting <- getOption("fastEmbedR.cuda_tsne_symmetric_cache")
     symmetric <- !direct && (isTRUE(cache_setting) ||
         (is.null(cache_setting) && access == "stream" &&
             8 * graph$n_edges > device - peak_vram))
     list(edge_capacity = capacity, peak_vram = peak_vram,
-        peak_ram = fixed_ram + capacity * host_per_edge,
+        peak_ram = peak_ram + if (prefetch) reserve else 0, prefetch = prefetch,
         host_cache_budget = if (feeders == 1L && dimensions == 2L && symmetric)
-            max(0, 0.9 * limit - fixed_ram - capacity * host_per_edge) else 0,
+            max(0, 0.9 * limit - peak_ram) else 0,
         device_limit = if (is.list(memory_limit)) requested,
-        cache_budget = if (is.finite(requested) || direct)
+        cache_budget = if (is.finite(requested) || direct || feeders > 1L)
             device - peak_vram else -1)
 }
 

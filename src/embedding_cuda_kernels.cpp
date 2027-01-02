@@ -9459,6 +9459,7 @@ struct MassiveTsneCudaContext {
   cudaStream_t compact_transfer = nullptr;
   std::array<CompactTsneCudaUpload, 2> compact_uploads;
   std::size_t compact_slot = 0;
+  int compact_first = 0, compact_end = 0;
   std::uint64_t compact_rows = 0;
   TsneIncoming reverse;
   int reverse_rows = 0;
@@ -9495,6 +9496,7 @@ struct MassiveTsneCudaContext {
   std::size_t edges_uploaded = 0;
   std::vector<int> graph_batches;
   int n = 0;
+  int state_rows = 0;
   int dimensions = 2;
   int capacity = 0;
   int grid_size = 0;
@@ -9561,9 +9563,10 @@ extern "C" void fastembedr_massive_tsne_cuda_destroy(void* raw) {
 MassiveTsneCudaContext* massive_tsne_cuda_create_impl(
     std::size_t vertices, int dimensions, int edge_capacity,
     bool fft_enabled,
-    bool own_stream, int actual_vertices) {
+    bool own_stream, int actual_vertices, int state_rows) {
   embedding_last_error.clear();
   if (vertices < 2 || (dimensions != 2 && dimensions != 3) ||
+      state_rows < 1 || state_rows > actual_vertices ||
       actual_vertices < 2 || static_cast<std::size_t>(actual_vertices) >
         vertices ||
       edge_capacity < 1 || edge_capacity > INT_MAX / 3) {
@@ -9572,6 +9575,7 @@ MassiveTsneCudaContext* massive_tsne_cuda_create_impl(
   }
   auto* ctx = new MassiveTsneCudaContext();
   ctx->n = actual_vertices;
+  ctx->state_rows = state_rows;
   ctx->dimensions = dimensions;
   ctx->capacity = edge_capacity;
   ctx->grid_size = dimensions == 3 ?
@@ -9652,6 +9656,11 @@ MassiveTsneCudaContext* massive_tsne_cuda_create_impl(
   const std::size_t grid = fft_items;
   const std::size_t layout = n *
     static_cast<std::size_t>(dimensions);
+  // All ranks read the global coordinates and contribute to the gradient.
+  // File-backed owners keep local velocity and gain rows. Resident
+  // row ordering also uses the padded state as scratch during setup.
+  const auto state = state_rows == actual_vertices ? layout :
+    static_cast<std::size_t>(state_rows) * dimensions;
   const std::size_t partial = static_cast<std::size_t>(
     std::max(ctx->layout_blocks * 4, ctx->point_blocks * 2));
   const std::size_t fft_2d_bytes = fft_enabled && dimensions == 2 ?
@@ -9665,7 +9674,7 @@ MassiveTsneCudaContext* massive_tsne_cuda_create_impl(
   const std::size_t bounds_3d_bytes = dimensions == 3 ?
     ctx->bound_blocks * sizeof(CudaTsneBounds3d) +
     sizeof(CudaTsneGrid3d) + 3u * sizeof(float) : 0u;
-  const std::size_t bytes = layout * 4u * sizeof(float) +
+  const std::size_t bytes = (layout + state) * 2u * sizeof(float) +
     fft_2d_bytes + fft_3d_bytes + bounds_3d_bytes +
     partial * sizeof(double) +
     4u * sizeof(double) +
@@ -9691,8 +9700,8 @@ MassiveTsneCudaContext* massive_tsne_cuda_create_impl(
   }
   ctx->current = ctx->workspace.alloc<float>(layout, "t-SNE layout");
   ctx->gradient = ctx->workspace.alloc<float>(layout, "t-SNE gradient");
-  ctx->gains = ctx->workspace.alloc<float>(layout, "t-SNE gains");
-  ctx->update = ctx->workspace.alloc<float>(layout, "t-SNE update");
+  ctx->gains = ctx->workspace.alloc<float>(state, "t-SNE gains");
+  ctx->update = ctx->workspace.alloc<float>(state, "t-SNE update");
   if (fft_enabled && dimensions == 2) {
     ctx->slab = ctx->workspace.alloc<cufftComplex>(9u * grid,
       "t-SNE FFT slab");
@@ -9749,13 +9758,13 @@ MassiveTsneCudaContext* massive_tsne_cuda_create_impl(
         layout * sizeof(float), ctx->stream),
         "cudaMemsetAsync(massive t-SNE gradient)") ||
       check_cuda(cudaMemsetAsync(ctx->update, 0,
-        layout * sizeof(float), ctx->stream),
+        state * sizeof(float), ctx->stream),
         "cudaMemsetAsync(massive t-SNE update)")) {
     delete ctx;
     return nullptr;
   }
-  fill_float_kernel<<<(layout - 1) / threads + 1, threads, 0, ctx->stream>>>(
-    ctx->gains, layout, 1.0f);
+  fill_float_kernel<<<(state - 1) / threads + 1, threads, 0, ctx->stream>>>(
+    ctx->gains, state, 1.0f);
   if (check_cuda(cudaGetLastError(),
       "fill_float_kernel(massive t-SNE gains)") ||
       check_cuda(cudaStreamSynchronize(ctx->stream),
@@ -9769,13 +9778,15 @@ MassiveTsneCudaContext* massive_tsne_cuda_create_impl(
 extern "C" void* fastembedr_massive_tsne_cuda_create(
     int vertices, int dimensions, int edge_capacity) {
   return massive_tsne_cuda_create_impl(vertices, dimensions,
-    edge_capacity, true, false, vertices);
+    edge_capacity, true, false, vertices, vertices);
 }
 
 extern "C" int fastembedr_massive_tsne_cuda_ids_prepare(
     void* raw, std::uint64_t cached_rows) {
   auto& ctx = *static_cast<MassiveTsneCudaContext*>(raw);
-  if (cached_rows > static_cast<std::uint64_t>(ctx.n) || ctx.dimensions != 2 ||
+  if (!ctx.compact_end) ctx.compact_end = ctx.n;
+  const auto owned = std::uint64_t(ctx.compact_end - ctx.compact_first);
+  if (cached_rows > owned || ctx.dimensions != 2 ||
       ctx.capacity < kTsneCompactDegree || ctx.graph_cache != nullptr) {
     set_embedding_error("invalid CUDA compact t-SNE cache request");
     return 1;
@@ -9784,7 +9795,7 @@ extern "C" int fastembedr_massive_tsne_cuda_ids_prepare(
   if (cached_rows && check_cuda(cudaMalloc(&ctx.graph_cache,
         cached_rows * kTsneCompactDegree * sizeof(std::uint32_t)),
       "CUDA compact t-SNE cached IDs")) return 1;
-  if (cached_rows == static_cast<std::uint64_t>(ctx.n)) return 0;
+  if (cached_rows == owned) return 0;
   if (check_cuda(cudaStreamCreateWithFlags(&ctx.compact_transfer,
         cudaStreamNonBlocking), "CUDA compact t-SNE transfer stream")) return 1;
   for (auto& slot : ctx.compact_uploads) {
@@ -9801,13 +9812,13 @@ extern "C" int fastembedr_massive_tsne_cuda_ids_prepare(
 extern "C" int fastembedr_massive_tsne_cuda_ids_upload(
     void* raw, int first, int rows, const void* ids) {
   auto& ctx = *static_cast<MassiveTsneCudaContext*>(raw);
-  if (first < 0 || rows < 1 ||
-      std::uint64_t(first) + rows > ctx.compact_rows || !ids) {
+  if (first < ctx.compact_first || rows < 1 || !ids ||
+      std::uint64_t(first - ctx.compact_first) + rows > ctx.compact_rows) {
     set_embedding_error("CUDA compact t-SNE upload exceeds cached rows");
     return 1;
   }
   return check_cuda(cudaMemcpyAsync(ctx.graph_cache +
-    std::size_t(first) * kTsneCompactDegree, ids,
+    std::size_t(first - ctx.compact_first) * kTsneCompactDegree, ids,
     std::size_t(rows) * kTsneCompactDegree * sizeof(std::uint32_t),
     cudaMemcpyHostToDevice, ctx.stream), "CUDA compact t-SNE cache upload") ||
     check_cuda(cudaStreamSynchronize(ctx.stream), "CUDA compact cache ready");
@@ -9912,9 +9923,12 @@ extern "C" int fastembedr_massive_tsne_cuda_ids_host_slot(
 extern "C" int fastembedr_massive_tsne_cuda_ids_attract(
     void* raw, int first, int rows, const void* ids, float exaggeration) {
   auto& ctx = *static_cast<MassiveTsneCudaContext*>(raw);
-  if (first < 0 || first >= ctx.n || rows < 1 || rows > ctx.n - first ||
-      (!ids && std::uint64_t(first) + rows > ctx.compact_rows) ||
-      (ids && (std::uint64_t(first) < ctx.compact_rows ||
+  // Only storage offsets are local. The kernel uses global coordinates.
+  const auto cached_end = ctx.compact_first + ctx.compact_rows;
+  if (first < ctx.compact_first || first >= ctx.compact_end || rows < 1 ||
+      rows > ctx.compact_end - first ||
+      (!ids && std::uint64_t(first) + rows > cached_end) ||
+      (ids && (std::uint64_t(first) < cached_end ||
         rows > ctx.capacity / kTsneCompactDegree || !ctx.compact_transfer))) {
     set_embedding_error("invalid CUDA compact t-SNE row batch");
     return 1;
@@ -9936,7 +9950,8 @@ extern "C" int fastembedr_massive_tsne_cuda_ids_attract(
         check_cuda(cudaStreamWaitEvent(ctx.stream, slot->ready, 0),
           "CUDA compact t-SNE wait for IDs")) return 1;
   } else {
-    targets = ctx.graph_cache + std::size_t(first) * kTsneCompactDegree;
+    targets = ctx.graph_cache +
+      std::size_t(first - ctx.compact_first) * kTsneCompactDegree;
   }
   const float mass = static_cast<float>(exaggeration /
     (2.0 * ctx.n * kTsneCompactDegree));
@@ -9962,7 +9977,8 @@ extern "C" int fastembedr_massive_tsne_cuda_upload(
     void* raw, int field, int first, int rows, const float* values) {
   auto* ctx = static_cast<MassiveTsneCudaContext*>(raw);
   if (ctx == nullptr || values == nullptr || field < 0 || field > 2 ||
-      first < 0 || rows < 1 || rows > ctx->n - first) {
+      first < 0 || rows < 1 ||
+      rows > (field == 0 ? ctx->n : ctx->state_rows) - first) {
     set_embedding_error("invalid massive CUDA t-SNE upload");
     return 1;
   }
@@ -10384,7 +10400,8 @@ extern "C" int fastembedr_massive_tsne_cuda_download(
     void* raw, int field, int first, int rows, float* values) {
   auto* ctx = static_cast<MassiveTsneCudaContext*>(raw);
   if (ctx == nullptr || values == nullptr || field < 0 || field > 2 ||
-      first < 0 || rows < 1 || rows > ctx->n - first) {
+      first < 0 || rows < 1 ||
+      rows > (field == 0 ? ctx->n : ctx->state_rows) - first) {
     set_embedding_error("invalid massive CUDA t-SNE download");
     return 1;
   }
@@ -10487,6 +10504,8 @@ enum class TsneLayout { canonical, initial, gathered, restoring, restored };
 
 struct MassiveTsneMultiCudaContext {
   TsneLayout layout = TsneLayout::canonical;
+  bool file_backed = false;
+  int uploaded_rows = 0;
   unsigned wire_limit = 0;
   int delta_steps = 0, raw_steps = 0;
   std::uint64_t sent_bytes = 0;
@@ -10590,12 +10609,30 @@ extern "C" void fastembedr_massive_tsne_multigpu_destroy(void* raw) {
   delete ctx;
 }
 
+extern "C" void* fastembedr_massive_tsne_multigpu_ids_owner(
+    void* raw, int rank) {
+  auto* ctx = static_cast<MassiveTsneMultiCudaContext*>(raw);
+  if (!ctx || rank < 0 || std::size_t(rank) >= ctx->workers.size() ||
+      !ctx->workers[rank]->compact_end) {
+    set_embedding_error("invalid multi-GPU compact t-SNE owner");
+    return nullptr;
+  }
+  if (check_cuda(cudaSetDevice(ctx->devices[rank]),
+        "cudaSetDevice(t-SNE ID owner)")) return nullptr;
+  return ctx->workers[rank];
+}
+
 extern "C" void* fastembedr_massive_tsne_multigpu_create(
     int n, int dimensions, int edge_capacity,
-    const int* devices, int device_count, TsneTeamSetup* setup) {
+    const int* devices, int device_count, TsneTeamSetup* setup,
+    int compact_cache_rows, std::uint64_t* direct_grid_bytes,
+    bool file_backed) {
   embedding_last_error.clear();
+  if (direct_grid_bytes) *direct_grid_bytes = 0;
   if (n < 2 || (dimensions != 2 && dimensions != 3) ||
-      edge_capacity < 1 ||
+      edge_capacity < 1 || compact_cache_rows < -1 ||
+      (compact_cache_rows >= 0 && dimensions != 2) ||
+      (setup && (file_backed || compact_cache_rows >= 0)) ||
       devices == nullptr || device_count < 2 || device_count > n) {
     set_embedding_error("invalid multi-GPU t-SNE request");
     return nullptr;
@@ -10626,6 +10663,7 @@ extern "C" void* fastembedr_massive_tsne_multigpu_create(
     return nullptr;
   }
   auto* ctx = new MassiveTsneMultiCudaContext();
+  ctx->file_backed = file_backed || compact_cache_rows >= 0;
   ctx->n = n;
   ctx->dimensions = dimensions;
   ctx->block_rows = block;
@@ -10647,10 +10685,25 @@ extern "C" void* fastembedr_massive_tsne_multigpu_create(
       return nullptr;
     }
     ctx->workers[rank] = massive_tsne_cuda_create_impl(
-      padded, dimensions, edge_capacity, rank == 0, true, n);
+      padded, dimensions, edge_capacity, rank == 0, true, n,
+      ctx->file_backed ? block : n);
     if (!ctx->workers[rank]) {
       fastembedr_massive_tsne_multigpu_destroy(ctx);
       return nullptr;
+    }
+    if (compact_cache_rows >= 0) {
+      auto* worker = ctx->workers[rank];
+      worker->compact_first = rank * block;
+      const int rows = std::min(block, n - worker->compact_first);
+      worker->compact_end = worker->compact_first + rows;
+      ctx->knn_shards[rank].first = worker->compact_first;
+      ctx->knn_shards[rank].rows = rows;
+      if (fastembedr_massive_tsne_cuda_ids_prepare(
+            worker, std::min(rows, compact_cache_rows))) {
+        fastembedr_massive_tsne_multigpu_destroy(ctx);
+        return nullptr;
+      }
+      continue;
     }
     const auto batch_bytes = static_cast<std::size_t>(
       edge_capacity) * 3u * sizeof(float);
@@ -10673,6 +10726,19 @@ extern "C" void* fastembedr_massive_tsne_multigpu_create(
       }
     }
   }
+  if (compact_cache_rows >= 0) {
+    const auto payload = tsne_grid_payload(device_count, block,
+      ctx->workers[0]->grid_size, true);
+    if (payload && tsne_deposit_workspace(*ctx)) {
+      if (tsne_prepare_owner_grid(*ctx, payload) ||
+          check_cuda(cudaEventCreate(&ctx->grid_ready),
+            "t-SNE grid ready event")) {
+        fastembedr_massive_tsne_multigpu_destroy(ctx);
+        return nullptr;
+      }
+      if (direct_grid_bytes) *direct_grid_bytes = ctx->grid_bytes;
+    }
+  }
   const auto status = setup ?
     setup->take(ctx->devices, ctx->comms) :
     ncclCommInitAll(ctx->comms.data(), device_count, devices);
@@ -10688,6 +10754,40 @@ namespace tsne_team {
 static int prepare_upload(MassiveTsneMultiCudaContext&);
 }
 
+// Preserve global checkpoint order. Split file-backed velocities and gains
+// at owner boundaries, even when a host transfer spans several owners.
+template <typename Value, typename Transfer>
+int tsne_multigpu_transfer(void* raw, int field, int first, int rows,
+    Value* values, bool broadcast, Transfer transfer) {
+  auto* ctx = static_cast<MassiveTsneMultiCudaContext*>(raw);
+  if (!ctx || !values || field < 0 || field > 2 || first < 0 ||
+      rows < 1 || rows > ctx->n - first) {
+    set_embedding_error("invalid multi-GPU t-SNE transfer");
+    return 1;
+  }
+  const int block = ctx->block_rows;
+  const bool shard = field && ctx->file_backed;
+  const int begin = shard ? first / block : 0;
+  const int end = shard ? (first + rows - 1) / block + 1 :
+    (broadcast ? static_cast<int>(ctx->devices.size()) : 1);
+  int status = 0;
+  for (int rank = begin; rank < end; ++rank) {
+    const int origin = shard ? rank * block : 0;
+    const int skip = std::max(0, origin - first);
+    const int local = first + skip - origin;
+    const int take = shard ? std::min(rows - skip, block - local) : rows;
+    if (check_cuda(cudaSetDevice(ctx->devices[rank]),
+          "cudaSetDevice(t-SNE transfer)") ||
+        transfer(ctx->workers[rank], field, local, take,
+          values + static_cast<std::size_t>(skip) * ctx->dimensions)) {
+      status = 1;
+      break;
+    }
+  }
+  return check_cuda(cudaSetDevice(ctx->previous_device),
+    "cudaSetDevice(t-SNE restore)") || status;
+}
+
 extern "C" int fastembedr_massive_tsne_multigpu_upload(
     void* raw, int field, int first, int rows, const float* values) {
   auto* ctx = static_cast<MassiveTsneMultiCudaContext*>(raw);
@@ -10698,26 +10798,26 @@ extern "C" int fastembedr_massive_tsne_multigpu_upload(
   if (field == 0) {
     ctx->bins_pending = false;
     if (tsne_team::prepare_upload(*ctx)) return 1;
-    // Only resident 2D fits own ready KNN shards. The entire canonical
-    // layout is available now, before any row permutation or FFT work.
-    if (first == 0 && rows == ctx->n && ctx->dimensions == 2 &&
-        ctx->knn_shards.front().ready) {
+    // File inputs arrive in row order, including checkpoint restores.
+    // Upload once to the root and publish the live rows in one collective.
+    if (ctx->file_backed && first != ctx->uploaded_rows) {
+      set_embedding_error("out-of-order file-backed t-SNE layout");
+      return 1;
+    }
+    if (ctx->file_backed || (first == 0 && rows == ctx->n &&
+          ctx->dimensions == 2 && ctx->knn_shards.front().ready)) {
       if (check_cuda(cudaSetDevice(ctx->devices.front()), "t-SNE root") ||
           fastembedr_massive_tsne_cuda_upload(ctx->workers.front(),
-            field, first, rows, values) ||
-          tsne_initial_broadcast(*ctx, 2ull * rows)) return 1;
+            field, first, rows, values)) return 1;
+      ctx->uploaded_rows = first + rows;
+      if (ctx->uploaded_rows == ctx->n && tsne_initial_broadcast(*ctx,
+            std::size_t(ctx->n) * ctx->dimensions)) return 1;
       return check_cuda(cudaSetDevice(ctx->previous_device),
         "restore t-SNE device");
     }
   }
-  for (std::size_t rank = 0; rank < ctx->devices.size(); ++rank) {
-    if (check_cuda(cudaSetDevice(ctx->devices[rank]),
-          "cudaSetDevice(t-SNE upload)") ||
-        fastembedr_massive_tsne_cuda_upload(ctx->workers[rank],
-          field, first, rows, values)) return 1;
-  }
-  return check_cuda(cudaSetDevice(ctx->previous_device),
-    "cudaSetDevice(t-SNE restore)");
+  return tsne_multigpu_transfer(raw, field, first, rows, values, true,
+    fastembedr_massive_tsne_cuda_upload);
 }
 
 extern "C" int fastembedr_massive_tsne_multigpu_knn_upload(
@@ -10942,7 +11042,7 @@ extern "C" int fastembedr_massive_tsne_multigpu_knn_attract(
 
 extern "C" int fastembedr_massive_tsne_multigpu_begin(void* raw) {
   auto* ctx = static_cast<MassiveTsneMultiCudaContext*>(raw);
-  if (ctx == nullptr) {
+  if (!ctx || (ctx->file_backed && ctx->uploaded_rows != ctx->n)) {
     set_embedding_error("invalid multi-GPU t-SNE context");
     return 1;
   }
@@ -10960,16 +11060,16 @@ extern "C" int fastembedr_massive_tsne_multigpu_begin(void* raw) {
     if (tsne_cuda_begin<true, true>(ctx->workers[0], reduced,
           {root.grouped, root.order, root.rows})) return 1;
     ++ctx->mapped_steps;
-  } else if (root.ready ?
+  } else if ((root.ready || reduced) ?
       tsne_cuda_begin<true>(ctx->workers[0], reduced) :
       tsne_cuda_begin<false>(ctx->workers[0], nullptr)) return 1;
   const auto padded = ctx->devices.size() * ctx->block_rows;
   const bool overlap = ctx->workers[0]->grid_stream.get() != nullptr;
   if (ctx->grid_bytes) {
-    // The owner kernel overwrites each live gradient. Unowned rows
-    // contain the FFT grid and must never be cleared in this mode.
     if (tsne_pack_owner_grid(*ctx)) return 1;
-    return check_cuda(cudaSetDevice(ctx->previous_device),
+    // Only the resident gather overwrites full owner rows. Direct IDs
+    // still need zeroed global gradients after the integer reduction.
+    if (root.ready) return check_cuda(cudaSetDevice(ctx->previous_device),
       "cudaSetDevice(t-SNE restore)");
   }
   if (!overlap && static_cast<std::size_t>(ctx->n) != padded &&
@@ -11032,7 +11132,8 @@ extern "C" int fastembedr_massive_tsne_multigpu_cache_begin(
     std::size_t free = 0, total = 0;
     if (check_cuda(cudaMemGetInfo(&free, &total),
           "cudaMemGetInfo(t-SNE graph cache admission)")) return -1;
-    if (free <= reserve || bytes > (free - reserve) / 2u) {
+    if (free <= reserve ||
+        bytes > (free - reserve) / (ctx->file_backed ? 1u : 2u)) {
       return check_cuda(cudaSetDevice(ctx->previous_device),
         "cudaSetDevice(t-SNE graph cache restore)") ? -1 : 0;
     }
@@ -11084,6 +11185,10 @@ extern "C" int fastembedr_massive_tsne_multigpu_cache_replay(
   if (check_cuda(cudaSetDevice(ctx->devices[rank]),
         "cudaSetDevice(t-SNE graph cache replay)")) return 1;
   const auto* base = static_cast<const char*>(ctx->cached_edges[rank]);
+  if (ctx->cached_used[rank] != ctx->cached_capacity[rank]) {
+    set_embedding_error("incomplete t-SNE graph cache");
+    return 1;
+  }
   for (const auto& batch : ctx->cached_batches[rank]) {
     if (massive_tsne_multigpu_launch(ctx, rank,
           base + batch.offset, batch.edges, exaggeration)) return 1;
@@ -11131,13 +11236,16 @@ extern "C" int fastembedr_massive_tsne_multigpu_attract(
   std::memcpy(host + 2 * bytes, weights, bytes);
   const auto payload_bytes = 3u * bytes;
   const auto offset = ctx->cached_used[rank];
-  if (ctx->cache_enabled &&
+  // A file-backed owner may retain just a prefix of complete rows.
+  const bool retain = ctx->cache_enabled &&
+    (!ctx->file_backed || offset != ctx->cached_capacity[rank]);
+  if (retain &&
       (offset > ctx->cached_capacity[rank] ||
        payload_bytes > ctx->cached_capacity[rank] - offset)) {
-    set_embedding_error("resident t-SNE graph cache capacity exceeded");
+    set_embedding_error("t-SNE graph cache capacity exceeded");
     return 1;
   }
-  auto* device = ctx->cache_enabled ?
+  auto* device = retain ?
     static_cast<char*>(ctx->cached_edges[rank]) + offset :
     static_cast<char*>(batch.device);
   if (check_cuda(cudaMemcpyAsync(device, batch.host,
@@ -11147,7 +11255,7 @@ extern "C" int fastembedr_massive_tsne_multigpu_attract(
         edges, exaggeration) ||
       check_cuda(cudaEventRecord(batch.done, worker->stream),
         "cudaEventRecord(t-SNE batch)")) return 1;
-  if (ctx->cache_enabled) {
+  if (retain) {
     ctx->cached_batches[rank].push_back({offset, edges});
     ctx->cached_used[rank] += payload_bytes;
   }
@@ -11169,7 +11277,7 @@ extern "C" int fastembedr_massive_tsne_multigpu_finish(
   }
   const auto count = static_cast<std::size_t>(ctx->block_rows) *
     ctx->dimensions;
-  if (ctx->grid_bytes) {
+  if (ctx->grid_bytes && !ctx->workers[0]->compact_end) {
     if (tsne_join_reduction(*ctx)) return 1;
     if (ctx->slices_done) {
       // Reuse the communicator on the FFT stream only after all returns.
@@ -11186,12 +11294,14 @@ extern "C" int fastembedr_massive_tsne_multigpu_finish(
     if (tsne_share_owner_grid(*ctx)) return 1;
   } else {
     // Add each row's repulsion exactly once, after this rank's attraction.
-    if (ctx->workers[0]->grid_stream.get() && tsne_grid_join(*ctx)) return 1;
+    if (!ctx->grid_bytes && ctx->workers[0]->grid_stream.get() &&
+        tsne_grid_join(*ctx)) return 1;
     if (tsne_nccl_group(*ctx, "reduce t-SNE gradient", [&](int rank) {
       auto* w = ctx->workers[rank];
       return ncclReduceScatter(w->gradient, w->gradient + rank * count,
         count, ncclFloat32, ncclSum, ctx->comms[rank], w->stream);
     })) return 1;
+    if (ctx->grid_bytes && tsne_share_owner_grid(*ctx)) return 1;
   }
   for (int rank = 0; rank < static_cast<int>(ctx->devices.size());
        ++rank) {
@@ -11203,10 +11313,11 @@ extern "C" int fastembedr_massive_tsne_multigpu_finish(
     const int blocks = (rows - 1) / 256 + 1;
     const auto offset = rank * count;
     if (ctx->dimensions == 3) {
+      const auto state = ctx->file_backed ? 0 : offset;
       cuda_tsne_update_3d<<<blocks, 256, 0,
         worker->stream>>>(worker->current + offset,
-        worker->gradient + offset, worker->gains + offset,
-        worker->update + offset, rows, learning_rate,
+        worker->gradient + offset, worker->gains + state,
+        worker->update + state, rows, learning_rate,
         momentum, min_gain, max_step_norm);
       if (check_cuda(cudaGetLastError(),
             "cuda_tsne_update_3d(t-SNE owner)")) return 1;
@@ -11355,36 +11466,6 @@ extern "C" int fastembedr_massive_tsne_multigpu_attraction_seconds(
   return 0;
 }
 
-extern "C" int fastembedr_massive_tsne_multigpu_gather_state(
-    void* raw) {
-  auto* ctx = static_cast<MassiveTsneMultiCudaContext*>(raw);
-  if (ctx == nullptr) {
-    set_embedding_error("invalid multi-GPU t-SNE checkpoint");
-    return 1;
-  }
-  if (tsne_team::restore_root(*ctx, true)) return 1;
-  const auto count = static_cast<std::size_t>(ctx->block_rows) *
-    ctx->dimensions;
-  for (int field = 1; field <= 2; ++field) {
-    if (tsne_nccl_group(*ctx, "gather t-SNE state", [&](int rank) {
-      auto* w = ctx->workers[rank];
-      float* values = field == 1 ? w->update : w->gains;
-      return ncclAllGather(values + rank * count, values, count,
-        ncclFloat32, ctx->comms[rank], w->stream);
-    })) return 1;
-  }
-  for (int rank = 0; rank < static_cast<int>(ctx->devices.size());
-       ++rank) {
-    if (check_cuda(cudaSetDevice(ctx->devices[rank]),
-          "cudaSetDevice(t-SNE state barrier)") ||
-        check_cuda(cudaStreamSynchronize(ctx->workers[rank]->stream),
-          "cudaStreamSynchronize(t-SNE state)")) return 1;
-  }
-  ctx->collectives_pending = false;
-  return check_cuda(cudaSetDevice(ctx->previous_device),
-    "cudaSetDevice(t-SNE restore)");
-}
-
 extern "C" int fastembedr_massive_tsne_multigpu_download(
     void* raw, int field, int first, int rows, float* values) {
   auto* ctx = static_cast<MassiveTsneMultiCudaContext*>(raw);
@@ -11393,12 +11474,8 @@ extern "C" int fastembedr_massive_tsne_multigpu_download(
     return 1;
   }
   if (tsne_team::restore_root(*ctx, true)) return 1;
-  if (check_cuda(cudaSetDevice(ctx->devices[0]),
-        "cudaSetDevice(t-SNE download)") ||
-      fastembedr_massive_tsne_cuda_download(ctx->workers[0],
-        field, first, rows, values)) return 1;
-  return check_cuda(cudaSetDevice(ctx->previous_device),
-    "cudaSetDevice(t-SNE restore)");
+  return tsne_multigpu_transfer(raw, field, first, rows, values, false,
+    fastembedr_massive_tsne_cuda_download);
 }
 #endif
 

@@ -17,10 +17,12 @@ struct MetalTsne2dFileWorkspace {
   id<MTLBuffer> mass_lo = nil, mass_hi = nil;
   id<MTLBuffer> x_lo = nil, x_hi = nil;
   id<MTLBuffer> y_lo = nil, y_hi = nil;
-  id<MTLComputePipelineState> clear_fixed = nil;
-  id<MTLComputePipelineState> scatter_fixed = nil;
-  id<MTLComputePipelineState> convert_fixed = nil;
-  id<MTLComputePipelineState> load_fixed = nil;
+  struct ReleasePipeline {
+    using pointer = id<MTLComputePipelineState>;
+    void operator()(pointer value) const { [value release]; }
+  };
+  using Pipeline = std::unique_ptr<void, ReleasePipeline>;
+  Pipeline clear_fixed, scatter_fixed, convert_fixed, load_fixed;
   id<MTLBuffer> mass_fft = nil, mass_x_fft = nil, mass_y_fft = nil;
   id<MTLBuffer> kernel_q = nil, kernel_q2 = nil;
   id<MTLBuffer> q_grid = nil, q2_grid = nil;
@@ -76,17 +78,10 @@ struct MetalTsne2dFileWorkspace {
     q_blocks = owned.make(static_cast<std::size_t>(sum_blocks) *
                           sizeof(float));
     inv_sum_q = owned.make(sizeof(float));
-    clear_fixed = make_pipeline(state, "opentsne_fft_clear_fixed");
-    scatter_fixed = make_pipeline(state, "opentsne_fft_scatter_fixed");
-    convert_fixed = make_pipeline(state, "opentsne_fft_convert_fixed");
-    load_fixed = make_pipeline(state, "opentsne_fft_load_fixed");
-  }
-
-  ~MetalTsne2dFileWorkspace() {
-    [load_fixed release];
-    [convert_fixed release];
-    [scatter_fixed release];
-    [clear_fixed release];
+    clear_fixed.reset(make_pipeline(state, "opentsne_fft_clear_fixed"));
+    scatter_fixed.reset(make_pipeline(state, "opentsne_fft_scatter_fixed"));
+    convert_fixed.reset(make_pipeline(state, "opentsne_fft_convert_fixed"));
+    load_fixed.reset(make_pipeline(state, "opentsne_fft_load_fixed"));
   }
 
   void encode_prepare(id<MTLCommandBuffer> command) {
@@ -102,16 +97,16 @@ struct MetalTsne2dFileWorkspace {
       state.opentsne_fft_finalize_layout_stats_pipeline, 1u,
       {stats, grid_params, center},
       {scalar(stats_blocks), scalar(n), scalar(grid), scalar(fft)});
-    metal_tsne_3d_encode(command, clear_fixed, grid_cells,
+    metal_tsne_3d_encode(command, clear_fixed.get(), grid_cells,
       {mass_lo, mass_hi, x_lo, x_hi, y_lo, y_hi, grid_params});
-    metal_tsne_3d_encode(command, scatter_fixed, n,
+    metal_tsne_3d_encode(command, scatter_fixed.get(), n,
       {current, mass_lo, mass_hi, x_lo, x_hi, y_lo, y_hi,
        grid_params});
-    metal_tsne_3d_encode(command, convert_fixed, grid_cells,
+    metal_tsne_3d_encode(command, convert_fixed.get(), grid_cells,
       {mass_lo, mass_hi, x_lo, x_hi, y_lo, y_hi,
        mass, mass_x, mass_y, grid_params});
     id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-    [encoder setComputePipelineState:load_fixed];
+    [encoder setComputePipelineState:load_fixed.get()];
     NSUInteger slot = 0u;
     for (id<MTLBuffer> buffer : {mass, mass_x, mass_y, mass_fft,
          mass_x_fft, mass_y_fft, kernel_q, kernel_q2, grid_params}) {
@@ -119,7 +114,7 @@ struct MetalTsne2dFileWorkspace {
     }
     [encoder dispatchThreads:MTLSizeMake(fft, fft, 1u)
        threadsPerThreadgroup:metal_threadgroup_2d(
-         load_fixed)];
+         load_fixed.get())];
     [encoder endEncoding];
   }
 

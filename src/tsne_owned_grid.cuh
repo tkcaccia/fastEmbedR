@@ -1,19 +1,17 @@
 // SPDX-License-Identifier: MIT
-// With complete incoming rows, each owner has its entire attraction.
-// Preserve the global FFT, including the global normalizer. Only the real
-// values in the active square are needed to interpolate its three fields.
-static std::size_t tsne_grid_payload(int ranks, int block, int grid) {
-  if (ranks != 2 && ranks != 4 && ranks != 8) return 0;
-  if (block <= 0 || grid < 2 || grid > 1024) return 0;
-  const auto bytes = 4 * sizeof(double) +
-    3 * std::size_t(grid) * grid * sizeof(float);
-  // One side of every owner has at least floor(ranks / 2) free blocks.
-  const auto room = std::size_t(ranks / 2) * block * sizeof(float2);
-  return bytes <= room ? bytes : 0;
-}
-
+// Each rank deposits only its own coordinates. One FFT covers the entire
+// layout. Each owner interpolates three shared fields after its attraction
+// is complete, either locally or by reducing the directed contributions.
 static float* tsne_grid_buffer(MassiveTsneMultiCudaContext& ctx, int rank) {
-  // Store the grid at the opposite end from the owned gradient block.
+  auto& root = *ctx.workers[0];
+  // Direct IDs accumulate attraction into the entire gradient. The root
+  // uses the q plane instead. It is free until the FFT multiplication,
+  // then free again after normalization. Each payload fits in one plane.
+  if (!rank && root.compact_end)
+    return reinterpret_cast<float*>(root.slab + 5ull * root.fft_size *
+      root.fft_size);
+  // Peers finish reducing bins before attraction clears the gradient.
+  // After reduce-scatter only the owned gradient rows are still live.
   const auto padded = ctx.devices.size() * ctx.block_rows;
   const auto bins = 3ull * ctx.workers[0]->grid_size *
     ctx.workers[0]->grid_size * sizeof(TsneBin);
@@ -199,7 +197,15 @@ static int tsne_pack_owner_grid(MassiveTsneMultiCudaContext& ctx) {
 
 static int tsne_share_owner_grid(MassiveTsneMultiCudaContext& ctx) {
   auto& root = *ctx.workers[0];
-  const auto grid = root.grid_stream.get();
+  // For direct IDs, use the same stream as gradient reduce-scatter
+  // on every rank. The root additionally waits for the packed fields.
+  const auto grid = root.compact_end ? root.stream : root.grid_stream.get();
+  if (root.compact_end &&
+      (check_cuda(cudaSetDevice(ctx.devices[0]), "t-SNE grid owner") ||
+       check_cuda(cudaStreamWaitEvent(grid, ctx.grid_packed, 0),
+         "join t-SNE grid") ||
+       check_cuda(cudaEventRecord(ctx.grid_ready, grid),
+         "start t-SNE grid broadcast"))) return 1;
   if (tsne_nccl_group(ctx, "share t-SNE grid", [&](int r) {
     float* buffer = tsne_grid_buffer(ctx, r);
     return ncclBroadcast(buffer, buffer, ctx.grid_bytes, ncclUint8, 0,
@@ -207,8 +213,9 @@ static int tsne_share_owner_grid(MassiveTsneMultiCudaContext& ctx) {
   })) return 1;
   if (check_cuda(cudaSetDevice(ctx.devices[0]), "grid root") ||
       check_cuda(cudaEventRecord(ctx.grid_sent, grid), "grid sent") ||
-      check_cuda(cudaStreamWaitEvent(root.stream, ctx.grid_sent, 0),
-        "wait for grid broadcast")) return 1;
+      (!root.compact_end &&
+       check_cuda(cudaStreamWaitEvent(root.stream, ctx.grid_sent, 0),
+         "wait for grid broadcast"))) return 1;
   return 0;
 }
 
@@ -218,11 +225,12 @@ static int tsne_update_owner_2d(MassiveTsneMultiCudaContext& ctx, int rank,
     std::size_t offset, int rows, int blocks, float rate, float momentum,
     float min_gain, float max_step) {
   auto& w = *ctx.workers[rank];
+  const auto state = ctx.file_backed ? 0 : offset;
   constexpr auto scratch = 2u * 256u * sizeof(double);
   if (!ctx.grid_bytes) {
     opentsne_update_reduce_kernel<<<blocks, 256, scratch, w.stream>>>(
-      w.current + offset, w.gradient + offset, w.gains + offset,
-      w.update + offset, w.partial, rows, rate, momentum, min_gain, max_step);
+      w.current + offset, w.gradient + offset, w.gains + state,
+      w.update + state, w.partial, rows, rate, momentum, min_gain, max_step);
     return check_cuda(cudaGetLastError(), "update t-SNE owner");
   }
   const auto& root = *ctx.workers[0];
@@ -233,8 +241,8 @@ static int tsne_update_owner_2d(MassiveTsneMultiCudaContext& ctx, int rank,
         "start t-SNE owner update")) return 1;
   // The packed stride is g, but the FFT scaling still uses (2g)^2.
   opentsne_update_reduce_kernel<true><<<blocks, 256, scratch, w.stream>>>(
-    w.current + offset, w.gradient + offset, w.gains + offset,
-    w.update + offset, w.partial, rows, rate, momentum, min_gain, max_step,
+    w.current + offset, w.gradient + offset, w.gains + state,
+    w.update + state, w.partial, rows, rate, momentum, min_gain, max_step,
     stats, root.grid_size, 1.0f / float(f * f), ctx.n);
   return check_cuda(cudaGetLastError(), "interpolate and update t-SNE") ||
     check_cuda(cudaEventRecord(w.interpolate_end, w.stream),
@@ -255,7 +263,7 @@ static int tsne_time_owner_grid(MassiveTsneMultiCudaContext& ctx,
   if (!rank) {
     if (ctx.deposited && add(ctx.deposit_seconds, w.repulsion_start,
           ctx.deposited)) return 1;
-    auto start = ctx.grid_packed;
+    auto start = w.compact_end ? ctx.grid_ready : ctx.grid_packed;
     if (ctx.slices_done) {
       if (add(ctx.slice_seconds, s.end, ctx.slices_done) ||
           add(ctx.grid_wait_seconds, start, ctx.grid_ready)) return 1;
@@ -271,5 +279,5 @@ static int tsne_time_owner_grid(MassiveTsneMultiCudaContext& ctx,
   return add(s.interpolation_seconds,
              w.interpolate_start, w.interpolate_end) ||
     add(s.gathered_seconds, start, s.gathered) ||
-    add(s.joined_seconds, s.end, w.interpolate_start);
+    (s.end && add(s.joined_seconds, s.end, w.interpolate_start));
 }

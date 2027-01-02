@@ -1845,7 +1845,7 @@ List knn_tsne_opentsne_cuda_multigpu_cpp(
     setup = static_cast<TsneTeamSetup*>(R_ExternalPtrAddr(cuda_team));
   }
   void* raw = fastembedr_massive_tsne_multigpu_create(
-    n, n_components, capacity, devices.begin(), devices.size(), setup);
+    n, n_components, capacity, devices.begin(), devices.size(), setup, -1);
   if (raw == nullptr) resident_tsne_cuda_check(1);
   std::unique_ptr<void, decltype(&fastembedr_massive_tsne_multigpu_destroy)>
     context(raw, fastembedr_massive_tsne_multigpu_destroy);
@@ -2052,11 +2052,8 @@ List knn_tsne_opentsne_cuda_multigpu_cpp(
   };
   const int grid = n_components == 2 ?
     fastembedr_cuda_opentsne_fft_grid_size(n) : (n < 5000 ? 16 : 64);
-  auto interpolation_rows = tsne_repulsion_rows(n, devices.size());
-  if (grid_bytes) {
-    for (int r = 0; r < devices.size(); ++r)
-      interpolation_rows[r] = std::min(block_rows, n - r * block_rows);
-  }
+  const auto interpolation_rows = tsne_repulsion_rows(
+    n, devices.size(), grid_bytes != 0);
   List result = List::create(
     Rcpp::Named("Y") = output,
     Rcpp::Named("optimizer") = "cuda_resident_coordinated_nccl",

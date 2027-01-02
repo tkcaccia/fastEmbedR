@@ -1083,9 +1083,15 @@ tsne_input_storage <- function(data, landmarks, massive, automatic,
 #'   omitted, a prepared file-backed graph selects full-graph mode; a
 #'   file-backed matrix selects a full fit unless landmarks are supplied.
 #'   A saved KNN graph with 30 neighbors per row can also be supplied directly
-#'   with `perplexity = 30` and file-backed `Y_init` for a fresh 2D fit on
-#'   one CUDA or Metal device. In that case, the optimizer uses only the
-#'   neighbor IDs because the conditional weights are uniform.
+#'   with `perplexity = 30` and file-backed `Y_init` for a 2D fit on
+#'   CUDA or Metal. The optimizer uses the neighbor IDs directly because
+#'   the conditional weights are uniform. With multiple CUDA devices and
+#'   NCCL, each device owns a range of rows, caches as many of their IDs
+#'   as its budget permits and streams the rest. Coordinates and gradients
+#'   must fit on every device. Each device stores velocity and gain values
+#'   only for its own rows. The number of parallel graph readers is
+#'   bounded by `n.cores`. This route requires 32-bit IDs and at most
+#'   2,147,483,647 rows. Compact Metal fits require a fresh start.
 #'   With more than 2,147,483,647 rows, the experimental Linux CUDA route
 #'   needs the packed t-SNE build, one GPU, at least three CPU workers, and
 #'   explicit RAM and VRAM limits. A saved-KNN fit retains its validated

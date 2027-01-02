@@ -2427,7 +2427,14 @@ test_that("two GPUs coordinate one odd-row t-SNE fit and resume", {
         "native_cuda_fft_graph_coordinated_nccl")
     expect_identical(two$gpu_devices, c(0L, 1L))
     expect_identical(two$resources$graph_feeder,
-        "concurrent_owner")
+        "cached_weighted_owners")
+    stats <- two$resources
+    expect_equal(sum(stats$weighted_cache_bytes_per_device),
+        12 * graph$n_edges)
+    expect_equal(stats$graph_upload_payload_bytes, 12 * graph$n_edges)
+    expect_equal(stats$layout_host_upload_bytes, 8 * n)
+    expect_equal(stats$optimizer_state_bytes_per_device, 16 * ceiling(n / 2))
+    expect_equal(stats$pinned_batch_bytes, 48 * stats$edge_batch_capacity)
     expect_gt(two$resources$edge_batch_capacity, 0L)
     expect_true(all(two$resources$per_device_attraction_edges > 0))
     expect_gt(two$resources$owner_wall_seconds, 0)

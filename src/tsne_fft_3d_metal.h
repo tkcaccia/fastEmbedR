@@ -12,6 +12,9 @@ const char* metal_tsne_3d_kernel_source() {
   return R"METAL(
 #include <metal_stdlib>
 using namespace metal;
+)METAL"
+FASTEMBEDR_TSNE_FIXED_FLOAT(FASTEMBEDR_METAL_LITERAL)
+R"METAL(
 
 struct Grid3d {
   uint n;
@@ -239,12 +242,9 @@ kernel void convert_mass_3d(
   uint pos [[thread_position_in_grid]]
 ) {
   if (pos >= side * side * side) return;
-  ulong bits = (ulong(atomic_load_explicit(
-    &mass_high[pos], memory_order_relaxed)) << 32u) |
-    ulong(atomic_load_explicit(
-      &mass_low[pos], memory_order_relaxed));
-  mass[pos] = float(as_type<long>(bits)) *
-    (1.0f / 16777216.0f);
+  const uint hi = atomic_load_explicit(&mass_high[pos], memory_order_relaxed);
+  const uint lo = atomic_load_explicit(&mass_low[pos], memory_order_relaxed);
+  mass[pos] = tsne_fixed_float(hi, lo) * (1.0f / 16777216.0f);
 }
 
 kernel void gather_fft_3d(
@@ -562,10 +562,10 @@ struct MetalTsne3dPipelines {
   }
 };
 
-MetalTsne3dPipelines& metal_tsne_3d_pipelines(
+std::unique_ptr<MetalTsne3dPipelines> build_metal_tsne_3d_pipelines(
     MetalEmbeddingState& state) {
-  static MetalTsne3dPipelines kernels;
-  if (kernels.center != nil) return kernels;
+  auto owner = std::make_unique<MetalTsne3dPipelines>();
+  auto& kernels = *owner;
   NSError* error = nil;
   NSString* source = [NSString stringWithUTF8String:
     metal_tsne_3d_kernel_source()];
@@ -606,7 +606,14 @@ MetalTsne3dPipelines& metal_tsne_3d_pipelines(
   kernels.attract = load("attract_tsne_3d");
   kernels.update = load("update_tsne_3d");
   kernels.center = load("center_tsne_3d");
-  return kernels;
+  return owner;
+}
+
+MetalTsne3dPipelines& metal_tsne_3d_pipelines(
+    MetalEmbeddingState& state) {
+  // Publish the cache only after every stage has compiled.
+  static const auto kernels = build_metal_tsne_3d_pipelines(state);
+  return *kernels;
 }
 
 struct MetalTsne3dBuffers {

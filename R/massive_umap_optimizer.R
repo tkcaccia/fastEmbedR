@@ -713,7 +713,7 @@ massive_umap_optimize_plan <- function(graph, init, output,
             controls$chunk_rows, layout$limit, init$ncol, layout_storage,
             devices, device_limit, csr = isTRUE(controls$csr_device_cache),
             max_batch = if (is.list(memory_limit)) 4000000L else 1000000L,
-            wide_index_bytes = controls$wide_index_bytes)
+            wide_index_bytes = controls$wide_index_bytes, controls = controls)
     } else layout$metal_capacity
     list(output = path, layout_bytes = layout$bytes, backend = backend,
         delta_bytes = layout$delta_bytes,
@@ -814,8 +814,8 @@ massive_umap_cuda_layout_bytes <- function(vertices, dimensions,
     ceiling(vertices / count) * count * dimensions * 4
 }
 
-# Mirror umap_pairs::Reader::workspace. Owners share one tile directory
-# but each needs its own decode window and sparse-cell read-ahead.
+# Mirror umap_pairs::Reader::workspace. Only directed replay needs
+# a separate decode window and sparse-cell read-ahead on every rank.
 massive_umap_pair_reader_bytes <- function(graph, owners) {
     if (!identical(graph$storage, "reciprocal")) return(0)
     tiles <- ceiling(graph$n_vertices / 65536)
@@ -856,7 +856,8 @@ massive_umap_cuda_capacity <- function(graph, layout_bytes,
                                         devices = NULL,
                                         device_limit = Inf,
                                         max_batch = 1000000L, csr = FALSE,
-                                        wide_index_bytes = NULL) {
+                                        wide_index_bytes = NULL,
+                                        controls = NULL) {
     free_bytes <- if (is.null(devices)) {
         massive_cuda_memory_cpp()$free_bytes
     } else massive_auto_cuda_free(devices, graph$n_vertices)
@@ -874,11 +875,21 @@ massive_umap_cuda_capacity <- function(graph, layout_bytes,
     } else 0
     host_batches <- max(1L, length(devices))
     per_edge <- if (!is.null(devices)) 24 else 16
-    host_bytes <- limit - 128 * 1024^2 - host_layout -
-        massive_umap_pair_reader_bytes(graph, host_batches) -
+    room <- limit - 128 * 1024^2 - host_layout -
         min(chunk_rows, 8192L) * dimensions * 4
-    host_capacity <- massive_umap_cuda_host_capacity(graph, chunk_rows,
-        host_bytes, devices, csr)
+    host <- function(readers) massive_umap_cuda_host_capacity(graph,
+        chunk_rows, room - massive_umap_pair_reader_bytes(graph, readers),
+        devices, csr)
+    host_capacity <- host(host_batches)
+    # Preserve directed replay when it fits. Pair owners can share one
+    # validation reader and then consume disjoint 64-bit file ranges.
+    if (host_capacity < 1 && host_batches > 1 && dimensions == 2 &&
+        identical(graph$storage, "reciprocal") &&
+        identical(controls$n_epochs, 200L) &&
+        identical(controls$negative_sample_rate, 5L) &&
+        isTRUE(getOption("fastEmbedR.cuda_umap_graph_cache", TRUE)) &&
+        min(graph$n_edges, max_batch, available / per_edge, host(1)) >= 4)
+        host_capacity <- host(1)
     capacity <- floor(min(graph$n_edges, max_batch, available / per_edge,
         host_capacity))
     if (!is.finite(capacity) || capacity < 1) {

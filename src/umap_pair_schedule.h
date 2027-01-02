@@ -26,11 +26,12 @@ class UmapPairSchedule {
     Word base = 0;
     bool cached = false;
 
-    void flush(bool scatter = false) {
+    void flush(bool scatter = false, const Word* direct = nullptr) {
       if (!used) return;
       const auto started = Clock::now();
       if (fastembedr_massive_umap_multigpu_due(context, rank, cells,
-            blocks, cached ? nullptr : data, used, epoch, base, scatter))
+            blocks, cached ? nullptr : (direct ? direct : data), used,
+            epoch, base, scatter))
         throw std::runtime_error(fastembedr_cuda_embedding_last_error());
       progress.step_seconds += std::chrono::duration<double>(
         Clock::now() - started).count();
@@ -53,11 +54,15 @@ class UmapPairSchedule {
 
   void count(Word word) { plan.add(Bits(word >> 32)); }
 
-  template<class Scan>
-  void pack(Scan scan, Word capacity, Word device_words, Word host_words,
-      const std::filesystem::path& path, void* ctx, int rank, int epoch) {
+  Word finish_count(Word device_words) {
     plan.finish();
     gpu = std::min(plan.size(), device_words);
+    return plan.size() - gpu;
+  }
+
+  template<class Scan>
+  void pack(Scan scan, Word capacity, Word host_words,
+      const std::filesystem::path& path, void* ctx, int rank, int epoch) {
     ram = std::min(host_words, plan.size() - gpu);
     if (ram) hot.reset(new Word[ram]);
     const Word disk = plan.size() - gpu - ram;
@@ -125,6 +130,25 @@ class UmapPairSchedule {
       throw std::runtime_error("Unexpected CUDA UMAP epoch.");
     UmapRankProgress result;
     Batch batch{ctx, rank, e, result, blocks.data(), scratch.data()};
+    // A launch spans many 4096-pair cells. Merge adjacent reads within
+    // this batch only, without crossing gaps, ranks or the host cache.
+    // The CUDA submitter consumes its input before returning.
+    Word offset = 0, pending = 0;
+    auto drain = [&](bool submit) {
+      const Word* direct = nullptr;
+      if (pending) {
+        auto* dst = batch.data + (batch.used - pending);
+        if (offset < gpu + ram) {
+          const auto* src = hot.get() + (offset - gpu);
+          if (submit && pending == batch.used) direct = src;
+          else std::copy_n(src, pending, dst);
+        } else {
+          cold->read_at(8 * (offset - gpu - ram), 8 * pending, dst);
+        }
+        pending = 0;
+      }
+      if (submit) batch.flush(false, direct);
+    };
     plan.spans(e, [&](Word pos, Word n, unsigned action) {
       if (!action) return;
       steps += 2 * n;
@@ -134,19 +158,19 @@ class UmapPairSchedule {
         if (batch.cached != use_gpu || batch.blocks == blocks.size() ||
             batch.used == scratch.size() ||
             (use_gpu && pos - batch.base > UINT32_MAX - 4096u))
-          batch.flush();
+          drain(true);
         if (!batch.used) {
           batch.cached = use_gpu;
           batch.base = use_gpu ? pos : 0;
         }
         Word take = std::min<Word>({4096, n, scratch.size() - batch.used});
         if (use_gpu) take = std::min(take, gpu - pos);
-        else if (pos < gpu + ram) {
-          take = std::min(take, gpu + ram - pos);
-          std::copy_n(hot.get() + (pos - gpu), take, batch.data + batch.used);
-        } else {
-          cold->read_at(8 * (pos - gpu - ram), 8 * take,
-                        batch.data + batch.used);
+        else {
+          if (pos < gpu + ram) take = std::min(take, gpu + ram - pos);
+          if (pending && (pos != offset + pending || pos == gpu + ram))
+            drain(false);
+          if (!pending) offset = pos;
+          pending += take;
         }
         batch.cells[batch.blocks++] = {use_gpu ? Bits(pos - batch.base) :
           batch.used, Bits(take), action, 0};
@@ -155,7 +179,7 @@ class UmapPairSchedule {
         pos += take;
       }
     });
-    batch.flush();
+    drain(true);
     result.graph_seconds = std::max(0., std::chrono::duration<double>(
       Clock::now() - start).count() - result.step_seconds);
     if (initial) {

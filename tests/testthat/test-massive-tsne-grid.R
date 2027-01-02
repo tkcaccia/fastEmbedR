@@ -162,11 +162,17 @@ test_that("CUDA planners use wide 2D and 3D coordinate counts", {
         expect_identical(multi$state_bytes, single$state_bytes)
         single_fixed <- single$peak_vram - 12 * single$edge_capacity
         multi_fixed <- multi$peak_vram - 36 * multi$edge_capacity
+        # One extra padded row on each layout. Velocity and gains
+        # shrink from 2^31 - 1 to 2^30 rows per device.
         expect_equal(multi_fixed - single_fixed,
-            dims * 16 + if (dims == 3L) 8 else 0)
+            dims * 8 * (2 - 2^30) + if (dims == 3L) 8 else 0)
     }
     graph$n_vertices <- 1e9
-    expect_equal(plan(3L, 0:7)$state_bytes, 36e9)
+    large <- plan(3L, 0:7)
+    expect_equal(large$state_bytes, 36e9)
+    expect_equal(large$peak_vram - 36 * large$edge_capacity,
+        35e9 + 60 * ceiling(1e9 / 256) + 4 * 32^3 +
+        16 * 128^3 + 256 * 1024^2)
     graph$n_vertices <- 2^31
     expect_error(plan(2L, 0L), "row count")
     expect_error(plan(3L, 0:7), "row count")

@@ -1,4 +1,4 @@
-test_that("saved float32 reference dimensions are registered", {
+test_that("a fresh session projects a saved float32 reference", {
     skip_if_not_installed("float")
     package_dir <- find.package("fastEmbedR")
     if (!file.exists(file.path(package_dir, "Meta", "package.rds"))) {
@@ -19,10 +19,16 @@ test_that("saved float32 reference dimensions are registered", {
         "library(fastEmbedR, lib.loc = args[[1L]])",
         "fit <- readRDS(args[[2L]])",
         "graph <- readRDS(args[[3L]])",
-        "stopifnot(!isNamespaceLoaded('float'))",
+        "stopifnot(inherits(fit$layout, 'float32'))",
         "controls <- fastEmbedR:::massive_projection_controls(",
         "    fit, graph, 'cpu', 0L, 0L, 5, 4L)",
-        "stopifnot(controls$epochs == 0L, nrow(fit$layout) == 10L)"
+        "stopifnot(identical(dim(fit$layout), c(10L, 2L)))",
+        "layout <- fastEmbedR:::embedding_dense_double_matrix(fit$layout)",
+        "knn <- list(indices = matrix(c(10L, 1L, 2L), 1L),",
+        "    distances = matrix(c(0, 1, 2), 1L))",
+        "point <- fastEmbedR:::massive_project_umap_rows(",
+        "    layout, knn, controls$epochs, NULL, 1L, controls$seed)",
+        "stopifnot(identical(point, matrix(c(10, 20), 1L)))"
     ), paths[[3L]])
     binary <- if (.Platform$OS.type == "windows") {
         "Rscript.exe"

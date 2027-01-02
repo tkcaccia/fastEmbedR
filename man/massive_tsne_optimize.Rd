@@ -96,8 +96,10 @@ of available RAM and the requested RAM limit. The optimizer checks these
 conditions again on resume. A fit that used the cache can therefore
 resume from the same checkpoint by reading the graph in blocks.
 
-CUDA streams affinities through a 2D or 3D
-FFT optimizer. Metal maps the complete read-only graph into shared memory
+CUDA streams affinities through a 2D or 3D FFT optimizer. Multiple
+GPUs keep a shared layout and split velocity and gain rows. Each GPU
+can reuse complete weighted rows that fit its graph budget.
+Metal maps the complete read-only graph into shared memory
 for its 2D or 3D FFT optimizer, or streams bounded graph chunks from SSD.
 Metal retains coordinates and update state in memory and reserves space
 for its FFT workspace. It checks the device working-set budget before

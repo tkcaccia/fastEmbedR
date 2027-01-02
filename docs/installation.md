@@ -8,7 +8,7 @@
 
 ## Install from a source archive
 
-fastEmbedR 0.2 uses faissR 0.1.3 or later for both the build headers
+fastEmbedR 0.2.0 uses faissR 0.1.3 or later for both the build headers
 and the nearest-neighbor routines. The [package metadata](../DESCRIPTION)
 points GitHub installers to the tested faissR revision. The CRAN release
 of faissR 0.1 lacks the required interfaces.
@@ -19,7 +19,7 @@ the following commands in R.
 
 ```r
 install.packages("remotes")
-ref <- "8280addd7af43f1448f82ab49598f71389da3a95"
+ref <- "e0a1263a164b305631051bcf9d7e10ca9d1bba35"
 remotes::install_github("tkcaccia/faissR", ref = ref)
 stopifnot(packageVersion("faissR") >= "0.1.3")
 ```

@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <stdexcept>
 #include <vector>
 
 // A later, coarser grouping keeps the earlier order within ties.
@@ -93,10 +95,59 @@ struct TsneCudaCorrections {
   }
 };
 
-inline std::vector<double> tsne_repulsion_rows(int n, int devices) {
+// Restrict the exchange to balanced teams with enough dead gradient
+// slots on either side of any live owner's rows. The packed FFT fields
+// and integer deposits occupy the same scratch at different times.
+inline std::size_t tsne_grid_payload(int ranks, int block, int grid,
+    bool require_bins = false) {
+  if (ranks != 2 && ranks != 4 && ranks != 8) return 0;
+  if (block <= 0 || grid < 2 || grid > 1024) return 0;
+  const auto cells = 3 * std::size_t(grid) * grid;
+  const auto bytes = 4 * sizeof(double) + cells * sizeof(float);
+  const auto room = std::size_t(ranks / 2) * block * 2 * sizeof(float);
+  if (require_bins && cells * sizeof(unsigned long long) > room) return 0;
+  return bytes <= room ? bytes : 0;
+}
+
+inline std::vector<double> tsne_repulsion_rows(int n, int devices,
+    bool distributed = false) {
+  if (devices < 1) return {};
   std::vector<double> rows(devices, 0.0);
-  if (devices > 0) rows[0] = n;
+  const int block = distributed ? (n - 1) / devices + 1 : n;
+  for (int r = 0; n > 0 && r < devices; ++r) {
+    rows[r] = std::min(block, n);
+    n -= int(rows[r]);
+  }
   return rows;
+}
+
+// Only whole rows can be skipped on the next pass. Probe offsets on the
+// host without loading the row directory, even for > 2^32 graph edges.
+struct TsneOwnerCache {
+  std::uint64_t rows = 0, edges = 0;
+};
+
+template<class Offset>
+TsneOwnerCache tsne_owner_cache(std::uint64_t first, std::uint64_t end,
+    std::uint64_t capacity, std::uint64_t total, Offset offset) {
+  if (!capacity || first >= end) return {};
+  const auto base = offset(first), last = offset(end);
+  if (base > last || last > total)
+    throw std::runtime_error("Invalid t-SNE owner offsets.");
+  if (last - base <= capacity) return {end - first, last - base};
+  auto lo = first;
+  std::uint64_t edges = 0;
+  while (end - lo > 1) {
+    const auto mid = lo + (end - lo) / 2;
+    const auto value = offset(mid);
+    if (value < base || value > last)
+      throw std::runtime_error("Invalid t-SNE cache offset.");
+    if (value - base <= capacity) {
+      lo = mid;
+      edges = value - base;
+    } else end = mid;
+  }
+  return {lo - first, edges};
 }
 
 #endif

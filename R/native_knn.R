@@ -562,7 +562,8 @@ precompute_knn_backed <- function(data, k, metric, backend, n.cores,
             length(devices) != 1L && !checkpoint && !resume,
         cuda_devices = devices, allow_metal_tiled = !checkpoint && !resume)
     selection <- select(allow_ivf)
-    if (selection$method %in% c("cagra", "cagra_width4", "cagra_sharded"))
+    if (selection$method %in%
+        c("cagra", "cagra_width4", "cagra_sharded", "cagra_spatial"))
         return(precompute_knn_selected_cagra(data, k, output, selection,
             audit_rows, devices, checkpoint || resume, workers, limit,
             cuda_auto, memory_bytes, origin$format))

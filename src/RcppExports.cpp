@@ -2916,8 +2916,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // massive_tsne_optimize_cuda_cpp
-List massive_tsne_optimize_cuda_cpp(std::string offsets_path, std::string indices_path, std::string weights_path, std::string access, std::string init_path, std::string output_path, int n, int dims, int early_iter, int normal_iter, double early_exaggeration, double exaggeration, double learning_rate, bool learning_rate_auto, double initial_momentum, double final_momentum, double min_gain, double max_step_norm, int start_iter, std::string state_path, int checkpoint_every, SEXP checkpoint_callback, int edge_capacity, Rcpp::IntegerVector devices, double graph_cache_budget, double host_cache_budget, int validation_workers, SEXP corrections);
-RcppExport SEXP _fastEmbedR_massive_tsne_optimize_cuda_cpp(SEXP offsets_pathSEXP, SEXP indices_pathSEXP, SEXP weights_pathSEXP, SEXP accessSEXP, SEXP init_pathSEXP, SEXP output_pathSEXP, SEXP nSEXP, SEXP dimsSEXP, SEXP early_iterSEXP, SEXP normal_iterSEXP, SEXP early_exaggerationSEXP, SEXP exaggerationSEXP, SEXP learning_rateSEXP, SEXP learning_rate_autoSEXP, SEXP initial_momentumSEXP, SEXP final_momentumSEXP, SEXP min_gainSEXP, SEXP max_step_normSEXP, SEXP start_iterSEXP, SEXP state_pathSEXP, SEXP checkpoint_everySEXP, SEXP checkpoint_callbackSEXP, SEXP edge_capacitySEXP, SEXP devicesSEXP, SEXP graph_cache_budgetSEXP, SEXP host_cache_budgetSEXP, SEXP validation_workersSEXP, SEXP correctionsSEXP) {
+List massive_tsne_optimize_cuda_cpp(std::string offsets_path, std::string indices_path, std::string weights_path, std::string access, std::string init_path, std::string output_path, int n, int dims, int early_iter, int normal_iter, double early_exaggeration, double exaggeration, double learning_rate, bool learning_rate_auto, double initial_momentum, double final_momentum, double min_gain, double max_step_norm, int start_iter, std::string state_path, int checkpoint_every, SEXP checkpoint_callback, int edge_capacity, Rcpp::IntegerVector devices, double graph_cache_budget, double host_cache_budget, int validation_workers, SEXP corrections, bool prefetch_ids);
+RcppExport SEXP _fastEmbedR_massive_tsne_optimize_cuda_cpp(SEXP offsets_pathSEXP, SEXP indices_pathSEXP, SEXP weights_pathSEXP, SEXP accessSEXP, SEXP init_pathSEXP, SEXP output_pathSEXP, SEXP nSEXP, SEXP dimsSEXP, SEXP early_iterSEXP, SEXP normal_iterSEXP, SEXP early_exaggerationSEXP, SEXP exaggerationSEXP, SEXP learning_rateSEXP, SEXP learning_rate_autoSEXP, SEXP initial_momentumSEXP, SEXP final_momentumSEXP, SEXP min_gainSEXP, SEXP max_step_normSEXP, SEXP start_iterSEXP, SEXP state_pathSEXP, SEXP checkpoint_everySEXP, SEXP checkpoint_callbackSEXP, SEXP edge_capacitySEXP, SEXP devicesSEXP, SEXP graph_cache_budgetSEXP, SEXP host_cache_budgetSEXP, SEXP validation_workersSEXP, SEXP correctionsSEXP, SEXP prefetch_idsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -2949,7 +2949,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< double >::type host_cache_budget(host_cache_budgetSEXP);
     Rcpp::traits::input_parameter< int >::type validation_workers(validation_workersSEXP);
     Rcpp::traits::input_parameter< SEXP >::type corrections(correctionsSEXP);
-    rcpp_result_gen = Rcpp::wrap(massive_tsne_optimize_cuda_cpp(offsets_path, indices_path, weights_path, access, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, edge_capacity, devices, graph_cache_budget, host_cache_budget, validation_workers, corrections));
+    Rcpp::traits::input_parameter< bool >::type prefetch_ids(prefetch_idsSEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_tsne_optimize_cuda_cpp(offsets_path, indices_path, weights_path, access, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, edge_capacity, devices, graph_cache_budget, host_cache_budget, validation_workers, corrections, prefetch_ids));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -3215,8 +3216,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // massive_pca_covariance_cuda_cpp
-List massive_pca_covariance_cuda_cpp(List spec, int chunk_rows, int n_threads, bool center, SEXP saved_means, double completed_rows, SEXP saved_cross, SEXP progress, int checkpoint_every);
-RcppExport SEXP _fastEmbedR_massive_pca_covariance_cuda_cpp(SEXP specSEXP, SEXP chunk_rowsSEXP, SEXP n_threadsSEXP, SEXP centerSEXP, SEXP saved_meansSEXP, SEXP completed_rowsSEXP, SEXP saved_crossSEXP, SEXP progressSEXP, SEXP checkpoint_everySEXP) {
+List massive_pca_covariance_cuda_cpp(List spec, int chunk_rows, int n_threads, bool center, SEXP saved_means, double completed_rows, SEXP saved_cross, SEXP progress, int checkpoint_every, SEXP devices);
+RcppExport SEXP _fastEmbedR_massive_pca_covariance_cuda_cpp(SEXP specSEXP, SEXP chunk_rowsSEXP, SEXP n_threadsSEXP, SEXP centerSEXP, SEXP saved_meansSEXP, SEXP completed_rowsSEXP, SEXP saved_crossSEXP, SEXP progressSEXP, SEXP checkpoint_everySEXP, SEXP devicesSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -3229,7 +3230,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< SEXP >::type saved_cross(saved_crossSEXP);
     Rcpp::traits::input_parameter< SEXP >::type progress(progressSEXP);
     Rcpp::traits::input_parameter< int >::type checkpoint_every(checkpoint_everySEXP);
-    rcpp_result_gen = Rcpp::wrap(massive_pca_covariance_cuda_cpp(spec, chunk_rows, n_threads, center, saved_means, completed_rows, saved_cross, progress, checkpoint_every));
+    Rcpp::traits::input_parameter< SEXP >::type devices(devicesSEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_pca_covariance_cuda_cpp(spec, chunk_rows, n_threads, center, saved_means, completed_rows, saved_cross, progress, checkpoint_every, devices));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -3307,8 +3309,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // massive_pca_project_cuda_cpp
-SEXP massive_pca_project_cuda_cpp(List spec, std::string output, NumericMatrix loadings, NumericVector center, NumericVector scale, int chunk_rows, double start_row, SEXP progress, bool resume);
-RcppExport SEXP _fastEmbedR_massive_pca_project_cuda_cpp(SEXP specSEXP, SEXP outputSEXP, SEXP loadingsSEXP, SEXP centerSEXP, SEXP scaleSEXP, SEXP chunk_rowsSEXP, SEXP start_rowSEXP, SEXP progressSEXP, SEXP resumeSEXP) {
+SEXP massive_pca_project_cuda_cpp(List spec, std::string output, NumericMatrix loadings, NumericVector center, NumericVector scale, int chunk_rows, double start_row, SEXP progress, bool resume, SEXP devices);
+RcppExport SEXP _fastEmbedR_massive_pca_project_cuda_cpp(SEXP specSEXP, SEXP outputSEXP, SEXP loadingsSEXP, SEXP centerSEXP, SEXP scaleSEXP, SEXP chunk_rowsSEXP, SEXP start_rowSEXP, SEXP progressSEXP, SEXP resumeSEXP, SEXP devicesSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -3321,7 +3323,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< double >::type start_row(start_rowSEXP);
     Rcpp::traits::input_parameter< SEXP >::type progress(progressSEXP);
     Rcpp::traits::input_parameter< bool >::type resume(resumeSEXP);
-    rcpp_result_gen = Rcpp::wrap(massive_pca_project_cuda_cpp(spec, output, loadings, center, scale, chunk_rows, start_row, progress, resume));
+    Rcpp::traits::input_parameter< SEXP >::type devices(devicesSEXP);
+    rcpp_result_gen = Rcpp::wrap(massive_pca_project_cuda_cpp(spec, output, loadings, center, scale, chunk_rows, start_row, progress, resume, devices));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -3726,7 +3729,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_massive_tsne_packed_cuda_available_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_packed_cuda_available_cpp, 0},
     {"_fastEmbedR_massive_tsne_pack_corrected_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_pack_corrected_cpp, 7},
     {"_fastEmbedR_massive_tsne_optimize_cuda_packed_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_optimize_cuda_packed_cpp, 3},
-    {"_fastEmbedR_massive_tsne_optimize_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_optimize_cuda_cpp, 28},
+    {"_fastEmbedR_massive_tsne_optimize_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_tsne_optimize_cuda_cpp, 29},
     {"_fastEmbedR_massive_read_compact_tsne_edges_cpp", (DL_FUNC) &_fastEmbedR_massive_read_compact_tsne_edges_cpp, 6},
     {"_fastEmbedR_massive_read_graph_edges_cpp", (DL_FUNC) &_fastEmbedR_massive_read_graph_edges_cpp, 10},
     {"_fastEmbedR_resident_cuda_spectral_cpp", (DL_FUNC) &_fastEmbedR_resident_cuda_spectral_cpp, 9},
@@ -3742,14 +3745,14 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastEmbedR_massive_pca_wide_moments_cpp", (DL_FUNC) &_fastEmbedR_massive_pca_wide_moments_cpp, 5},
     {"_fastEmbedR_massive_pca_wide_action_cpp", (DL_FUNC) &_fastEmbedR_massive_pca_wide_action_cpp, 6},
     {"_fastEmbedR_massive_pca_wide_action_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_pca_wide_action_cuda_cpp, 5},
-    {"_fastEmbedR_massive_pca_covariance_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_pca_covariance_cuda_cpp, 9},
+    {"_fastEmbedR_massive_pca_covariance_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_pca_covariance_cuda_cpp, 10},
     {"_fastEmbedR_massive_cuda_device_cpp", (DL_FUNC) &_fastEmbedR_massive_cuda_device_cpp, 0},
     {"_fastEmbedR_massive_cuda_memory_cpp", (DL_FUNC) &_fastEmbedR_massive_cuda_memory_cpp, 0},
     {"_fastEmbedR_massive_cuda_device_count_cpp", (DL_FUNC) &_fastEmbedR_massive_cuda_device_count_cpp, 0},
     {"_fastEmbedR_massive_cuda_select_cpp", (DL_FUNC) &_fastEmbedR_massive_cuda_select_cpp, 1},
     {"_fastEmbedR_massive_concat_word_files_cpp", (DL_FUNC) &_fastEmbedR_massive_concat_word_files_cpp, 4},
     {"_fastEmbedR_massive_pca_project_cpp", (DL_FUNC) &_fastEmbedR_massive_pca_project_cpp, 10},
-    {"_fastEmbedR_massive_pca_project_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_pca_project_cuda_cpp, 9},
+    {"_fastEmbedR_massive_pca_project_cuda_cpp", (DL_FUNC) &_fastEmbedR_massive_pca_project_cuda_cpp, 10},
     {"_fastEmbedR_massive_landmark_sample_cpp", (DL_FUNC) &_fastEmbedR_massive_landmark_sample_cpp, 6},
     {"_fastEmbedR_tsne_scale_pca_cpp", (DL_FUNC) &_fastEmbedR_tsne_scale_pca_cpp, 2},
     {"_fastEmbedR_tsne_with_cuda_team_cpp", (DL_FUNC) &_fastEmbedR_tsne_with_cuda_team_cpp, 2},

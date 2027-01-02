@@ -12,24 +12,18 @@ test_that("prefetched CUDA compact IDs preserve the trajectory", {
     init <- file.path(root, "init.f32")
     writeBin(as.integer(t(goal)), graph, size = 4L, endian = "little")
     writeBin(rnorm(2L * n, sd = .01), init, size = 4L, endian = "little")
-    option <- "fastEmbedR.experimental_cuda_tsne_id_prefetch"
-    workers_option <- paste0(option, "_workers")
-    previous <- options(setNames(list(FALSE, NULL),
-        c(option, workers_option)))
-    on.exit(options(previous), add = TRUE)
     budget <- test_workers(4L)
-    run <- function(name, prefetch, workers = budget, io_workers = NULL) {
-        options(setNames(list(prefetch, io_workers),
-            c(option, workers_option)))
+    run <- function(name, prefetch, workers = budget) {
         layout <- file.path(root, paste0(name, ".f32"))
         fit <- massive_tsne_optimize_cuda_cpp("", graph, "", "stream",
             init, layout, n, 2L, 2L, 3L, 12, 1, 20, FALSE, .8, .8,
-            .01, 5, 0L, "", 0L, NULL, 32760L, 0L, 61560, 0, workers)
+            .01, 5, 0L, "", 0L, NULL, 32760L, 0L, 61560, 0, workers,
+            prefetch_ids = prefetch)
         list(fit = fit, layout = readBin(layout, numeric(), 2L * n,
             size = 4L, endian = "little"))
     }
     base <- run("reference", FALSE)
-    single <- run("one-reader", TRUE, io_workers = 1L)
+    single <- run("one-reader", TRUE, workers = 2L)
     candidate <- run("read-ahead", TRUE)
     expect_identical(base$fit$backend_used, candidate$fit$backend_used)
     expect_equal(single$fit$compact_graph_io$workers, 1)
@@ -37,7 +31,6 @@ test_that("prefetched CUDA compact IDs preserve the trajectory", {
     expect_gt(candidate$fit$compact_graph_io$read_requests, 0)
     expect_equal(candidate$fit$compact_graph_io$read_requests,
         single$fit$compact_graph_io$read_requests)
-    expect_error(run("over-cap", TRUE, 2L, 3L), "available workers")
     expect_false(base$fit$compact_graph_io$prefetch)
     expect_false(run("worker-cap", TRUE, 1L)$fit$compact_graph_io$prefetch)
     expect_true(candidate$fit$compact_graph_io$prefetch)
@@ -49,4 +42,51 @@ test_that("prefetched CUDA compact IDs preserve the trajectory", {
     expect_identical(candidate$fit$per_device_attraction_edges, n * 30 * 5)
     expect_lt(sqrt(sum((base$layout - candidate$layout)^2) /
         sum(base$layout^2)), 2e-5)
+})
+
+test_that("CUDA read-ahead preserves batch size and respects both budgets", {
+    local_mocked_bindings(massive_auto_cuda_free = function(...) 96 * 1024^3,
+        .package = "fastEmbedR")
+    graph <- list(n_vertices = 1e7, n_edges = 3e8,
+        weight_method = "tsne_uniform_ids")
+    plan <- function(workers = 4L, ram = 225e7, vram = 1478425344,
+            access = "stream", devices = 0L, input = graph) {
+        massive_tsne_cuda_buffers(input, 2L, 1024L, access, ram,
+            list(ram = ram, vram = vram), devices, workers)
+    }
+    normal <- plan()
+    expect_true(normal$prefetch)
+    expect_equal(normal$cache_budget, 54e7 - 16 * ceiling(1e7 / 256))
+    expect_equal(normal$edge_capacity, 4e6)
+    expect_true(plan(8L)$prefetch)
+    expect_false(plan(1L)$prefetch)
+    expect_false(plan(3L)$prefetch)
+    expect_false(plan(access = "mmap")$prefetch)
+    expect_false(plan(devices = 0:1)$prefetch)
+    expect_false(plan(input = within(graph, weight_method <- NULL))$prefetch)
+    expect_false(plan(vram = normal$peak_vram + 120e7)$prefetch)
+    expect_false(plan(vram = normal$peak_vram + 119e7)$prefetch)
+    expect_true(plan(ram = normal$peak_ram / .8)$prefetch)
+    tight <- plan(ram = normal$peak_ram / .8 - 1)
+    expect_false(tight$prefetch)
+    no_read <- plan(workers = 1L)
+    expect_identical(tight, no_read)
+    expect_equal(no_read$peak_ram + 24 * 1024^2, normal$peak_ram)
+    expect_equal(no_read$cache_budget, normal$cache_budget)
+    expect_equal(no_read$edge_capacity, normal$edge_capacity)
+})
+
+test_that("CUDA read-ahead is local to each memory plan", {
+    local_mocked_bindings(
+        massive_tsne_optimize_cuda_cpp = function(..., prefetch_ids)
+            prefetch_ids,
+        .package = "fastEmbedR")
+    run <- function(enabled) {
+        plan <- list(graph_access = "stream", prefetch = enabled,
+            fft_grid_size = 1024L)
+        massive_tsne_native_fit(vector("list", 18L), plan, list(), "cuda")
+    }
+    expect_true(run(TRUE))
+    expect_false(run(FALSE))
+    expect_true(run(TRUE))
 })

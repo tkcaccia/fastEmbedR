@@ -669,8 +669,8 @@ massive_tsne_optimize_cuda_packed_cpp <- function(plan, saved, init_path) {
     .Call(`_fastEmbedR_massive_tsne_optimize_cuda_packed_cpp`, plan, saved, init_path)
 }
 
-massive_tsne_optimize_cuda_cpp <- function(offsets_path, indices_path, weights_path, access, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, edge_capacity, devices, graph_cache_budget = -1, host_cache_budget = 0, validation_workers = 1L, corrections = NULL) {
-    .Call(`_fastEmbedR_massive_tsne_optimize_cuda_cpp`, offsets_path, indices_path, weights_path, access, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, edge_capacity, devices, graph_cache_budget, host_cache_budget, validation_workers, corrections)
+massive_tsne_optimize_cuda_cpp <- function(offsets_path, indices_path, weights_path, access, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, edge_capacity, devices, graph_cache_budget = -1, host_cache_budget = 0, validation_workers = 1L, corrections = NULL, prefetch_ids = FALSE) {
+    .Call(`_fastEmbedR_massive_tsne_optimize_cuda_cpp`, offsets_path, indices_path, weights_path, access, init_path, output_path, n, dims, early_iter, normal_iter, early_exaggeration, exaggeration, learning_rate, learning_rate_auto, initial_momentum, final_momentum, min_gain, max_step_norm, start_iter, state_path, checkpoint_every, checkpoint_callback, edge_capacity, devices, graph_cache_budget, host_cache_budget, validation_workers, corrections, prefetch_ids)
 }
 
 massive_read_compact_tsne_edges_cpp <- function(indices_path, n_vertices, first_row, count, max_bytes, corrections = NULL) {
@@ -733,8 +733,8 @@ massive_pca_wide_action_cuda_cpp <- function(spec, center, scale, basis, chunk_r
     .Call(`_fastEmbedR_massive_pca_wide_action_cuda_cpp`, spec, center, scale, basis, chunk_rows)
 }
 
-massive_pca_covariance_cuda_cpp <- function(spec, chunk_rows, n_threads, center, saved_means = NULL, completed_rows = 0, saved_cross = NULL, progress = NULL, checkpoint_every = 0L) {
-    .Call(`_fastEmbedR_massive_pca_covariance_cuda_cpp`, spec, chunk_rows, n_threads, center, saved_means, completed_rows, saved_cross, progress, checkpoint_every)
+massive_pca_covariance_cuda_cpp <- function(spec, chunk_rows, n_threads, center, saved_means = NULL, completed_rows = 0, saved_cross = NULL, progress = NULL, checkpoint_every = 0L, devices = NULL) {
+    .Call(`_fastEmbedR_massive_pca_covariance_cuda_cpp`, spec, chunk_rows, n_threads, center, saved_means, completed_rows, saved_cross, progress, checkpoint_every, devices)
 }
 
 massive_cuda_device_cpp <- function() {
@@ -761,8 +761,8 @@ massive_pca_project_cpp <- function(spec, output, loadings, center, scale, chunk
     invisible(.Call(`_fastEmbedR_massive_pca_project_cpp`, spec, output, loadings, center, scale, chunk_rows, n_threads, start_row, progress, resume))
 }
 
-massive_pca_project_cuda_cpp <- function(spec, output, loadings, center, scale, chunk_rows, start_row = 0, progress = NULL, resume = FALSE) {
-    .Call(`_fastEmbedR_massive_pca_project_cuda_cpp`, spec, output, loadings, center, scale, chunk_rows, start_row, progress, resume)
+massive_pca_project_cuda_cpp <- function(spec, output, loadings, center, scale, chunk_rows, start_row = 0, progress = NULL, resume = FALSE, devices = NULL) {
+    .Call(`_fastEmbedR_massive_pca_project_cuda_cpp`, spec, output, loadings, center, scale, chunk_rows, start_row, progress, resume, devices)
 }
 
 massive_landmark_sample_cpp <- function(spec, landmarks, seed, chunk_rows, output, method) {

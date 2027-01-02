@@ -48,6 +48,7 @@
 #include "metal_umap_csr_feed.h"
 #include "massive_umap_metal_index.h"
 #include "metal_umap_delta_slots.h"
+#include "metal_tsne_fixed.h"
 
 using Rcpp::IntegerMatrix;
 using Rcpp::IntegerVector;
@@ -3507,6 +3508,7 @@ kernel void opentsne_fft_load_inputs(
   kernel_q2[fft_pos] = float2(q2, 0.0f);
 }
 )METAL"
+FASTEMBEDR_TSNE_FIXED_FLOAT(FASTEMBEDR_METAL_LITERAL)
 R"METAL(
 
 void opentsne_fixed_add(device atomic_uint* low,
@@ -3581,11 +3583,9 @@ kernel void opentsne_fft_scatter_fixed(
 float opentsne_fixed_value(device const atomic_uint* low,
                            device const atomic_uint* high,
                            uint pos) {
-  ulong bits = (ulong(atomic_load_explicit(
-    &high[pos], memory_order_relaxed)) << 32u) |
-    ulong(atomic_load_explicit(&low[pos],
-                               memory_order_relaxed));
-  return float(as_type<long>(bits)) * (1.0f / 262144.0f);
+  const uint hi = atomic_load_explicit(&high[pos], memory_order_relaxed);
+  const uint lo = atomic_load_explicit(&low[pos], memory_order_relaxed);
+  return tsne_fixed_float(hi, lo) * (1.0f / 262144.0f);
 }
 
 kernel void opentsne_fft_convert_fixed(

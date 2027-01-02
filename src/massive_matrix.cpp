@@ -41,6 +41,8 @@
 #endif
 
 #include "massive_pca_cuda.h"
+#include "ordered_pca_cuda.h"
+#include "positioned_graph_file.h"
 #include "massive_graph_attraction.h"
 #include "massive_umap_cuda.h"
 #include "umap_due_compact.h"
@@ -67,7 +69,6 @@
 #include "spectral_projection.h"
 #ifdef FASTEMBEDR_HAS_CUDA
 #include "tsne_id_prefetch.h"
-#include "positioned_graph_file.h"
 #ifdef FASTEMBEDR_HAS_NCCL
 #include "umap_due.h"
 #endif
@@ -497,7 +498,7 @@ std::uint64_t checked_product(std::uint64_t left,
                               std::uint64_t right) {
   if (right != 0 && left > std::numeric_limits<std::uint64_t>::max() /
       right) {
-    Rcpp::stop("Massive matrix byte count overflows uint64.");
+    throw std::overflow_error("Massive matrix byte count overflows uint64.");
   }
   return left * right;
 }
@@ -535,7 +536,8 @@ struct FileInfo {
 std::string file_stamp(const std::string& path) {
   std::error_code error;
   const auto modified = std::filesystem::last_write_time(path, error);
-  if (error) Rcpp::stop("Cannot inspect massive input modification time.");
+  if (error) throw std::runtime_error(
+    "Cannot inspect massive input modification time.");
   return std::to_string(static_cast<long long>(
     modified.time_since_epoch().count()));
 }
@@ -761,22 +763,32 @@ class FileMatrixSource final : public MatrixSource {
   std::uint64_t nrow() const override { return info_.rows; }
   std::uint64_t ncol() const override { return info_.columns; }
 
+  // Avoid sharing a mutable stream cursor across PCA workers.
+  void enable_parallel_reads() {
+    if (!mapped_) {
+      positioned_.reset(new PositionedGraphFile(path_, info_.bytes));
+    }
+  }
+
   void read_rows(std::uint64_t start,
                  std::uint64_t count,
                  float* output) override {
     check_identity();
     if (start > nrow() || count > nrow() - start) {
-      Rcpp::stop("Massive read exceeds the input row count.");
+      throw std::runtime_error("Massive read exceeds the input row count.");
     }
     const auto offset = info_.offset + checked_product(
       checked_product(start, ncol()), 4
     );
     const auto bytes = checked_product(checked_product(count, ncol()), 4);
     if (bytes > std::numeric_limits<std::size_t>::max()) {
-      Rcpp::stop("Massive read chunk exceeds addressable memory.");
+      throw std::runtime_error(
+        "Massive read chunk exceeds addressable memory.");
     }
     if (mapped_ != nullptr) {
       std::memcpy(output, mapped_ + offset, static_cast<std::size_t>(bytes));
+    } else if (positioned_) {
+      positioned_->read_at(offset, bytes, output);
     } else {
       if (offset > static_cast<std::uint64_t>(
           std::numeric_limits<std::streamoff>::max()) ||
@@ -789,10 +801,13 @@ class FileMatrixSource final : public MatrixSource {
                    static_cast<std::streamsize>(bytes));
       if (!stream_) Rcpp::stop("Massive input read was incomplete.");
     }
-    for (std::uint64_t i = 0; i < count * ncol(); ++i) {
-      if (!std::isfinite(output[i])) {
-        Rcpp::stop("Massive input contains non-finite values.");
-      }
+    const auto items = count * ncol();
+    unsigned invalid = 0;
+    for (std::uint64_t i = 0; i < items; ++i) {
+      invalid |= !std::isfinite(output[i]);
+    }
+    if (invalid) {
+      throw std::runtime_error("Massive input contains non-finite values.");
     }
     check_identity();
   }
@@ -802,7 +817,8 @@ class FileMatrixSource final : public MatrixSource {
     std::error_code error;
     const auto bytes = std::filesystem::file_size(path_, error);
     if (error || bytes != info_.bytes || file_stamp(path_) != stamp_) {
-      Rcpp::stop("Massive input changed since descriptor creation.");
+      throw std::runtime_error(
+        "Massive input changed since descriptor creation.");
     }
   }
 
@@ -810,9 +826,18 @@ class FileMatrixSource final : public MatrixSource {
   std::string stamp_;
   FileInfo info_;
   std::ifstream stream_;
+  std::unique_ptr<PositionedGraphFile> positioned_;
   const unsigned char* mapped_;
   std::size_t mapped_size_;
 };
+
+int pca_file_readers(MatrixSource& source, std::size_t devices, int workers) {
+  if (devices < 2 || workers < 2) return 1;
+  auto* file = dynamic_cast<FileMatrixSource*>(&source);
+  if (!file) Rcpp::stop("Parallel PCA reads require f32 or fbin input.");
+  file->enable_parallel_reads();
+  return std::min<std::size_t>(devices, workers);
+}
 
 class RowViewSource final : public MatrixSource {
  public:
@@ -8562,14 +8587,16 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   const auto slots = protect ? std::min<std::uint64_t>(
     graph.vertices(), umap_pairs::incidence_slots) : 0;
   const auto groups = protect ? (graph.vertices() + group - 1) / group : 0;
+  // The initial validation scan always uses one reader. Extra directed
+  // readers are needed only if ranks subsequently expand their own CSR.
   auto host_bytes = 128.0 * 1024 * 1024 + graph.pair_workspace() +
-    owner_workspace + staging_bytes + slots + groups +
+    staging_bytes + slots + groups +
     (direct_csr ? std::max(edge_bytes, csr_bytes) :
       edge_bytes + 8.0 * (coo_rows + 1) * ranks) +
     (layout_storage == "managed" ?
       static_cast<double>(graph.vertices()) * dimensions * 4 : 0);
-  if (!std::isfinite(memory_limit_bytes) ||
-      host_bytes > memory_limit_bytes) {
+  if (!std::isfinite(memory_limit_bytes) || host_bytes > memory_limit_bytes ||
+      (!pair_candidate && owner_workspace > memory_limit_bytes - host_bytes)) {
     Rcpp::stop("Massive CUDA UMAP exceeds the RAM budget.");
   }
   if (direct_csr) graph.prepare_cuda_rows(row_capacity, edge_capacity);
@@ -8632,6 +8659,9 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   if (packed_scan)
     max_weight = graph.pair_reader()->cuda_weights(frequency, nonempty);
   else scan(1.0f / n_epochs);
+  const bool can_stream_pairs = pair_candidate && max_weight == 1.0f;
+  if (!can_stream_pairs && owner_workspace > memory_limit_bytes - host_bytes)
+    Rcpp::stop("Directed CUDA UMAP readers exceed the RAM budget.");
   if (owners && max_weight != 1.0f) {
     std::fill(eligible.begin(), eligible.end(), 0);
     scan(max_weight / n_epochs);
@@ -8845,7 +8875,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     batch_bytes += sizeof(int) * batch_bounds[r];
   }
   const int replay = owners && cache_graph && !start_epoch &&
-    batch_bytes <= memory_limit_bytes - host_bytes ?
+    batch_bytes + owner_workspace <= memory_limit_bytes - host_bytes ?
     fastembedr_massive_umap_multigpu_cache_begin(context.get(),
       eligible.data(), batch_bounds.data()) : 0;
   if (replay < 0) massive_umap_cuda_check(1);
@@ -8860,7 +8890,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
   NumericVector device_pairs(eligible.size()), retained(eligible.size());
   NumericVector host_pairs(eligible.size()), owner_upload(eligible.size());
   NumericVector owner_cache(eligible.size());
-  pair_stream = pair_candidate && !replay && max_weight == 1.0f;
+  pair_stream = can_stream_pairs && !replay;
   if (pair_stream) {
     if (double(initial_visits) != double(active) * start_epoch)
       Rcpp::stop("CUDA UMAP checkpoint edge count differs from the graph.");
@@ -8899,7 +8929,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       if (!ec && spill + outputs + 8192. * (1 + ranks) <= .8 * space.available)
         workspace = needed;
     }
-    umap_share_pair_cache(tails, std::uint64_t((room - workspace) / 8));
+    const auto words = std::uint64_t((room - workspace) / 8);
     if (workspace) {
       const auto started = std::chrono::steady_clock::now();
       dates = std::make_unique<umap_due::Table>();
@@ -8914,12 +8944,12 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       if (!stage) Rcpp::stop("No free UMAP schedule scratch path.");
       // No R objects in worker threads. Each rank has a distinct cache,
       // stream and spill file. Join all workers before starting any epoch.
-      umap_prepare_pair_team(readers, *pair_file, *dates, *stage, tails,
+      umap_prepare_pair_team(readers, *pair_file, *dates, *stage, words,
         context.get(), start_epoch);
       verify_identity();
       regroup_seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - started).count();
-    }
+    } else umap_share_pair_cache(tails, words);
     for (int r = 0; r < ranks; ++r) {
       if (dates) {
         const auto& feeder = readers[r].schedule();
@@ -8935,6 +8965,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
     }
     host_bytes += workspace + pair_cache;
   } else if (multi_device) {
+    host_bytes += owner_workspace;
     const auto spare = memory_limit_bytes - host_bytes;
     const double room = std::max(0., spare - std::max(256. * (1 << 20),
                                                        spare * 0.1));
@@ -9291,6 +9322,7 @@ List massive_umap_optimize_cuda_cpp(std::string offsets_path,
       static_cast<double>(tile_counts.capacity()) * sizeof(TileCount));
 #ifdef FASTEMBEDR_HAS_NCCL
   if (pair_stream) {
+    stream_resources["shared_reader_savings_bytes"] = owner_workspace;
     stream_resources["scheduled_pair_updates"] = bool(dates);
     if (dates) {
       double positives = 0, negatives = 0;
@@ -9544,22 +9576,84 @@ struct TsneRankProgress {
   double graph_seconds = 0;
   double attraction_seconds = 0;
   double edges = 0;
+  double slot_seconds = 0;
+  double bytes = 0;
+  double reads = 0;
 };
+
+TsneRankProgress massive_tsne_rank_ids(void* context, int rank, int n,
+    int block, int cached_rows, int capacity, float exaggeration,
+    const PositionedGraphFile* stream, GraphFile* mapped,
+    const EmbeddingNeighborCorrections& corrected) {
+  TsneRankProgress progress;
+  auto* owner = fastembedr_massive_tsne_multigpu_ids_owner(context, rank);
+  if (!owner) throw std::runtime_error(fastembedr_cuda_embedding_last_error());
+  const int start = rank * block;
+  const int end = start + std::min(block, n - start);
+  const int cached_end = start + std::min(cached_rows, end - start);
+  constexpr int row_bytes = 4 * kTsneCompactDegree;
+  using Clock = std::chrono::steady_clock;
+  using Seconds = std::chrono::duration<double>;
+  for (int first = start; first < end;) {
+    const bool cached = first < cached_end;
+    const int rows = cached ? std::min(1048576, cached_end - first) :
+      std::min(capacity / kTsneCompactDegree, end - first);
+    void* ids = nullptr;
+    if (!cached) {
+      const auto wait = Clock::now();
+      if (fastembedr_massive_tsne_cuda_ids_host_slot(owner, 0, &ids))
+        throw std::runtime_error(fastembedr_cuda_embedding_last_error());
+      const auto read = Clock::now();
+      progress.slot_seconds += Seconds(read - wait).count();
+      const auto offset = std::uint64_t(first) * row_bytes;
+      const auto bytes = std::uint64_t(rows) * row_bytes;
+      if (stream) stream->read_at(offset, bytes, ids);
+      else mapped->read_into(offset, bytes, ids);
+      corrected.apply_compact_ids(
+        static_cast<std::uint32_t*>(ids), first, rows, false);
+      progress.graph_seconds += Seconds(Clock::now() - read).count();
+      progress.bytes += bytes;
+      ++progress.reads;
+    }
+    const auto began = Clock::now();
+    if (fastembedr_massive_tsne_cuda_ids_attract(
+          owner, first, rows, ids, exaggeration))
+      throw std::runtime_error(fastembedr_cuda_embedding_last_error());
+    progress.attraction_seconds += Seconds(Clock::now() - began).count();
+    progress.edges += double(rows) * kTsneCompactDegree;
+    first += rows;
+  }
+  progress.attraction_seconds += progress.slot_seconds;
+  return progress;
+}
 
 TsneRankProgress massive_tsne_rank_attraction(
     CsrGraphSource& graph, void* context, int rank,
     std::uint64_t owner_rows, int edge_capacity,
-    float exaggeration) {
+    float exaggeration, TsneOwnerCache cache, bool replay) {
   TsneRankProgress progress;
-  std::vector<int> heads(edge_capacity), tails(edge_capacity);
-  std::vector<float> weights(edge_capacity);
   const auto first_row = static_cast<std::uint64_t>(rank) *
     owner_rows + 1;
   const auto last_row = std::min(graph.vertices(),
     first_row + owner_rows - 1);
-  for (auto first = first_row; first <= last_row;) {
-    const auto rows = std::min(graph.bounded_rows(first, 8192,
-      edge_capacity, true), last_row - first + 1);
+  const auto after_cache = first_row + cache.rows;
+  if (replay && cache.edges) {
+    const auto start = std::chrono::steady_clock::now();
+    if (fastembedr_massive_tsne_multigpu_cache_replay(
+          context, rank, exaggeration))
+      throw std::runtime_error(fastembedr_cuda_embedding_last_error());
+    progress.attraction_seconds = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - start).count();
+    progress.edges = cache.edges;
+  }
+  auto first = replay ? after_cache : first_row;
+  if (first > last_row) return progress;
+  std::vector<int> heads(edge_capacity), tails(edge_capacity);
+  std::vector<float> weights(edge_capacity);
+  while (first <= last_row) {
+    const auto stop = first < after_cache ? after_cache : last_row + 1;
+    const auto rows = graph.bounded_rows(first,
+      std::min<std::uint64_t>(8192, stop - first), edge_capacity, true);
     int active = 0;
     auto flush = [&]() {
       if (active == 0) return;
@@ -9572,6 +9666,7 @@ TsneRankProgress massive_tsne_rank_attraction(
       progress.attraction_seconds += std::chrono::duration<double>(
         std::chrono::steady_clock::now() - started).count();
       progress.edges += active;
+      progress.bytes += 12.0 * active;
       active = 0;
     };
     const auto read_started = std::chrono::steady_clock::now();
@@ -9925,7 +10020,7 @@ List massive_tsne_optimize_cuda_cpp(
     SEXP checkpoint_callback, int edge_capacity,
     Rcpp::IntegerVector devices, double graph_cache_budget = -1,
     double host_cache_budget = 0, int validation_workers = 1,
-    SEXP corrections = R_NilValue) {
+    SEXP corrections = R_NilValue, bool prefetch_ids = false) {
 #ifndef FASTEMBEDR_HAS_CUDA
   Rcpp::stop("Native massive CUDA t-SNE is unavailable; no CPU fallback.");
 #else
@@ -9952,6 +10047,7 @@ List massive_tsne_optimize_cuda_cpp(
       (checkpoint_every == 0 && checkpoint_callback != R_NilValue)) {
     Rcpp::stop("Invalid massive CUDA t-SNE controls.");
   }
+  if (validation_workers < 1) Rcpp::stop("Invalid t-SNE worker count.");
   if (devices.size() < 1 || devices.size() > n) {
     Rcpp::stop("CUDA t-SNE needs a row on each device.");
   }
@@ -9984,32 +10080,20 @@ List massive_tsne_optimize_cuda_cpp(
   int cached_rows = 0;
   unsigned io_workers = 0;
   if (direct) {
-    if (multi || dims != 2 || n <= kTsneCompactDegree ||
-        validation_workers < 1 ||
+    if (dims != 2 || n <= kTsneCompactDegree ||
         edge_capacity < kTsneCompactDegree ||
         !std::isfinite(graph_cache_budget) || graph_cache_budget < 0)
       Rcpp::stop("Invalid CUDA compact-ID t-SNE plan.");
     constexpr auto row_bytes = 4 * kTsneCompactDegree;
-    cached_rows = static_cast<int>(std::min<double>(n,
+    cached_rows = static_cast<int>(std::min<double>(
+      (n - 1) / devices.size() + 1,
       std::floor(graph_cache_budget / row_bytes)));
-    const auto prefetch_option = Rf_GetOption1(
-      Rf_install("fastEmbedR.experimental_cuda_tsne_id_prefetch"));
-    if (access == "stream" && cached_rows < n && validation_workers > 1 &&
-        Rf_isLogical(prefetch_option) && Rf_xlength(prefetch_option) == 1 &&
-        LOGICAL(prefetch_option)[0] == TRUE) {
+    if (multi && access == "stream") {
+      positioned_ids = std::make_unique<PositionedGraphFile>(
+        indices_path, 4 * compact_edges);
+    } else if (prefetch_ids && access == "stream" && cached_rows < n &&
+               validation_workers > 1) {
       io_workers = static_cast<unsigned>(std::min(3, validation_workers - 1));
-      const auto requested = Rf_GetOption1(
-        Rf_install("fastEmbedR.experimental_cuda_tsne_id_prefetch_workers"));
-      if (!Rf_isNull(requested)) {
-        if ((!Rf_isInteger(requested) && !Rf_isReal(requested)) ||
-            Rf_xlength(requested) != 1)
-          Rcpp::stop("CUDA t-SNE prefetch workers must be a single integer.");
-        const double count = Rf_asReal(requested);
-        if (!std::isfinite(count) || count != std::floor(count) ||
-            count < 1 || count > io_workers)
-          Rcpp::stop("CUDA t-SNE prefetch exceeds the available workers.");
-        io_workers = static_cast<unsigned>(count);
-      }
       positioned_ids = std::make_unique<PositionedGraphFile>(
         indices_path, 4 * compact_edges);
     } else {
@@ -10033,9 +10117,11 @@ List massive_tsne_optimize_cuda_cpp(
   } restore{massive_cuda_device_cpp()};
   massive_cuda_select_cpp(devices[0]);
   void* raw = nullptr;
+  std::uint64_t direct_grid_bytes = 0;
 #ifdef FASTEMBEDR_HAS_NCCL
   if (multi) raw = fastembedr_massive_tsne_multigpu_create(
-    n, dims, edge_capacity, devices.begin(), devices.size());
+    n, dims, edge_capacity, devices.begin(), devices.size(),
+    nullptr, direct ? cached_rows : -1, &direct_grid_bytes, true);
 #endif
   if (!multi) raw = fastembedr_massive_tsne_cuda_create(
     n, dims, edge_capacity);
@@ -10064,12 +10150,40 @@ List massive_tsne_optimize_cuda_cpp(
   std::vector<double> attraction_edges(devices.size(), 0.0);
   const auto owner_rows = static_cast<std::uint64_t>(
     (n - 1) / devices.size() + 1);
+  std::vector<TsneOwnerCache> owners(devices.size());
+  std::vector<double> cache_bytes(devices.size(), 0);
+  double largest_cache = 0;
 #ifdef FASTEMBEDR_HAS_NCCL
   std::vector<std::unique_ptr<CsrGraphSource>> rank_graphs;
-  if (multi) {
+  if (multi && !direct) {
+    std::vector<unsigned long long> counts(devices.size());
+    // A short final batch and an edge-limited batch can both occur
+    // within one block. Bound the replay directory as well as the data.
+    const auto batch_limit = (1u << 17) / devices.size();
+    const auto edge_limit = std::min<std::uint64_t>(graph->edges(),
+      std::uint64_t(edge_capacity) * batch_limit);
+    const auto cap = total - start_iter > 1 && graph_cache_budget > 0 ?
+      std::uint64_t(std::min(graph_cache_budget / 12, double(edge_limit))) : 0;
     for (int rank = 0; rank < devices.size(); ++rank) {
       rank_graphs.emplace_back(std::make_unique<CsrGraphSource>(
         offsets_path, indices_path, weights_path, n, access));
+      const auto begin = rank * owner_rows;
+      const auto end = std::min(graph->vertices(), begin + owner_rows);
+      owners[rank] = tsne_owner_cache(begin, end, cap, graph->edges(),
+        [&](auto row) { return graph->offset(row); });
+      counts[rank] = owners[rank].edges;
+      cache_bytes[rank] = 12.0 * counts[rank];
+      largest_cache = std::max(largest_cache, cache_bytes[rank]);
+    }
+    if (largest_cache) {
+      const int admitted = fastembedr_massive_tsne_multigpu_cache_begin(
+        context.get(), counts.data());
+      if (admitted < 0) massive_tsne_cuda_check(1);
+      if (!admitted) {
+        largest_cache = 0;
+        owners.assign(devices.size(), TsneOwnerCache{});
+        cache_bytes.assign(devices.size(), 0);
+      }
     }
   }
 #endif
@@ -10079,15 +10193,20 @@ List massive_tsne_optimize_cuda_cpp(
   int reverse_rows = 0;
   double reverse_bytes = 0;
   double compact_prepare_seconds = 0.0;
+  int stream_owners = 0, total_cached_rows = 0;
   double graph_upload_bytes = 0.0;
   if (direct) {
     std::vector<std::uint32_t> validation_buffer(
       positioned_ids || !corrected.empty() ?
       std::min(n, validation_rows) * kTsneCompactDegree : 0);
-    massive_tsne_cuda_check(fastembedr_massive_tsne_cuda_ids_prepare(
-      context.get(), cached_rows));
+    if (!multi) massive_tsne_cuda_check(
+      fastembedr_massive_tsne_cuda_ids_prepare(context.get(), cached_rows));
     for (int first = 0; first < n;) {
-      const auto end = first < cached_rows ? cached_rows : n;
+      const auto start = first / owner_rows * owner_rows;
+      const auto last = std::min<std::uint64_t>(n, start + owner_rows);
+      const auto cached_end = std::min(last, start + cached_rows);
+      if (first == start && cached_end < last) ++stream_owners;
+      const int end = first < cached_end ? cached_end : last;
       const auto rows = std::min(validation_rows, end - first);
       const auto pos = std::uint64_t(first) * kTsneCompactDegree;
       const auto bytes = std::uint64_t(rows) * kTsneCompactDegree * 4;
@@ -10103,35 +10222,42 @@ List massive_tsne_optimize_cuda_cpp(
       }
       corrected.apply_compact_ids(validation_buffer.data(), first, rows);
       std::atomic<bool> valid{true};
-      parallel_rows(rows, validation_workers,
+      parallel_rows(rows, std::min(validation_workers, 4),
         [&](std::uint64_t begin, std::uint64_t end, int) {
         const auto* seed = reinterpret_cast<const std::uint32_t*>(ids);
         if (!tsne_compact_ids_valid(seed + begin * kTsneCompactDegree,
               first + begin, end - begin, n)) valid = false;
       });
       if (!valid) Rcpp::stop("Invalid or repeated compact t-SNE neighbor ID.");
-      if (first < cached_rows) {
+      if (first < cached_end) {
+        void* owner = context.get();
+#ifdef FASTEMBEDR_HAS_NCCL
+        if (multi) owner = fastembedr_massive_tsne_multigpu_ids_owner(
+          context.get(), first / owner_rows);
+#endif
+        if (!owner) massive_tsne_cuda_check(1);
         massive_tsne_cuda_check(fastembedr_massive_tsne_cuda_ids_upload(
-          context.get(), first, rows, ids));
+          owner, first, rows, ids));
         graph_upload_bytes += bytes;
+        total_cached_rows += rows;
       }
       first += rows;
       Rcpp::checkUserInterrupt();
     }
-    massive_tsne_cuda_check(fastembedr_massive_tsne_cuda_ids_reverse(
-      context.get(), graph_cache_budget, total - start_iter, &reverse_rows,
-      &reverse_bytes));
+    if (!multi) massive_tsne_cuda_check(
+      fastembedr_massive_tsne_cuda_ids_reverse(context.get(),
+        graph_cache_budget, total - start_iter, &reverse_rows, &reverse_bytes));
     compact_prepare_seconds = std::chrono::duration<double>(
       std::chrono::steady_clock::now() - started).count();
   }
   std::unique_ptr<TsneIdPrefetch> prefetch;
-  if (positioned_ids) {
+  if (positioned_ids && !multi) {
     prefetch = std::make_unique<TsneIdPrefetch>([&](const TsneIdRead& read) {
       positioned_ids->read_at(read.offset, read.bytes, read.pointer);
     }, io_workers);
   }
   double compact_read_wait = 0.0, compact_slot_wait = 0.0;
-  double compact_stream_bytes = 0.0;
+  double compact_stream_bytes = 0.0, owner_reads = 0.0;
   constexpr double cache_bytes_per_edge = 12;
   const bool cache_fits_budget = graph_cache_budget < 0 ||
     graph_edges <= graph_cache_budget / cache_bytes_per_edge;
@@ -10203,23 +10329,37 @@ List massive_tsne_optimize_cuda_cpp(
 #ifdef FASTEMBEDR_HAS_NCCL
     if (multi) {
       const auto owner_started = std::chrono::steady_clock::now();
-      std::vector<std::future<TsneRankProgress>> pending;
-      for (int rank = 0; rank < devices.size(); ++rank) {
-        pending.emplace_back(std::async(std::launch::async,
-          [&, rank]() {
-            return massive_tsne_rank_attraction(*rank_graphs[rank],
-              context.get(), rank, owner_rows, edge_capacity,
-              phase_exag);
-          }));
+      const int ranks = static_cast<int>(devices.size());
+      const int readers = std::min(ranks, validation_workers);
+      std::vector<TsneRankProgress> work(ranks);
+      std::vector<std::future<void>> pending;
+      for (int lane = 0; lane < readers; ++lane) {
+        pending.emplace_back(std::async(std::launch::async, [&, lane]() {
+          for (int rank = lane; rank < ranks; rank += readers) {
+            work[rank] = direct ?
+              massive_tsne_rank_ids(context.get(), rank, n, owner_rows,
+                cached_rows, edge_capacity, phase_exag, positioned_ids.get(),
+                compact.get(), corrected) :
+              massive_tsne_rank_attraction(*rank_graphs[rank], context.get(),
+                rank, owner_rows, edge_capacity, phase_exag,
+                owners[rank], iter > start_iter);
+          }
+        }));
       }
+      for (auto& task : pending) task.get();
       double graph_peak = 0;
       double attraction_peak = 0;
       for (int rank = 0; rank < devices.size(); ++rank) {
-        const auto progress = pending[rank].get();
+        const auto& progress = work[rank];
         graph_peak = std::max(graph_peak, progress.graph_seconds);
         attraction_peak = std::max(attraction_peak,
           progress.attraction_seconds);
         attraction_edges[rank] += progress.edges;
+        if (direct) compact_stream_bytes += progress.bytes;
+        graph_upload_bytes += progress.bytes;
+        owner_reads += progress.reads;
+        compact_slot_wait += progress.slot_seconds;
+        if (direct) compact_read_wait += progress.graph_seconds;
       }
       graph_visit_seconds += graph_peak;
       attraction_sync_seconds += attraction_peak;
@@ -10432,10 +10572,6 @@ List massive_tsne_optimize_cuda_cpp(
         ((iter + 1) % checkpoint_every == 0 || iter + 1 == total)) {
       const auto snapshot = output_path + ".iter_" +
         std::to_string(iter + 1) + ".state.f32";
-#ifdef FASTEMBEDR_HAS_NCCL
-      if (multi) massive_tsne_cuda_check(
-        fastembedr_massive_tsne_multigpu_gather_state(context.get()));
-#endif
       massive_tsne_cuda_write(context.get(), snapshot, n,
                               dims, 3,
                               multi);
@@ -10456,7 +10592,8 @@ List massive_tsne_optimize_cuda_cpp(
   if (multi) for (int rank = 0; rank < devices.size(); ++rank) {
     const auto first = static_cast<std::uint64_t>(rank) * owner_rows;
     const auto last = std::min<std::uint64_t>(n, first + owner_rows);
-    expected_edges[rank] = static_cast<double>(
+    expected_edges[rank] = static_cast<double>(direct ?
+      (last - first) * kTsneCompactDegree :
       graph->offset(last) - graph->offset(first)) *
       (total - start_iter);
     if (attraction_edges[rank] != expected_edges[rank]) Rcpp::stop(
@@ -10472,6 +10609,30 @@ List massive_tsne_optimize_cuda_cpp(
     std::chrono::steady_clock::now() - started).count();
   const int grid = dims == 3 ? (n < 5000 ? 16 : 64) :
     fastembedr_cuda_opentsne_fft_grid_size(n);
+  const auto rows = tsne_repulsion_rows(n, devices.size(),
+    direct_grid_bytes != 0);
+  List grid_work;
+#ifdef FASTEMBEDR_HAS_NCCL
+  if (direct_grid_bytes) {
+    const auto ranks = std::size_t(devices.size());
+    std::vector<double> seconds(ranks), times(11 + 5 * ranks);
+    massive_tsne_cuda_check(
+      fastembedr_massive_tsne_multigpu_attraction_seconds(
+        context.get(), ranks, seconds.data(), times.data()));
+    const auto* first = times.data() + 2;
+    grid_work = List::create(
+      Rcpp::Named("deposition_rows") = rows,
+      Rcpp::Named("reduce_input_bytes_per_device") = 24.0 * grid * grid,
+      Rcpp::Named("broadcast_bytes") = double(direct_grid_bytes),
+      Rcpp::Named("deposition_seconds") = times[4 + 5 * ranks],
+      Rcpp::Named("pack_seconds") = times[0],
+      Rcpp::Named("broadcast_seconds") = times[1],
+      Rcpp::Named("interpolation_update_seconds") =
+        Rcpp::NumericVector(first, first + ranks),
+      Rcpp::Named("layout_gather_seconds") =
+        Rcpp::NumericVector(first + ranks, first + 2 * ranks));
+  }
+#endif
   return List::create(
     Rcpp::Named("backend_used") = multi ?
       "native_cuda_fft_graph_coordinated_nccl" :
@@ -10480,8 +10641,8 @@ List massive_tsne_optimize_cuda_cpp(
     Rcpp::Named("repulsion") = "fft_grid_cuda_cufft",
     Rcpp::Named("fft_grid_size") = grid,
     Rcpp::Named("fft_ownership") = "coordinator_global_fft",
-    Rcpp::Named("per_device_repulsion_rows") =
-      tsne_repulsion_rows(n, devices.size()),
+    Rcpp::Named("per_device_repulsion_rows") = rows,
+    Rcpp::Named("owner_grid") = grid_work,
     Rcpp::Named("iterations") = total,
     Rcpp::Named("resumed_from_iteration") = start_iter,
     Rcpp::Named("n_threads") = 1,
@@ -10491,19 +10652,26 @@ List massive_tsne_optimize_cuda_cpp(
     Rcpp::Named("owner_wall_seconds") = owner_wall_seconds,
     Rcpp::Named("device_graph_cache_bytes") =
       direct ? 4.0 * cached_rows * kTsneCompactDegree + reverse_bytes :
-      coo_cache ? 12.0 * graph_edges : 8.0 * csr_capacity,
+      multi ? largest_cache : coo_cache ? 12.0 * graph_edges :
+      8.0 * csr_capacity,
+    Rcpp::Named("weighted_cache_bytes_per_device") = cache_bytes,
+    Rcpp::Named("optimizer_state_bytes_per_device") =
+      8.0 * dims * owner_rows,
+    Rcpp::Named("layout_host_upload_bytes") = 4.0 * dims * n,
     Rcpp::Named("compact_ids") = direct,
     Rcpp::Named("neighbor_corrections_applied") = !corrected.empty(),
-    Rcpp::Named("compact_cached_rows") = cached_rows,
+    Rcpp::Named("compact_stream_owners") = stream_owners,
+    Rcpp::Named("compact_cached_rows") = total_cached_rows,
     Rcpp::Named("reverse_rows") = reverse_rows,
     Rcpp::Named("reverse_bytes") = reverse_bytes,
     Rcpp::Named("compact_prepare_seconds") = compact_prepare_seconds,
     Rcpp::Named("compact_graph_io") = List::create(
       Rcpp::Named("prefetch") = prefetch != nullptr,
       Rcpp::Named("streamed_bytes") = compact_stream_bytes,
-      Rcpp::Named("workers") = io_workers,
+      Rcpp::Named("workers") = multi && direct ?
+        std::min(stream_owners, validation_workers) : io_workers,
       Rcpp::Named("read_requests") = prefetch ?
-        double(prefetch->requests()) : 0.0,
+        double(prefetch->requests()) : owner_reads,
       Rcpp::Named("max_in_flight") = prefetch ?
         double(prefetch->max_in_flight()) : 0.0,
       Rcpp::Named("read_wait_seconds") = compact_read_wait,
@@ -12339,7 +12507,8 @@ NumericVector pca_streamed_means(MatrixSource& source,
                                   int chunk_rows,
                                   int workers,
                                   bool center,
-                                  std::vector<float>& block) {
+                                  std::vector<float>& block,
+                                  int readers = 1) {
   const auto n = source.nrow();
   const auto p = source.ncol();
   NumericVector means(p);
@@ -12347,11 +12516,18 @@ NumericVector pca_streamed_means(MatrixSource& source,
   std::vector<std::vector<double>> local_mean(
     workers, std::vector<double>(p, 0)
   );
+  ParallelExecutor pool(workers);
   for (std::uint64_t start = 0; start < n; start += chunk_rows) {
     const auto count = std::min<std::uint64_t>(chunk_rows, n - start);
-    source.read_rows(start, count, block.data());
-    parallel_rows(count, workers, [&](std::uint64_t begin,
-                                      std::uint64_t end, int worker) {
+    auto read = [&](std::int64_t begin, std::int64_t end, int) {
+      source.read_rows(start + begin, end - begin, block.data() + begin * p);
+    };
+    pool.run(count, readers, read);
+    // Keep the original per-worker summation order, even for a short tail.
+    const int active = std::min<std::uint64_t>(count, workers);
+    auto sum = [&](std::int64_t, std::int64_t, int worker) {
+      const auto begin = count * worker / active;
+      const auto end = count * (worker + 1) / active;
       auto& sums = local_mean[worker];
       for (auto row = begin; row < end; ++row) {
         const float* values = block.data() + row * p;
@@ -12359,7 +12535,8 @@ NumericVector pca_streamed_means(MatrixSource& source,
           sums[col] += values[col];
         }
       }
-    });
+    };
+    pool.run(active, active, sum);
     Rcpp::checkUserInterrupt();
   }
   for (const auto& sums : local_mean) {
@@ -12750,15 +12927,24 @@ List massive_pca_covariance_cuda_cpp(List spec,
                                      double completed_rows = 0,
                                      SEXP saved_cross = R_NilValue,
                                      SEXP progress = R_NilValue,
-                                     int checkpoint_every = 0) {
+                                     int checkpoint_every = 0,
+                                     SEXP devices = R_NilValue) {
   auto source = make_source(spec);
   check_massive_pca_source(*source, chunk_rows, n_threads, 2048);
   const auto n = source->nrow();
   const int p = static_cast<int>(source->ncol());
   const int workers = std::min(n_threads, chunk_rows);
+  const bool distributed = devices != R_NilValue;
+  if (distributed && (saved_means != R_NilValue || checkpoint_every ||
+      saved_cross != R_NilValue || completed_rows != 0)) {
+    Rcpp::stop("Ordered CUDA PCA needs a fresh covariance pass.");
+  }
+  const auto ids = distributed ? Rcpp::as<std::vector<int>>(devices) :
+    std::vector<int>();
+  const int readers = pca_file_readers(*source, ids.size(), n_threads);
   std::vector<float> block(checked_product(chunk_rows, p));
   NumericVector means = saved_means == R_NilValue ?
-    pca_streamed_means(*source, chunk_rows, workers, center, block) :
+    pca_streamed_means(*source, chunk_rows, workers, center, block, readers) :
     Rcpp::as<NumericVector>(saved_means);
   if (means.size() != p ||
       std::any_of(means.begin(), means.end(),
@@ -12769,28 +12955,12 @@ List massive_pca_covariance_cuda_cpp(List spec,
   for (int col = 0; col < p; ++col) {
     center_float[col] = static_cast<float>(means[col]);
   }
-  using CudaContext = std::unique_ptr<void, decltype(
-    &fastembedr_massive_pca_cuda_destroy)>;
-  CudaContext context(fastembedr_massive_pca_cuda_create(
-    chunk_rows, p, 0, center_float.data(), nullptr, nullptr
-  ), fastembedr_massive_pca_cuda_destroy);
-  if (!context) {
-    Rcpp::stop(fastembedr_massive_pca_cuda_error());
-  }
-  std::vector<float> chunk_cross(checked_product(p, p));
   std::uint64_t first = 0;
   auto cross = pca_cross_state(saved_cross, completed_rows, n,
     chunk_rows, p, 1, progress, checkpoint_every, first);
   std::uint64_t blocks = 0;
-  for (std::uint64_t start = first; start < n; start += chunk_rows) {
-    const int count = static_cast<int>(std::min<std::uint64_t>(
-      chunk_rows, n - start
-    ));
-    source->read_rows(start, count, block.data());
-    if (fastembedr_massive_pca_cuda_cross(
-          context.get(), block.data(), count, chunk_cross.data())) {
-      Rcpp::stop(fastembedr_massive_pca_cuda_error());
-    }
+  auto commit = [&](std::uint64_t start, int count,
+                    const std::vector<float>& chunk_cross) {
     for (std::size_t i = 0; i < cross.size(); ++i) {
       cross[i] += chunk_cross[i];
     }
@@ -12800,7 +12970,9 @@ List massive_pca_covariance_cuda_cpp(List spec,
       pca_cross_checkpoint(progress, start + count, cross, p, 1);
     }
     Rcpp::checkUserInterrupt();
-  }
+  };
+  const auto rows = fastembedr::ordered_pca_cuda(*source, first, chunk_rows,
+    p, 0, center_float.data(), nullptr, nullptr, ids, block, commit, readers);
   if (Rcpp::as<std::string>(spec["format"]) != "memory_float32")
     Rcpp::Rcout << "  CUDA PCA covariance pass: 100%\n";
   NumericMatrix covariance(p, p);
@@ -12813,8 +12985,10 @@ List massive_pca_covariance_cuda_cpp(List spec,
       covariance(other, col) = value;
     }
   }
-  return List::create(Rcpp::Named("center") = means,
-                      Rcpp::Named("covariance") = covariance);
+  List result = List::create(Rcpp::Named("center") = means,
+    Rcpp::Named("covariance") = covariance);
+  if (distributed) result["device_rows"] = rows;
+  return result;
 }
 
 // Saving the caller's device must not query VRAM on an unselected GPU.
@@ -12985,7 +13159,8 @@ SEXP massive_pca_project_cuda_cpp(List spec,
                                    int chunk_rows,
                                    double start_row = 0,
                                    SEXP progress = R_NilValue,
-                                   bool resume = false) {
+                                   bool resume = false,
+                                   SEXP devices = R_NilValue) {
   auto source = make_source(spec);
   const auto n = source->nrow();
   const int p = static_cast<int>(source->ncol());
@@ -13015,15 +13190,12 @@ SEXP massive_pca_project_cuda_cpp(List spec,
   for (std::size_t i = 0; i < components.size(); ++i) {
     components[i] = static_cast<float>(loadings[i]);
   }
-  using CudaContext = std::unique_ptr<void, decltype(
-    &fastembedr_massive_pca_cuda_destroy)>;
-  CudaContext context(fastembedr_massive_pca_cuda_create(
-    chunk_rows, p, rank, center_float.data(), scale_float.data(),
-    components.data()
-  ), fastembedr_massive_pca_cuda_destroy);
-  if (!context) Rcpp::stop(fastembedr_massive_pca_cuda_error());
+  const bool distributed = devices != R_NilValue;
+  if (distributed && (resident || first || resume || progress != R_NilValue))
+    Rcpp::stop("Ordered CUDA PCA needs a fresh output file.");
+  const auto ids = distributed ? Rcpp::as<std::vector<int>>(devices) :
+    std::vector<int>();
   std::vector<float> block(checked_product(chunk_rows, p));
-  std::vector<float> scores(checked_product(chunk_rows, rank));
   std::unique_ptr<Float32Sink> sink;
   Rcpp::RObject result;
   int* payload = nullptr;
@@ -13036,15 +13208,8 @@ SEXP massive_pca_project_cuda_cpp(List spec,
     sink.reset(new Float32Sink(output,
       checked_product(checked_product(first, rank), 4), expected, resume));
   }
-  for (std::uint64_t start = first; start < n; start += chunk_rows) {
-    const int count = static_cast<int>(std::min<std::uint64_t>(
-      chunk_rows, n - start
-    ));
-    source->read_rows(start, count, block.data());
-    if (fastembedr_massive_pca_cuda_project(
-          context.get(), block.data(), count, scores.data())) {
-      Rcpp::stop(fastembedr_massive_pca_cuda_error());
-    }
+  auto commit = [&](std::uint64_t start, int count,
+                    const std::vector<float>& scores) {
     if (resident) {
       for (int col = 0; col < rank; ++col) {
         for (int row = 0; row < count; ++row) {
@@ -13060,7 +13225,14 @@ SEXP massive_pca_project_cuda_cpp(List spec,
       checkpoint_output(*sink, progress, start + count);
     }
     Rcpp::checkUserInterrupt();
-  }
+  };
+  const int workers = distributed && spec.containsElementNamed("n_threads") ?
+    Rcpp::as<int>(spec["n_threads"]) : 1;
+  const int readers = pca_file_readers(*source, ids.size(), workers);
+  const auto rows = fastembedr::ordered_pca_cuda(*source, first, chunk_rows,
+    p, rank, center_float.data(), scale_float.data(), components.data(),
+    ids, block, commit, readers);
+  if (distributed) result = Rcpp::wrap(rows);
   if (sink) {
     Rcpp::Rcout << "  CUDA PCA projection pass: 100%\n";
     sink->finish(expected);

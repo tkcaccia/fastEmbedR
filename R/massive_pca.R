@@ -267,9 +267,9 @@ massive_pca_resources <- function(source, rank, n.cores,
         width <- if (massive_pca_covariance_route(p, backend)) rank else
             min(p, rank + 16)
         gpu_fixed <- massive_pca_gpu_fixed_bytes(p, rank)
-        gpu_per_row <- 4 * (p + width)
-        gpu_max <- floor((0.65 * gpu$free_bytes - gpu_fixed) /
-            gpu_per_row)
+        budget <- min(.65 * gpu$free_bytes, massive_pca_device_limit(
+            memory_limit))
+        gpu_max <- floor((budget - gpu_fixed) / (4 * (p + width)))
         if (!is.finite(gpu_max) || gpu_max < 1)
             stop("CUDA PCA buffers exceed the free-VRAM budget.",
                 call. = FALSE)
@@ -282,7 +282,7 @@ massive_pca_resources <- function(source, rank, n.cores,
         input_resident_bytes = source_bytes,
         memory_limit_bytes = limit)
     if (!is.null(gpu)) {
-        result$peak_vram_bytes <- gpu_fixed + gpu_per_row * rows
+        result$peak_vram_bytes <- gpu_fixed + 4 * (p + width) * rows
         result$free_vram_bytes <- gpu$free_bytes
         result$gpu_device <- gpu$device
     }
@@ -367,24 +367,33 @@ massive_pca_covariance_metal <- function(source, chunk_rows, center) {
         metal_allocated_bytes_observed = allocated)
 }
 
-massive_pca_decomposition <- function(source, rank, center, scale,
-        resources, n.cores, backend, seed, saved_stats = NULL) {
-    if (!massive_pca_covariance_route(source$ncol, backend)) {
-        return(massive_pca_wide_decomposition(source, rank, center,
-            scale, resources, n.cores, seed, backend, saved_stats))
-    }
+massive_pca_statistics <- function(source, rank, center,
+        resources, n.cores, backend, saved_stats) {
     covariance_fn <- if (backend == "cuda") {
         massive_pca_covariance_cuda_cpp
     } else massive_pca_covariance_cpp
-    started <- proc.time()[[3L]]
-    stats <- if (is.list(saved_stats)) saved_stats else if (
-            length(resources$gpu_devices %||% integer()) > 1L) {
+    if (is.list(saved_stats)) return(saved_stats)
+    if (!is.null(resources$ordered_cuda_devices)) {
+        covariance_fn(source, resources$chunk_rows, n.cores,
+            center, devices = resources$ordered_cuda_devices)
+    } else if (length(resources$gpu_devices %||% integer()) > 1L) {
         massive_pca_covariance_devices(source, rank, center, resources)
     } else if (backend == "metal") {
         massive_pca_covariance_metal(source, resources$chunk_rows,
             center)
     } else covariance_fn(source, resources$chunk_rows, n.cores,
         center, saved_stats)
+}
+
+massive_pca_decomposition <- function(source, rank, center, scale,
+        resources, n.cores, backend, seed, saved_stats = NULL) {
+    if (!massive_pca_covariance_route(source$ncol, backend)) {
+        return(massive_pca_wide_decomposition(source, rank, center,
+            scale, resources, n.cores, seed, backend, saved_stats))
+    }
+    started <- proc.time()[[3L]]
+    stats <- massive_pca_statistics(source, rank, center,
+        resources, n.cores, backend, saved_stats)
     covariance_done <- proc.time()[[3L]]
     deviations <- if (scale) sqrt(diag(stats$covariance)) else {
         rep(1, source$ncol)
@@ -403,7 +412,12 @@ massive_pca_decomposition <- function(source, rank, center, scale,
             (source$nrow - 1)),
         timing = c(covariance = covariance_done - started,
             decomposition = proc.time()[[3L]] - covariance_done))
-    if (!is.null(stats$fit_devices)) {
+    if (!is.null(resources$ordered_cuda_devices)) {
+        fit$fit_devices <- resources$ordered_cuda_devices
+        fit$fit_device_rows <- massive_pca_ordered_rows(
+            source, resources, stats$device_rows)
+        fit$fit_statistics_backend <- "ordered_cuda_covariance"
+    } else if (!is.null(stats$fit_devices)) {
         fit$fit_devices <- stats$fit_devices
         fit$fit_per_device <- stats$fit_per_device
         fit$fit_statistics_backend <- "distributed_cuda_covariance"
@@ -1117,7 +1131,14 @@ massive_pca_prepare <- function(x, path, rank, center, scale,
 
 massive_pca_project <- function(x, path, fit, resources, workers,
         backend, prepared, devices, memory_limit, checkpoint, resume) {
-    if (length(devices) > 1L) {
+    if (!is.null(resources$ordered_cuda_devices)) {
+        x$n_threads <- workers
+        rows <- massive_pca_project_cuda_cpp(x, path, fit$loadings,
+            fit$center, fit$scale, resources$chunk_rows, devices = devices)
+        resources$projection_device_rows <- massive_pca_ordered_rows(
+            x, resources, rows)
+        resources$gpu_devices <- devices
+    } else if (length(devices) > 1L) {
         resources <- massive_pca_project_devices(x, path, fit,
             resources, memory_limit, devices, checkpoint, resume)
     } else if (backend == "cuda") {
@@ -1381,14 +1402,13 @@ run_massive_pca <- function(x, ncomp, xtest, center, scale, backend,
     if (backend == "metal" && workers != 1L) stop(
         "Metal streamed PCA requires `n.cores = 1`.",
         call. = FALSE)
-    resources <- massive_pca_resources(x, rank, workers,
-        chunk_rows, memory_limit, backend)
-    if (length(devices) > 1L) resources$gpu_devices <- devices
+    resources <- massive_pca_device_plan(x, rank, workers, chunk_rows,
+        memory_limit, backend, devices, checkpoint)
     path <- massive_pca_output(output, resources$output_bytes,
         x$ncol, rank, resume)
     massive_pca_preflight_test(xtest, path, rank, checkpoint)
     massive_pca_preflight_init(path, x$nrow, rank, tsne_init)
-    if (length(devices) > 1L) massive_pca_shards_check(x, path,
+    if (length(resources$gpu_devices) > 1L) massive_pca_shards_check(x, path,
         rank, resources$output_bytes, devices, resume)
     massive_pca_report(x, rank, backend, workers, resources)
     started <- proc.time()[[3L]]

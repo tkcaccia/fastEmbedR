@@ -91,6 +91,7 @@ jobs:
           bash -n .github/scripts/run-hardware-validation.sh
           Rscript -e 'parse(file = ".github/scripts/validate-hardware.R")'
       - name: Probe installed Metal backend outside R CMD check
+        id: metal-probe
         if: runner.os == 'macOS'
         continue-on-error: true
         shell: bash
@@ -101,15 +102,13 @@ jobs:
           test "${#tarballs[@]}" -eq 1
           test -f "${tarballs[0]}"
           R CMD INSTALL --library="$probe_lib" "${tarballs[0]}"
-          FASTEMBEDR_PROBE_LIB="$probe_lib" Rscript -e '
-            .libPaths(c(Sys.getenv("FASTEMBEDR_PROBE_LIB"), .libPaths()))
-            set.seed(27)
-            x <- matrix(rnorm(96 * 6), nrow = 96)
-            fit <- fastEmbedR::precompute_knn(
-              x, k = 7L, backend = "metal")
-            stopifnot(identical(fit$execution_backend, "metal"))
-            cat("Installed package Metal KNN passed outside check.\n")
-          '
+          export FASTEMBEDR_PROBE_LIB="$probe_lib"
+          system_profiler SPDisplaysDataType
+          failed=0
+          for operation in knn umap tsne2 tsne3; do
+            Rscript .github/scripts/probe-metal.R "$operation" || failed=1
+          done
+          exit "$failed"
       - name: Check
         shell: Rscript {0}
         run: |
@@ -124,3 +123,6 @@ jobs:
             args = c("--no-manual", "--as-cran"),
             error_on = "warning"
           )
+      - name: Require all installed Metal probes
+        if: steps.metal-probe.outcome == 'failure'
+        run: exit 1

@@ -47,7 +47,11 @@ extern "C" int fastembedr_cuda_opentsne_fft_grid_size(int vertices);
 extern "C" void* fastembedr_massive_tsne_multigpu_create(
     int vertices, int dimensions, int edge_capacity,
     const int* devices,
-    int device_count, struct TsneTeamSetup* setup = nullptr);
+    int device_count, struct TsneTeamSetup* setup,
+    int compact_cache_rows, std::uint64_t* direct_grid_bytes = nullptr,
+    bool file_backed = false);
+extern "C" void* fastembedr_massive_tsne_multigpu_ids_owner(
+    void* context, int rank);
 extern "C" void fastembedr_massive_tsne_multigpu_destroy(
     void* context);
 extern "C" int fastembedr_massive_tsne_multigpu_upload(
@@ -69,11 +73,12 @@ extern "C" int fastembedr_massive_tsne_multigpu_begin(
     void* context);
 extern "C" int fastembedr_massive_tsne_multigpu_repulsion_ms(
     void* context, float* elapsed_ms);
-// grid_times has 8 + 5 * count entries. Pack and broadcast precede
+// grid_times has 11 + 5 * count entries. Pack and broadcast precede
 // interpolation with update, gather, join, advance bounds and bin vectors,
 // then slice returns, FFT wait, deposition, lookahead count and the
 // count of normalizations that read the packed tail directly. The last
-// entry counts sums scheduled on grid streams alongside attraction.
+// four entries count asynchronous sums, delta steps, raw steps and
+// layout bytes sent per rank.
 extern "C" int fastembedr_massive_tsne_multigpu_attraction_seconds(
     void* context, int count, double* seconds, double* grid_times);
 extern "C" int fastembedr_massive_tsne_multigpu_cache_begin(
@@ -86,8 +91,6 @@ extern "C" int fastembedr_massive_tsne_multigpu_attract(
 extern "C" int fastembedr_massive_tsne_multigpu_finish(
     void* context, float learning_rate, float momentum,
     float min_gain, float max_step_norm, bool another_step = false);
-extern "C" int fastembedr_massive_tsne_multigpu_gather_state(
-    void* context);
 extern "C" int fastembedr_massive_tsne_multigpu_download(
     void* context, int field, int first, int rows, float* values);
 #endif
