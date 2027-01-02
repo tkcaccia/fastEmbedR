@@ -296,14 +296,7 @@ massive_louvain_signature <- function(graph, path, controls,
         chunk_rows, memory_limit) {
     path <- file.path(normalizePath(dirname(path), mustWork = TRUE),
         basename(path))
-    dll <- getLoadedDLLs()[["fastEmbedR"]]
-    if (is.null(dll)) stop(
-        "Cannot identify the native Louvain implementation.",
-        call. = FALSE)
-    native <- unname(tools::md5sum(dll[["path"]]))
-    if (is.na(native)) stop(
-        "Cannot hash the native Louvain implementation.",
-        call. = FALSE)
+    native <- massive_native_hash(getLoadedDLLs()[["fastEmbedR"]])
     massive_checkpoint_signature(list(version = 1L, path = path,
         graph = graph$file_identity, vertices = graph$n_vertices,
         edges = graph$n_edges, controls = controls,

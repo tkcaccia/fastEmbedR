@@ -183,3 +183,23 @@ test_that("HNSW shard-boundary resume pins the faissR library", {
         massive_faissr_identity = function() changed,
         .package = "fastEmbedR"), "checkpoint")
 })
+
+test_that("library identity follows the loaded handle and file", {
+    path <- tempfile()
+    on.exit(unlink(path))
+    dll <- list(name = "fixture", path = path, handle = new.env())
+    writeBin(as.raw(1:4), path)
+    initial <- unname(tools::md5sum(path))
+    expect_identical(massive_native_hash(dll), initial)
+    expect_identical(massive_native_hash(dll), initial)
+    # Metadata can change while the binary stays the same.
+    Sys.setFileTime(path, Sys.time() - 120)
+    expect_identical(massive_native_hash(dll), initial)
+    writeBin(as.raw(4:1), path)
+    expect_error(massive_native_hash(dll), "Restart R")
+    dll$handle <- new.env()
+    expect_identical(massive_native_hash(dll), unname(tools::md5sum(path)))
+    unlink(path)
+    expect_error(massive_native_hash(dll))
+    expect_error(massive_native_hash(NULL), "not loaded")
+})

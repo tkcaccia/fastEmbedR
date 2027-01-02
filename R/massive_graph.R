@@ -703,12 +703,7 @@ massive_umap_fuzzy_preflight <- function(x, output, memory_limit,
 
 massive_graph_sort_signature <- function(x, plan, method,
         perplexity, workers, checkpoint_every) {
-    dll <- getLoadedDLLs()[["fastEmbedR"]]
-    if (is.null(dll)) stop(
-        "Cannot identify the native graph sorter.", call. = FALSE)
-    native <- unname(tools::md5sum(dll[["path"]]))
-    if (is.na(native)) stop(
-        "Cannot hash the native graph sorter.", call. = FALSE)
+    native <- massive_native_hash(getLoadedDLLs()[["fastEmbedR"]])
     massive_checkpoint_signature(list(version = 1L,
         input = massive_graph_preparation_identity(x),
         n_vertices = x$n_vertices, k = x$k, output = plan$prefix,

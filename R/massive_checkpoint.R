@@ -79,15 +79,33 @@ massive_checkpoint_signature <- function(value) {
     result
 }
 
+# Reuse only the loaded library fingerprint. Data and checkpoint payloads
+# must still be checked on every call. Each R process has its own cache.
+massive_native_hash <- local({
+    cache <- new.env(parent = emptyenv())
+    function(dll) {
+        if (is.null(dll)) stop("Native library is not loaded.",
+            call. = FALSE)
+        name <- dll[["name"]]
+        path <- dll[["path"]]
+        handle <- dll[["handle"]]
+        files <- massive_checkpoint_input_files_identity(path)
+        old <- cache[[name]]
+        same <- !is.null(old) && identical(old$handle, handle)
+        if (same && identical(old$files, files)) return(old$hash)
+        hash <- unname(tools::md5sum(path))
+        if (is.na(hash) || (same && !identical(old$hash, hash)) ||
+            !identical(files, massive_checkpoint_input_files_identity(path))) {
+            stop("Cannot verify the loaded ", name,
+                " library. Restart R.", call. = FALSE)
+        }
+        cache[[name]] <- list(handle = handle, files = files, hash = hash)
+        hash
+    }
+})
+
 massive_checkpoint_implementation_identity <- function() {
-    dll <- getLoadedDLLs()[["fastEmbedR"]]
-    if (is.null(dll)) stop(
-        "Cannot identify the loaded fastEmbedR implementation.",
-        call. = FALSE)
-    native <- unname(tools::md5sum(dll[["path"]]))
-    if (is.na(native)) stop(
-        "Cannot hash the loaded fastEmbedR implementation.",
-        call. = FALSE)
+    native <- massive_native_hash(getLoadedDLLs()[["fastEmbedR"]])
     code_dir <- file.path(find.package("fastEmbedR"), "R")
     code <- list.files(code_dir, pattern = "\\.[Rr]$",
         full.names = TRUE)
@@ -110,14 +128,7 @@ massive_faissr_identity <- function() {
     if (!requireNamespace("faissR", quietly = TRUE)) stop(
         "Cannot identify the required faissR implementation.",
         call. = FALSE)
-    dll <- getLoadedDLLs()[["faissR"]]
-    if (is.null(dll)) stop(
-        "Cannot identify the loaded faissR native library.",
-        call. = FALSE)
-    native <- unname(tools::md5sum(dll[["path"]]))
-    if (is.na(native)) stop(
-        "Cannot hash the loaded faissR native library.",
-        call. = FALSE)
+    native <- massive_native_hash(getLoadedDLLs()[["faissR"]])
     list(package_version = as.character(
         utils::packageVersion("faissR")), native = native)
 }
