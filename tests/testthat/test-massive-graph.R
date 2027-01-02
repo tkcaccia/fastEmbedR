@@ -2220,6 +2220,32 @@ test_that("full-graph t-SNE streams affinities without changing FFT steps", {
     }
 })
 
+test_that("3D weighted attraction agrees across CPU graph layouts", {
+    root <- tempfile()
+    dir.create(root)
+    on.exit(unlink(root, recursive = TRUE))
+    source <- file.path(root, "knn")
+    ids <- outer(1:16, 1:3, function(i, j) (i + j - 1L) %% 16L + 1L)
+    distances <- matrix(rep(c(0.2, 0.5, 0.9), each = 16L), 16L)
+    write_massive_graph_fixture(source, ids, distances)
+    knn <- massive_knn_graph(source, 16L, 3L)
+    graph <- massive_tsne_affinities(knn, 2, file.path(root, "aff"),
+        memory_limit = "64MB")
+    # A small layout exposes different rounding of the Student kernel.
+    initial <- matrix(seq_len(48L) * 3e-4, nrow = 16L)
+    path <- write_massive_matrix_fixture(initial)
+    on.exit(unlink(path), add = TRUE)
+    fit <- massive_tsne_optimize(graph, massive_matrix(path, 16L, 3L),
+        file.path(root, "layout.f32"), early_exaggeration_iter = 2L,
+        n_iter = 3L, learning_rate = 1, memory_limit = "1GB", n.cores = 1L)
+    ref <- fastEmbedR:::knn_tsne_opentsne_float_cpp(
+        ids, distances, initial, TRUE, 3L, 2, 0.5,
+        2L, 3L, 12, 1, 1, FALSE, 0.8, 0.8, 0.01, Inf,
+        "fft", 1L, 4L, FALSE, FALSE, FALSE, 5000)
+    expect_equal(massive_read_rows(fit, 1L, 16L),
+        ref$Y, tolerance = 1e-6)
+})
+
 test_that("streamed CUDA t-SNE uses its FFT optimizer", {
     if (!isTRUE(fastEmbedR:::embedding_cuda_available_cpp()))
         skip("CUDA is unavailable")

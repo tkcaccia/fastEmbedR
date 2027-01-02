@@ -1020,15 +1020,9 @@ void add_sparse_attractive_gradient_f(const SparseProbabilitiesF& p,
       for (auto pos = row_begin; pos < row_end; ++pos) {
         const int j = p.col[static_cast<std::size_t>(pos)];
         const std::size_t jb = static_cast<std::size_t>(j) * dims;
-        float diff[3] = {0.0f, 0.0f, 0.0f};
-        float d2 = 0.0f;
-        for (int d = 0; d < dims; ++d) {
-          diff[d] = y[ib + d] - y[jb + d];
-          d2 += diff[d] * diff[d];
-        }
-        const float q = 1.0f / (1.0f + d2);
-        const float coeff = exaggeration * p.val[static_cast<std::size_t>(pos)] * q;
-        for (int d = 0; d < dims; ++d) grad[ib + d] += coeff * diff[d];
+        const float weight = p.val[static_cast<std::size_t>(pos)];
+        tsne_accumulate_attraction(y.data() + ib, y.data() + jb, dims,
+          exaggeration * weight, grad.data() + ib);
       }
     }
   });
@@ -2980,18 +2974,9 @@ class ResidentTsneIds {
           out += forward;
           in += reverse;
           const auto to = static_cast<std::size_t>(target - 1) * dims;
-          float difference[3]{};
-          float squared = 0.0f;
-          for (int d = 0; d < dims; ++d) {
-            difference[d] = y[from + d] - y[to + d];
-            squared = tsne_add_product(squared, difference[d], difference[d]);
-          }
           const float weight = forward && reverse ? 2 * weight_ : weight_;
-          const float factor = exaggeration * weight / (1.0f + squared);
-          for (int d = 0; d < dims; ++d) {
-            grad[from + d] = tsne_add_product(
-              grad[from + d], factor, difference[d]);
-          }
+          tsne_accumulate_attraction(y.data() + from, y.data() + to, dims,
+            exaggeration * weight, grad.data() + from);
         }
       }
     });
