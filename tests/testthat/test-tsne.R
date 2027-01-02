@@ -413,18 +413,11 @@ test_that("native Metal t-SNE runs FFT-grid without CPU fallback", {
     skip_if_not(fastEmbedR:::embedding_metal_available_cpp())
     skip_if_not(fastEmbedR:::metal_opentsne_native_available())
 
-    old_grid <- Sys.getenv("FASTEMBEDR_TSNE_FFT_GRID", unset = NA_character_)
-    Sys.setenv(FASTEMBEDR_TSNE_FFT_GRID = "32")
-    on.exit(
-        {
-            if (is.na(old_grid)) {
-                Sys.unsetenv("FASTEMBEDR_TSNE_FFT_GRID")
-            } else {
-                Sys.setenv(FASTEMBEDR_TSNE_FFT_GRID = old_grid)
-            }
-        },
-        add = TRUE
-    )
+    # A stale experimental setting must not change the 2D optimizer.
+    withr::local_envvar(c(
+        FASTEMBEDR_TSNE_FFT_GRID = "32",
+        FASTEMBEDR_METAL_OPENTSNE_MPSGRAPH = "1"
+    ))
 
     set.seed(323)
     x <- matrix(rnorm(96L * 5L), 96L, 5L)

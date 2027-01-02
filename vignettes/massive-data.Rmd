@@ -237,11 +237,12 @@ checkpoints. Its restartable global graph sort needs more SSD space.
 After an interruption, repeat the same call with
 `checkpoint = TRUE, resume = TRUE`. Changed inputs or controls fail.
 CUDA UMAP resumes spectral initialization from the last saved block of
-five completed iterations. The basis checkpoint stores the current
-float64 basis and random generator state. Plan SSD space for two basis
-files while the checkpoint is replaced. Resume verifies the fuzzy graph
-identity and reloads the CUDA graph cache. Other backends rebuild an
-incomplete spectral layout from the verified graph.
+five completed iterations. Each checkpoint saves the basis in the GPU's
+native float32 format and records the random number generator state.
+The reader also accepts compatible float64 checkpoints. Allow space for
+two basis files while the new one replaces the previous one. On resume,
+the package verifies the fuzzy graph and reloads the CUDA graph cache.
+Other backends rebuild an incomplete spectral layout from the verified graph.
 Other work completed before its first native checkpoint may need a new output.
 
 ```{r eval=FALSE}

@@ -125,8 +125,10 @@ The benchmark recipe and graph preparation tools are in the
 
 The standard CUDA build accepts a validated, file-backed Euclidean KNN
 graph with 32-bit IDs. For 2D fuzzy UMAP with spectral initialization
-and a device layout on one CUDA GPU, the package stores each pair once.
-It also selects this representation for eligible file-backed matrix fits.
+and an in-memory layout, the package stores each pair once. The first
+selected GPU computes the spectral start. With multiple GPUs, the
+coordinated optimizer distributes the updates across the selected devices.
+The package also uses this representation for eligible file-backed matrices.
 The builder can merge tiles for up to 2,048 neighbors per row, subject
 to available memory. Supply a new output and keep the input files unchanged.
 
