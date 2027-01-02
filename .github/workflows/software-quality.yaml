@@ -14,7 +14,9 @@ jobs:
   host-coverage:
     name: Host-side component coverage
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Native coverage disables optimization. Earlier full runs already
+    # took up to 45 minutes including compilation and dependency setup.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
       - uses: r-lib/actions/setup-r@v2
@@ -29,9 +31,13 @@ jobs:
       - name: Enforce source size and style limits
         run: Rscript tools/check_source_style.R
       - name: Generate component coverage evidence
+        env:
+          OMP_NUM_THREADS: "2"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          BLIS_NUM_THREADS: "1"
         run: Rscript tools/report_test_coverage.R --output-dir coverage-evidence/host
       - name: Archive coverage evidence
-        if: ${{ always() }}
         uses: actions/upload-artifact@v6
         with:
           name: fastEmbedR-host-coverage-${{ github.sha }}
