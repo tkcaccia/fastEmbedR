@@ -1,5 +1,9 @@
 # fastEmbedR 0.2.0
 
+* File-backed CUDA landmark KNN now respects a single memory limit as
+  well as separate RAM and VRAM limits. Both CUDA planners use the
+  smaller of the requested device budget and the available VRAM.
+
 * Resident CUDA UMAP now relies on its memory check for graph construction.
   Eligible 2D fits reuse the graph and starting layout on the GPU. The two
   private overrides and the separate download step have been removed.
@@ -328,9 +332,7 @@
 * Honor the private `faissR.knn.report_recall_miss` option for KNN
   benchmarking. Valid graphs can be retained after a recall miss, with
   the selected target and actual audit result recorded separately.
-* Allow an explicit `fastEmbedR.knn.use_available_vram` option to plan
-  file-backed CUDA KNN from live free VRAM with 512 MiB of headroom.
-  The host-memory and index-capacity checks still apply.
+* Added planning based on available GPU memory for file-backed CUDA KNN.
 
 * Select faissR's capacity-checked native Metal IVF route for file-backed
   KNN when its host and device budgets fit. Otherwise use the existing

@@ -32,22 +32,18 @@ massive_knn_resources <- function(x, reference, k, method,
         memory_limit_bytes = limit)
 }
 
-massive_cuda_knn_budget <- function(info) {
-    if (isTRUE(getOption("fastEmbedR.knn.use_available_vram", TRUE))) {
-        return(info$free_bytes)
-    }
-    0.65 * info$free_bytes
+massive_cuda_knn_budget <- function(info, memory_limit) {
+    min(info$free_bytes, fastembedr_device_memory_limit(memory_limit))
 }
 
 massive_knn_cuda_resources <- function(resources, reference, k,
-                                        method, info, memory_limit = NULL) {
+                                        method, info,
+                                        memory_limit = "available") {
     reference_items <- as.double(reference$nrow) * reference$ncol
     fixed <- 128 * 1024^2 + reference_items *
         if (method == "ivf") 12 else 8
     per_row <- 4 * reference$ncol + 20 * k
-    budget <- massive_cuda_knn_budget(info)
-    if (is.list(memory_limit))
-        budget <- min(budget, fastembedr_device_memory_limit(memory_limit))
+    budget <- massive_cuda_knn_budget(info, memory_limit)
     maximum <- floor((budget - fixed) / per_row)
     if (!is.finite(maximum) || maximum < 1) {
         stop("Estimated CUDA index and query buffers exceed the ",
@@ -746,8 +742,9 @@ massive_knn_query_storage <- function(x, setup, state) {
 #' @param reference_chunk_rows Maximum reference rows per batch for
 #'   `"stream_exact"`, `"sharded_exact"`, or `"sharded_ivf"`;
 #'   otherwise must be `NULL`.
-#' @param memory_limit Conservative RAM budget. For CUDA, the planner also
-#'   caps estimated VRAM use at 70% of this limit and 65% of free VRAM.
+#' @param memory_limit Working memory for KNN. CUDA uses the smaller of
+#'   available VRAM and the device budget. One value limits both RAM and VRAM.
+#'   Use `list(ram = "16GB", vram = "8GB")` for separate limits.
 #' @param checkpoint Save completed KNN batches to a sidecar file.
 #'   Multi-GPU `"sharded_ivf"` checkpoints only completed GPU query shards.
 #'   Single-GPU `"sharded_ivf"` does not support checkpointing.
@@ -1442,8 +1439,7 @@ massive_cuda_sharded_resources <- function(x, k, chunk_rows,
     index_bytes <- if (method == "ivf_sharded") 12 else 8
     per_query <- 12 * x$ncol + 32 * (k + 1)
     host_max <- floor((0.7 * limit - fixed - per_query) / (16 * x$ncol))
-    gpu_budget <- min(massive_cuda_knn_budget(info),
-        fastembedr_device_memory_limit(memory_limit))
+    gpu_budget <- massive_cuda_knn_budget(info, memory_limit)
     gpu_max <- floor((gpu_budget - fixed - per_query) /
         (index_bytes * x$ncol))
     shard_rows <- min(requested, host_max, gpu_max, x$nrow)
@@ -2623,8 +2619,10 @@ massive_full_knn_dispatch <- function(x, k, output, backend, n.cores,
 #' @param reference_chunk_rows Maximum reference rows per block.
 #'   For sharded CPU HNSW or CUDA exact/IVF search, the requested maximum
 #'   resident index-shard size.
-#' @param memory_limit Conservative RAM budget. For CUDA sharded search,
-#'   estimated VRAM is also capped at 70% of this limit and 65% of free VRAM.
+#' @param memory_limit Working memory for KNN. Sharded CUDA search uses
+#'   the smaller of available VRAM and the device budget. One value limits
+#'   both RAM and VRAM.
+#'   Use `list(ram = "16GB", vram = "8GB")` for separate limits.
 #' @param method `"exact"`, `"metal_ivf"`, `"hnsw_sharded"`, `"ivf_sharded"`, or
 #'   `"coarse_postings"`. The posting route requires the original
 #'   file-backed source, `postings`, and matching `centers`.

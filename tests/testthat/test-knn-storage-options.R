@@ -282,17 +282,30 @@ test_that("file-backed CPU dispatch forwards approximate recall tier", {
 test_that("omitted working budgets use detected RAM and VRAM", {
     local_mocked_bindings(massive_available_ram_bytes = function() 24 * 2^30,
         .package = "fastEmbedR")
-    old <- options(memory_limit = NULL,
-        fastEmbedR.knn.use_available_vram = NULL)
+    old <- options(memory_limit = NULL)
     on.exit(options(old), add = TRUE)
     expect_equal(massive_memory_bytes(fastembedr_memory_option()), 24 * 2^30)
     expect_equal(massive_auto_memory_limit("available"), 24 * 2^30)
-    expect_equal(massive_cuda_knn_budget(list(free_bytes = 16 * 2^30)),
-        16 * 2^30)
+    info <- list(free_bytes = 16 * 2^30, device = 0L)
+    expect_equal(massive_cuda_knn_budget(info, "available"), 16 * 2^30)
     expect_identical(fastembedr_device_memory_limit("available"), Inf)
     options(memory_limit = "4GB")
     expect_equal(massive_auto_memory_limit(fastembedr_memory_option()),
         4 * 2^30)
     expect_equal(fastembedr_device_memory_limit(fastembedr_memory_option()),
         4 * 2^30)
+})
+
+test_that("CUDA landmark KNN respects one limit or separate budgets", {
+    plan <- function(limit) {
+        massive_knn_cuda_resources(list(chunk_rows = 1024L),
+            list(nrow = 100000L, ncol = 96L), 30L, "ivf",
+            list(free_bytes = 16 * 2^30, device = 0L), limit)
+    }
+    expect_equal(plan("4GB")$vram_budget_bytes, 4 * 2^30)
+    expect_identical(plan("4GB"), plan(4 * 2^30))
+    split <- list(ram = "4GB", vram = "2GB")
+    expect_equal(plan(split)$vram_budget_bytes, 2 * 2^30)
+    expect_equal(plan("32GB")$vram_budget_bytes, 16 * 2^30)
+    expect_error(plan("128MB"), "free-VRAM")
 })

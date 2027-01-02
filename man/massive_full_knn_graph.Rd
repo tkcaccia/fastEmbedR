@@ -48,8 +48,10 @@ rows per block to reduce repeated posting scans.}
 For sharded CPU HNSW or CUDA exact/IVF search, the requested maximum
 resident index-shard size.}
 
-\item{memory_limit}{Conservative RAM budget. For CUDA sharded search,
-estimated VRAM is also capped at 70\% of this limit and 65\% of free VRAM.}
+\item{memory_limit}{Working memory for KNN. Sharded CUDA search uses
+the smaller of available VRAM and the device budget. One value limits
+both RAM and VRAM.
+Use \code{list(ram = "16GB", vram = "8GB")} for separate limits.}
 
 \item{checkpoint}{Save completed query blocks, including sharded search.
 Multi-GPU IVF checkpoints completed GPU query shards only.}

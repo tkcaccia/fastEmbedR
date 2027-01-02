@@ -50,8 +50,9 @@ reference). Sharded IVF is approximate and needs a recall audit.}
 \code{"stream_exact"}, \code{"sharded_exact"}, or \code{"sharded_ivf"};
 otherwise must be \code{NULL}.}
 
-\item{memory_limit}{Conservative RAM budget. For CUDA, the planner also
-caps estimated VRAM use at 70\% of this limit and 65\% of free VRAM.}
+\item{memory_limit}{Working memory for KNN. CUDA uses the smaller of
+available VRAM and the device budget. One value limits both RAM and VRAM.
+Use \code{list(ram = "16GB", vram = "8GB")} for separate limits.}
 
 \item{checkpoint}{Save completed KNN batches to a sidecar file.
 Multi-GPU \code{"sharded_ivf"} checkpoints only completed GPU query shards.
